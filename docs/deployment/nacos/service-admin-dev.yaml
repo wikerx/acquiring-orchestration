@@ -55,6 +55,18 @@ acquiring:
       crypto-mode: ${OPENAPI_CRYPTO_MODE:JWT + RSA-OAEP-256 + A256GCM}
 
 payment:
+  link:
+    # 复用本环境 Payment 已有链接配置；默认关闭不影响管理查询，禁止重新生成历史签名密钥。
+    enabled: ${PAYMENT_LINK_ENABLED:false}
+    # 迁移后保持 true，关闭入口时仍约束已签发会话，不能回退成 false 绕过停用校验。
+    storage-ready: ${PAYMENT_LINK_STORAGE_READY:false}
+    # 托管收银台独立 origin，生产必须 HTTPS；不得包含路径、查询或凭据。
+    frontend-base-url: ${PAYMENT_LINK_FRONTEND_ORIGIN:}
+    # 参数说明：新链接使用的专用 HMAC 密钥版本；必须存在于 signing-keys。
+    active-key-version: ${PAYMENT_LINK_ACTIVE_KEY_VERSION:v1}
+    signing-keys:
+      # 专用随机密钥至少 32 字节，由 Secret 注入；轮换时保留未过期链接使用的旧版本。
+      v1: ${PAYMENT_LINK_SIGNING_KEY_V1:}
   mfa:
     # Admin MFA 主密钥必须与 Merchant 独立，由 Nacos 受控脚本迁移和保留。
     secret: __NACOS_MANAGED_ADMIN_MFA_SECRET__
@@ -174,12 +186,18 @@ internal-service:
           # 路径说明：精确放行两个 Job 编排命令，禁止扩大到其他管理接口或使用通配符。
           - /internal/admin/exchange/alerts/evaluate
           - /internal/admin/operations/work-items/sync
+          # 参数说明：允许 Job 触发全系统的自然生效、到期及配置边界复核，按来源游标分批处理。
+          - /internal/admin/payment-capability-operations/boundaries
+          # 参数说明：允许 Job 恢复全系统到期的支付方式 Outbox 与邮件意图，复用原投递标识和行级抢占。
+          - /internal/admin/payment-capability-operations/delivery-recovery
       service-data:
         # 参数说明：Data 回调 Admin 权威导出源时使用的独立验签密钥。
         active-secret: ${acquiring.internal-auth.edges.data-admin.active-secret}
         # 参数说明：Data-Admin 密钥滚动轮换期间接受的上一版密钥；平时为空。
         previous-secret: ${acquiring.internal-auth.edges.data-admin.previous-secret:}
         allowed-paths:
+          # 路径说明：仅供 Data 分页读取已冻结账号和商户范围内的支付链接安全导出数据。
+          - /internal/admin/transactions/payment-links/export-page
           # 路径说明：仅允许分页读取冻结范围内的待办、交易、结算、平台、资金、汇率和系统基础配置导出数据。
           - /internal/admin/operations/work-items/export-page
           - /internal/admin/transactions/orders/export-page
@@ -236,3 +254,13 @@ internal-service:
     allowed-clock-skew: 5m
     # 参数说明：内部请求 nonce 防重放记录保留时间，必须大于允许时钟偏差和请求最长执行时间。
     nonce-ttl: 10m
+
+# 支付链接邀请独立频控，不改变登录验证邮件和找回密码配额。
+payment-link:
+  mail:
+    # 参数说明：同商户、同收件人的付款邀请冷却时间，单位秒；默认 60。
+    recipient-cooldown-seconds: ${PAYMENT_LINK_MAIL_RECIPIENT_COOLDOWN_SECONDS:60}
+    # 参数说明：每商户每小时邀请上限，默认 100；不影响登录类邮件。
+    merchant-hourly-limit: ${PAYMENT_LINK_MAIL_MERCHANT_HOURLY_LIMIT:100}
+    # 参数说明：每操作员每小时邀请上限，默认 100；管理员代发也计入。
+    actor-hourly-limit: ${PAYMENT_LINK_MAIL_ACTOR_HOURLY_LIMIT:100}

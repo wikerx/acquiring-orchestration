@@ -1,7 +1,14 @@
 package com.scott.payment.admin.service.impl;
 
+import com.scott.payment.capability.governance.MerchantPaymentCapabilityReadinessService;
+
+import com.baomidou.dynamic.datasource.annotation.DS;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.scott.payment.admin.dto.merchant.AdminMerchantInfoDTO;
+import com.scott.payment.admin.dto.merchant.AdminMerchantActivationReadinessDTOs.CurrentBusinessCapability;
+import com.scott.payment.admin.dto.merchant.AdminMerchantActivationReadinessDTOs.CurrentPaymentCapabilities;
+import com.scott.payment.admin.dto.merchant.AdminMerchantActivationReadinessDTOs.EvaluationStatus;
+import com.scott.payment.admin.dto.merchant.AdminMerchantActivationReadinessDTOs.ExecutionStatus;
 import com.scott.payment.admin.dto.merchant.AdminMerchantActivationReadinessDTOs.PaymentCapability;
 import com.scott.payment.admin.dto.merchant.AdminMerchantActivationReadinessDTOs.PaymentCapabilityReadiness;
 import com.scott.payment.admin.dto.merchant.AdminMerchantSaveRequest;
@@ -26,6 +33,7 @@ import com.scott.payment.component.core.enums.ApiResultEnum;
 import com.scott.payment.component.core.exception.ServiceException;
 import com.scott.payment.component.core.util.identity.PaymentOrderNoGenerator;
 import com.scott.payment.component.db.auth.entity.BaseMerchantInfoDO;
+import com.scott.payment.component.db.constant.DataSourceName;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
@@ -40,6 +48,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -330,6 +339,34 @@ public class MerchantOnboardingService {
     public void replaceRelatedPersons(String merchantId,
                                       List<MerchantOnboardingDTOs.RelatedPerson> persons,
                                       LocalDateTime now) {
+        replaceRelatedPersons(merchantId, persons, now, false);
+    }
+
+    /**
+     * 应用已审核的人员变更，保留同商户人员未修改的历史国籍、居住地和证件类型。
+     *
+     * @param merchantId 申请所属商户号
+     * @param persons 审核通过的人员列表
+     * @param now 审核生效时间
+     */
+    void replaceApprovedRelatedPersons(String merchantId,
+                                       List<MerchantOnboardingDTOs.RelatedPerson> persons,
+                                       LocalDateTime now) {
+        replaceRelatedPersons(merchantId, persons, now, true);
+    }
+
+    /**
+     * 替换人员列表并仅以同商户的历史记录关联证件信息。
+     *
+     * @param merchantId 平台商户号
+     * @param persons 提交的人员列表
+     * @param now 修改时间
+     * @param preserveDirectoryValues 审核路径是否保留未改的目录字段值
+     */
+    private void replaceRelatedPersons(String merchantId,
+                                       List<MerchantOnboardingDTOs.RelatedPerson> persons,
+                                       LocalDateTime now,
+                                       boolean preserveDirectoryValues) {
         List<MerchantRelatedPersonDO> existing = relatedPersonMapper.selectList(
                 Wrappers.<MerchantRelatedPersonDO>lambdaQuery()
                         .eq(MerchantRelatedPersonDO::getMerchantId, merchantId)
@@ -353,7 +390,31 @@ public class MerchantOnboardingService {
             }
             MerchantRelatedPersonDO previous = source.getId() == null ? null : existingById.get(source.getId());
             MerchantRelatedPersonDO row = toEntity(merchantId, source, previous, index, now);
+            if (preserveDirectoryValues && previous != null) {
+                preserveUnchangedDirectoryValues(source, previous, row);
+            }
             relatedPersonMapper.insert(row);
+        }
+    }
+
+    /**
+     * 审核其他人员资料时，保留未编辑的历史目录字段。
+     *
+     * @param source 拟生效的人员资料
+     * @param previous 同商户且相同人员 ID 的历史记录
+     * @param row 新的持久化实体
+     */
+    private void preserveUnchangedDirectoryValues(MerchantOnboardingDTOs.RelatedPerson source,
+                                                  MerchantRelatedPersonDO previous,
+                                                  MerchantRelatedPersonDO row) {
+        if (Objects.equals(source.getNationality(), previous.getNationality())) {
+            row.setNationality(previous.getNationality());
+        }
+        if (Objects.equals(source.getResidenceCountry(), previous.getResidenceCountry())) {
+            row.setResidenceCountry(previous.getResidenceCountry());
+        }
+        if (Objects.equals(source.getIdType(), previous.getIdType())) {
+            row.setIdType(previous.getIdType());
         }
     }
 
@@ -384,6 +445,18 @@ public class MerchantOnboardingService {
         dto.setReadinessIssues(activationAssessment.issues());
         dto.setPaymentCapabilityReadiness(toPaymentCapabilityReadiness(
                 activationAssessment.paymentReadiness()));
+    }
+
+    /** 独立补充运营视图，详情查询不触发或改变开户门禁。 */
+    @DS(DataSourceName.MASTER)
+    public void enrichCurrentPaymentCapabilities(String merchantId, AdminMerchantInfoDTO dto) {
+        LocalDateTime now = LocalDateTime.now();
+        var result = paymentCapabilityReadinessService.evaluateCurrent(
+                merchantId, now, () -> currentActiveFeeVersion(merchantId));
+        dto.setCurrentPaymentCapabilities(new CurrentPaymentCapabilities(
+                toCurrentBusinessCapability(result.acquiring(), now, null),
+                // 当前代付核心关闭创建入口；有配置时仍显示配置评估。
+                toCurrentBusinessCapability(result.payout(), now, ExecutionStatus.NOT_CONNECTED)));
     }
 
     /**
@@ -608,13 +681,7 @@ public class MerchantOnboardingService {
         required(issues, merchant.getSettlementCurrency(), "SETTLEMENT_CURRENCY_NOT_CONFIRMED");
         if (merchant.getRiskLevel() == null) issues.add("RISK_LEVEL_NOT_CONFIGURED");
 
-        FeePlanDO feePlan = feePlanMapper.selectOne(Wrappers.<FeePlanDO>lambdaQuery()
-                .eq(FeePlanDO::getPlanType, "MERCHANT")
-                .eq(FeePlanDO::getMerchantId, merchant.getMerchantId())
-                .eq(FeePlanDO::getStatus, "ENABLED")
-                .eq(FeePlanDO::getDeleted, 0L)
-                .isNotNull(FeePlanDO::getCurrentVersionId)
-                .last("LIMIT 1"));
+        FeePlanDO feePlan = activeMerchantFeePlan(merchant.getMerchantId());
         FeePlanVersionDO version = null;
         if (feePlan == null) {
             issues.add("FEE_PLAN_NOT_ACTIVE");
@@ -650,6 +717,23 @@ public class MerchantOnboardingService {
         }
         return new ActivationAssessment(
                 List.copyOf(new LinkedHashSet<>(issues)), paymentReadiness);
+    }
+
+    private FeePlanDO activeMerchantFeePlan(String merchantId) {
+        return feePlanMapper.selectOne(Wrappers.<FeePlanDO>lambdaQuery()
+                .eq(FeePlanDO::getPlanType, "MERCHANT")
+                .eq(FeePlanDO::getMerchantId, merchantId)
+                .eq(FeePlanDO::getStatus, "ENABLED")
+                .eq(FeePlanDO::getDeleted, 0L)
+                .isNotNull(FeePlanDO::getCurrentVersionId)
+                .last("LIMIT 1"));
+    }
+
+    private Long currentActiveFeeVersion(String merchantId) {
+        FeePlanDO feePlan = activeMerchantFeePlan(merchantId);
+        if (feePlan == null) return null;
+        FeePlanVersionDO version = feePlanVersionMapper.selectById(feePlan.getCurrentVersionId());
+        return version != null && "ACTIVE".equals(version.getVersionStatus()) ? feePlan.getCurrentVersionId() : null;
     }
 
     /**
@@ -721,13 +805,34 @@ public class MerchantOnboardingService {
             return null;
         }
         PaymentCapabilityReadiness target = new PaymentCapabilityReadiness();
+        fillPaymentCapabilityReadiness(target, source);
+        return target;
+    }
+
+    private CurrentBusinessCapability toCurrentBusinessCapability(
+            MerchantPaymentCapabilityReadinessService.ReadinessResult source, LocalDateTime now,
+            ExecutionStatus executionStatus) {
+        CurrentBusinessCapability target = new CurrentBusinessCapability();
+        target.setExecutionStatus(executionStatus);
+        if (source == null) {
+            target.setEvaluationStatus(EvaluationStatus.UNAVAILABLE);
+            target.setReasonCode("PAYMENT_CAPABILITY_READINESS_UNAVAILABLE");
+        } else {
+            target.setEvaluationStatus(EvaluationStatus.EVALUATED);
+            target.setEvaluatedAt(now);
+            fillPaymentCapabilityReadiness(target, source);
+        }
+        return target;
+    }
+
+    private void fillPaymentCapabilityReadiness(PaymentCapabilityReadiness target,
+                                                 MerchantPaymentCapabilityReadinessService.ReadinessResult source) {
         target.setActiveBindingCount(source.activeBindingCount());
         target.setUnavailableBindingCount(source.unavailableBindingCount());
         target.setCapabilities(toPaymentCapabilities(source.capabilities()));
         target.setRouteConflicts(toPaymentCapabilities(source.routeConflicts()));
         target.setFeeGaps(toPaymentCapabilities(source.feeGaps()));
         target.setFeeAmbiguities(toPaymentCapabilities(source.feeAmbiguities()));
-        return target;
     }
 
     /**
@@ -913,6 +1018,7 @@ public class MerchantOnboardingService {
     private List<MerchantOnboardingDTOs.ReviewRecord> loadReviewRecords(String merchantId) {
         return reviewRecordMapper.selectList(Wrappers.<MerchantReviewRecordDO>lambdaQuery()
                         .eq(MerchantReviewRecordDO::getMerchantId, merchantId)
+                        .in(MerchantReviewRecordDO::getReviewScope, "ONBOARDING", "PROFILE_CHANGE")
                         .orderByDesc(MerchantReviewRecordDO::getGmtCreate)
                         .orderByDesc(MerchantReviewRecordDO::getId))
                 .stream().map(this::toReviewRecord).toList();

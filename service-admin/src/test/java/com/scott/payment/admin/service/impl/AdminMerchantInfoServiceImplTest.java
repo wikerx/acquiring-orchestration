@@ -190,7 +190,8 @@ class AdminMerchantInfoServiceImplTest {
                 mock(AdminMerchantSecurityNotificationService.class),
                 mock(AdminMerchantStatusLifecycleService.class),
                 merchantOnboardingService,
-                merchantIdAllocationService
+                merchantIdAllocationService,
+                mock(com.scott.payment.admin.application.merchantpayment.AdminMerchantAdmissionInitialization.class)
         );
     }
 
@@ -479,6 +480,7 @@ class AdminMerchantInfoServiceImplTest {
         assertThat(result.getFundAccountNo()).isEqualTo("FA200045USD");
         assertThat(result.getFundAccountStatus()).isEqualTo("NORMAL");
         assertThat(result.getCurrentFeeVersionNo()).isEqualTo(3);
+        verify(merchantOnboardingService).enrichCurrentPaymentCapabilities(result.getMerchantId(), result);
     }
 
     private MccEntities.BaseMccLevel1DO level1() {

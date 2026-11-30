@@ -58,8 +58,13 @@ class PaymentApiClientTests {
         PaymentApiClient client = paymentClient(properties);
         ChannelPaymentRequest request = new ChannelPaymentRequest();
         request.setTransactionType("PAYMENT");
-        request.setTransactionId("CMT-001");
+        request.setTransactionId("202611211816573540075");
+        request.setChannelOrderNo("CMT-OTHER-REFERENCE");
         request.setMerchantOrderNo("ORDER-001");
+        responseBody.set("""
+                {"code":"SUCCESS","message":"OK","data":{"merchantOrderNo":"202611211816573540075",
+                 "transactionId":"CMT-001","status":"SUCCESS","responseCode":"SUCCESS","currency":"USD","amount":10.25}}
+                """);
         request.setAmount(new java.math.BigDecimal("10.25"));
         request.setCurrency("USD");
         request.setPaymentMethod("BANK_CARD");
@@ -69,7 +74,8 @@ class PaymentApiClientTests {
         assertThat(response.getChannelTradeStatus()).isEqualTo("SUCCESS");
         assertThat(requestPath).hasValue("/api/v7/payins/direct");
         Map<String, Object> payload = parsePayload();
-        assertThat(payload).containsEntry("merchantOrderNo", "CMT-001");
+        assertThat(payload).containsEntry("merchantOrderNo", "202611211816573540075");
+        assertThat(response.getChannelOrderNo()).isEqualTo("CMT-001");
         assertThat(payload).containsEntry("currency", "USD");
         assertThat(payload).containsEntry("paymentMethod", "CARD");
         assertThat(payload).containsKey("requestTime");
@@ -122,6 +128,30 @@ class PaymentApiClientTests {
     }
 
     @Test
+    void retainsPreviouslyFrozenReferenceForLegacyPayin() {
+        ChannelPaymentRequest request = cardlessPaymentRequest("202611211816573540075");
+        request.setChannelOrderNo("CR202611211816573540077");
+
+        paymentClient(properties()).execute(request);
+
+        assertThat(parsePayload()).containsEntry("merchantOrderNo", "CR202611211816573540077");
+    }
+
+    @Test
+    void queriesUnconfirmedPayinUsingFrozenRequestReference() {
+        PaymentApiClient client = paymentClient(properties());
+        ChannelPaymentRequest request = new ChannelPaymentRequest();
+        request.setTransactionType("QUERY");
+        request.setChannelOrderNo("CR202611211816573540077");
+        request.setChannelTransactionId("CH202611211816573540078");
+
+        client.execute(request);
+
+        assertThat(parsePayload()).containsOnlyKeys("merchantOrderNo")
+                .containsEntry("merchantOrderNo", "CR202611211816573540077");
+    }
+
+    @Test
     void shouldUseOriginalPaymentTransactionIdForRefund() {
         responseStatus.set(201);
         responseBody.set(refundResponse());
@@ -151,6 +181,40 @@ class PaymentApiClientTests {
         assertThat(payload)
                 .containsEntry("merchantRefundNo", "REFUND-001")
                 .containsEntry("simulationResult", "SUCCESS");
+    }
+
+    /** 连接失败时仍保留真正的退款报文和来源，且不把本地异常当作渠道拒绝。 */
+    @Test
+    void shouldRetainMaskedRefundRequestAfterConnectionFailure() {
+        PaymentApiClient client = paymentClient(properties());
+        ChannelPaymentRequest request = refundRequest();
+        server.stop(0);
+        server = null;
+
+        assertThatThrownBy(() -> client.execute(request))
+                .isInstanceOfSatisfying(ChannelRequestException.class,
+                        failure -> assertThat(failure.isOutcomeUncertain()).isTrue());
+        assertThat(request.getExtension()).containsEntry("httpMethod", "POST");
+        assertThat(request.getExtension().get("requestUrlMasked")).endsWith("/api/v7/payins/refunds");
+        assertThat(request.getExtension().get("requestHeaderJsonMasked")).contains("\"X-Api-Key\":\"***\"");
+        assertThat(request.getExtension().get("requestBodyJsonMasked"))
+                .contains("\"transactionId\":\"CMT-ORIGINAL-PAYMENT\"");
+    }
+
+    /** HTTP 成功仅表示收到业务响应，资金不足仍是明确失败。 */
+    @Test
+    void shouldReturnInsufficientFundsAsDefinitiveRefundFailure() {
+        responseStatus.set(201);
+        responseBody.set("""
+                {"code":"SUCCESS","message":"OK","data":{"status":"FAIL","responseCode":"INSUFFICIENT_FUNDS",
+                "message":"Insufficient funds","transactionId":"CMT-ORIGINAL-PAYMENT"}}
+                """);
+
+        ChannelPaymentResponse response = paymentClient(properties()).execute(refundRequest());
+
+        assertThat(response.getChannelTradeStatus()).isEqualTo("FAILED");
+        assertThat(response.getChannelResponseCode()).isEqualTo("INSUFFICIENT_FUNDS");
+        assertThat(response.getHttpStatus()).isEqualTo(201);
     }
 
     /**
@@ -222,6 +286,138 @@ class PaymentApiClientTests {
                         exception -> assertThat(exception.isOutcomeUncertain()).isTrue());
     }
 
+    /** 明确失败不要求渠道生成仅在受理成功后才有的退款流水号。 */
+    @Test
+    void shouldAcceptDefinitiveRefundFailureWithoutSuccessIdentifiers() {
+        responseBody.set("{\"code\":\"FAILED\",\"message\":\"Declined\",\"data\":{\"status\":\"FAILED\",\"responseCode\":\"REFUND_DECLINED\"}}");
+        ChannelPaymentRequest request = refundRequest();
+
+        ChannelPaymentResponse response = paymentClient(properties()).execute(request);
+
+        assertThat(response.getChannelTradeStatus()).isEqualTo("FAILED");
+        assertThat(response.getChannelResponseCode()).isEqualTo("REFUND_DECLINED");
+        assertThat(response.getResponseBodyJsonMasked()).contains("REFUND_DECLINED");
+    }
+
+    /** 明确未受理的退款拒绝应立即失败，不得等待补查不存在后才释放预占。 */
+    @Test
+    void shouldRejectNonRefundableRefundConflictImmediately() {
+        responseStatus.set(409);
+        responseBody.set("{\"code\":\"ORDER_NOT_REFUNDABLE\",\"message\":\"Card authorization operations cannot be refunded before capture settlement support\"}");
+
+        ChannelPaymentResponse response = paymentClient(properties()).execute(refundRequest());
+
+        assertThat(response.getChannelTradeStatus()).isEqualTo("FAILED");
+        assertThat(response.getChannelResponseCode()).isEqualTo("ORDER_NOT_REFUNDABLE");
+        assertThat(response.getChannelResponseMessage()).contains("cannot be refunded");
+        assertThat(response.getHttpStatus()).isEqualTo(409);
+        assertThat(response.getResponseBodyJsonMasked()).contains("ORDER_NOT_REFUNDABLE");
+    }
+
+    /** 幂等冲突或未知冲突可能对应已经受理的资金请求，不能一律按 409 失败。 */
+    @Test
+    void shouldKeepDuplicateAndUnknownRefundConflictsUncertain() {
+        responseStatus.set(409);
+        for (String code : new String[]{"DUPLICATE_REQUEST", "DUPLICATE_REFUND_CONFLICT", "UNRECOGNIZED_CONFLICT"}) {
+            responseBody.set("{\"code\":\"" + code + "\"}");
+            assertThatThrownBy(() -> paymentClient(properties()).execute(refundRequest()))
+                    .as("退款冲突码 %s 必须保留结果未知", code)
+                    .isInstanceOfSatisfying(ChannelResponseException.class,
+                            exception -> assertThat(exception.isOutcomeUncertain()).isTrue());
+        }
+    }
+
+    /** 明确拒绝分类仅覆盖退款提交，不改变其他交易类型的冲突语义。 */
+    @Test
+    void shouldPreserveNonRefundConflictEvenWithRefundRejectionCode() {
+        responseStatus.set(409);
+        responseBody.set("{\"code\":\"ORDER_NOT_REFUNDABLE\"}");
+        assertThatThrownBy(() -> paymentClient(properties()).execute(cardlessPaymentRequest("PAYIN-CONFLICT")))
+                .isInstanceOfSatisfying(ChannelResponseException.class,
+                        exception -> assertThat(exception.isOutcomeUncertain()).isTrue());
+    }
+
+    /** 服务端错误不能仅凭正文中的业务码推断退款未发生。 */
+    @Test
+    void shouldNotTrustRefundRejectionCodeOnServerError() {
+        responseStatus.set(500);
+        responseBody.set("{\"code\":\"ORDER_NOT_REFUNDABLE\"}");
+        assertThatThrownBy(() -> paymentClient(properties()).execute(refundRequest()))
+                .isInstanceOfSatisfying(ChannelResponseException.class,
+                        exception -> assertThat(exception.isOutcomeUncertain()).isTrue());
+    }
+
+    /** 无法识别的 409 正文仍需查询确认，不能伪造拒绝事实。 */
+    @Test
+    void shouldKeepMalformedRefundConflictUncertain() {
+        responseStatus.set(409);
+        for (String body : new String[]{"", "invalid-json", "{\"message\":\"Conflict\"}"}) {
+            responseBody.set(body);
+            assertThatThrownBy(() -> paymentClient(properties()).execute(refundRequest()))
+                    .isInstanceOfSatisfying(ChannelResponseException.class,
+                            exception -> assertThat(exception.isOutcomeUncertain()).isTrue());
+        }
+    }
+
+    /** 冲突响应若同时声明资金成功，必须保留矛盾证据并等待核实。 */
+    @Test
+    void shouldKeepContradictoryRefundConflictUncertain() {
+        responseStatus.set(409);
+        responseBody.set("{\"code\":\"ORDER_NOT_REFUNDABLE\",\"data\":{\"status\":\"SUCCESS\"}}");
+        assertThatThrownBy(() -> paymentClient(properties()).execute(refundRequest()))
+                .isInstanceOfSatisfying(ChannelResponseException.class,
+                        exception -> assertThat(exception.isOutcomeUncertain()).isTrue());
+    }
+
+    /** 查询拒绝不能证明此前的退款提交已经失败。 */
+    @Test
+    void shouldKeepRefundQueryConflictUncertain() {
+        responseStatus.set(409);
+        responseBody.set("{\"code\":\"ORDER_NOT_REFUNDABLE\"}");
+        ChannelPaymentRequest request = refundRequest();
+        request.setTransactionType("QUERY");
+        request.getExtension().put("merchantRefundNo", "REFUND-QUERY-CONFLICT");
+        assertThatThrownBy(() -> paymentClient(properties()).execute(request))
+                .isInstanceOfSatisfying(ChannelResponseException.class,
+                        exception -> assertThat(exception.isOutcomeUncertain()).isTrue());
+    }
+
+    /** 本次退款纠错不扩大到其他公开交易类型的协议校验。 */
+    @Test
+    void shouldPreservePayinValidationOutsideRefundFix() {
+        responseBody.set("{\"code\":\"FAILED\",\"data\":{\"status\":\"FAILED\"}}");
+        assertThatThrownBy(() -> paymentClient(properties()).execute(cardlessPaymentRequest("PAYIN-COMPATIBILITY")))
+                .isInstanceOfSatisfying(ChannelResponseException.class,
+                        exception -> assertThat(exception.isOutcomeUncertain()).isTrue());
+    }
+
+    /** 畸形成功仍为未知，但异常路径必须留下实际 HTTP 和脱敏响应证据。 */
+    @Test
+    void shouldRetainSafeEvidenceWhenRefundResponseCannotBeInterpreted() {
+        responseBody.set("{\"code\":\"SUCCESS\",\"data\":{\"status\":\"SUCCESS\",\"cardNumber\":\"4111111111111111\",\"cvv\":\"123\"}}");
+
+        assertThatThrownBy(() -> paymentClient(properties()).execute(refundRequest()))
+                .isInstanceOfSatisfying(ChannelResponseException.class, exception -> {
+                    assertThat(exception.isOutcomeUncertain()).isTrue();
+                    assertThat(exception.getResponseEvidence()).isNotNull();
+                    assertThat(exception.getResponseEvidence().getHttpStatus()).isEqualTo(200);
+                    assertThat(exception.getResponseEvidence().getRequestUrlMasked()).endsWith("/payins/refunds");
+                    assertThat(exception.getResponseEvidence().getResponseBodyJsonMasked())
+                            .doesNotContain("4111111111111111", "\"123\"");
+                });
+    }
+
+    private ChannelPaymentRequest refundRequest() {
+        ChannelPaymentRequest request = new ChannelPaymentRequest();
+        request.setTransactionType("REFUND");
+        request.setTransactionId("REFUND-ACTION-REGRESSION");
+        request.setMerchantOrderId("REFUND-REGRESSION");
+        request.setAmount(new java.math.BigDecimal("0.78"));
+        request.setCurrency("USD");
+        request.getExtension().put("targetTransactionId", "CMT-ORIGINAL-PAYMENT");
+        return request;
+    }
+
     /**
      * 幂等冲突不能证明首个资金请求失败，必须等待查询或回调确认。
      **/
@@ -260,6 +456,24 @@ class PaymentApiClientTests {
         assertThat(response.getChannelTransactionId()).isEqualTo("CMR-001");
         assertThat(response.getRawResponse()).containsEntry("merchantRefundNo", "REFUND-001");
         assertThat(response.getRawResponse()).containsEntry("refundId", "CMR-001");
+    }
+
+    @Test
+    void shouldQueryRefundByItsOwnProviderIdAndKeepTheOriginalPaymentIdAsEvidence() {
+        responseBody.set("""
+                {"code":"SUCCESS","data":{"merchantOrderNo":"PLATFORM-SOURCE","merchantRefundNo":"PLATFORM-REFUND",
+                 "transactionId":"CMT-SOURCE","refundId":"CMR-REFUND","status":"SUCCESS","responseCode":"SUCCESS"}}
+                """);
+        ChannelPaymentRequest request = new ChannelPaymentRequest();
+        request.setTransactionType("QUERY");
+        request.getExtension().put("refundId", "CMR-REFUND");
+
+        var response = paymentClient(properties()).execute(request);
+
+        assertThat(requestPath).hasValue("/api/v7/payins/refunds/query");
+        assertThat(parsePayload()).containsOnlyKeys("refundId").containsEntry("refundId", "CMR-REFUND");
+        assertThat(response.getChannelOrderNo()).isEqualTo("CMR-REFUND");
+        assertThat(response.getRawResponse()).containsEntry("transactionId", "CMT-SOURCE");
     }
 
     @Test
@@ -311,7 +525,7 @@ class PaymentApiClientTests {
                 .containsEntry("amount", new java.math.BigDecimal("10.25"))
                 .containsEntry("currency", "USD")
                 .doesNotContainKey("authorizationId");
-        assertThat(response.getChannelOrderNo()).isEqualTo("CMA-001");
+        assertThat(response.getChannelOrderNo()).isEqualTo("CMT-CHANNEL-001");
         assertThat(response.getChannelTransactionId()).isEqualTo("CMT-CHANNEL-001");
         assertThat(response.getAuthCode()).isEqualTo("000101");
         assertThat(response.getAcquirerReferenceNo()).isNull();
@@ -427,7 +641,7 @@ class PaymentApiClientTests {
         assertThat(parsePayload())
                 .containsOnlyKeys("merchantOrderNo")
                 .containsEntry("merchantOrderNo", "CMT-CAPTURE-QUERY-001");
-        assertThat(response.getChannelOrderNo()).isEqualTo("CMA-001");
+        assertThat(response.getChannelOrderNo()).isEqualTo("CMT-CHANNEL-001");
         assertThat(response.getChannelTransactionId()).isEqualTo("CMT-CHANNEL-001");
         assertThat(response.getAuthCode()).isEqualTo("000106");
         assertThat(response.getAcquirerReferenceNo()).isEqualTo("20261031000000000000103");

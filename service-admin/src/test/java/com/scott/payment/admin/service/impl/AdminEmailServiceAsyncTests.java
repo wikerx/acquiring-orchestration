@@ -34,6 +34,7 @@ import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -111,6 +112,49 @@ class AdminEmailServiceAsyncTests {
         verify(deliveryService, never()).enqueue(any());
     }
 
+    @Test
+    void paymentCapabilityEventReusesOriginalEmailAndRejectsDifferentPayload() {
+        EmailSendRequest request = request();
+        request.setBizType(AdminEmailDeliveryService.PAYMENT_CAPABILITY_BIZ_TYPE);
+        byte[] key = new byte[32];
+        byte[] payload = new byte[32];
+        EmailSendRecordDO original = new EmailSendRecordDO();
+        original.setId(91L);
+        original.setBusinessNotificationPayloadHash(payload);
+        when(recordMapper.findBusinessNotification(key)).thenReturn(original);
+
+        assertThat(emailService.sendPaymentCapabilityNotification(request, key, payload).getRecordId()).isEqualTo(91L);
+        byte[] changed = new byte[32];
+        changed[0] = 1;
+        assertThatThrownBy(() -> emailService.sendPaymentCapabilityNotification(request, key, changed))
+                .isInstanceOf(com.scott.payment.component.core.exception.ServiceException.class);
+        assertThatThrownBy(() -> emailService.sendByTemplate(request))
+                .hasMessageContaining("requires a business key");
+        verify(recordMapper, never()).insert(any(EmailSendRecordDO.class));
+        verify(deliveryService, never()).enqueue(any());
+    }
+
+    @Test
+    void differentPaymentCapabilityEventsUseIndependentEmailNumbers() {
+        EmailSendRequest request = request();
+        request.setBizType(AdminEmailDeliveryService.PAYMENT_CAPABILITY_BIZ_TYPE);
+        when(enabledTemplateCacheReader.findEnabled("LOGIN_NOTICE", "zh-CN")).thenReturn(templateSnapshot());
+        when(accountMapper.selectOne(any())).thenReturn(account());
+        byte[] first = new byte[32];
+        byte[] second = new byte[32];
+        second[0] = 1;
+
+        emailService.sendPaymentCapabilityNotification(request, first, first);
+        emailService.sendPaymentCapabilityNotification(request, second, second);
+
+        var records = ArgumentCaptor.forClass(EmailSendRecordDO.class);
+        verify(recordMapper, times(2)).insert(records.capture());
+        assertThat(records.getAllValues()).extracting(EmailSendRecordDO::getEmailNo)
+                .doesNotHaveDuplicates()
+                .allSatisfy(number -> assertThat(number).matches("EMAIL_[0-9a-f-]{36}"));
+        verify(deliveryService, times(2)).enqueue(any());
+    }
+
     /**
      * 敏感变量配置非法时必须终止邮件准备并记录失败，不能把敏感值写入普通快照。
      */
@@ -161,6 +205,29 @@ class AdminEmailServiceAsyncTests {
         verify(smtpEmailSender, never()).send(any(), any(), any(), any(Boolean.class));
         assertThat(result.getRecordId()).isEqualTo(10L);
         assertThat(result.getSendStatus()).isEqualTo(EmailDeliveryStatus.PENDING.getCode());
+    }
+
+    @Test
+    void paymentInvitationEscapesBodyButKeepsSubjectAndSecretMasking() {
+        var template = templateSnapshot();
+        template.setContentType("HTML");
+        template.setContentTemplate("<p>${name}</p><a href=\"${paymentUrl}\">Pay</a>");
+        template.setSubjectTemplate("${name}");
+        template.setSensitiveVariableNames("[\"paymentUrl\"]");
+        when(enabledTemplateCacheReader.findEnabled("LOGIN_NOTICE", "zh-CN")).thenReturn(template);
+        when(accountMapper.selectOne(any())).thenReturn(account());
+        EmailSendRequest request = request();
+        request.setHtmlEscapeVariables(true);
+        request.setVariables(Map.of("name", "<script>alert(1)</script>", "paymentUrl", "https://pay.example.invalid/l/private"));
+        emailService.sendByTemplate(request);
+        var content = ArgumentCaptor.forClass(String.class);
+        verify(payloadCrypto).encrypt(content.capture());
+        assertThat(content.getValue()).contains("&lt;script&gt;").doesNotContain("<script>");
+        var row = ArgumentCaptor.forClass(EmailSendRecordDO.class);
+        verify(recordMapper).insert(row.capture());
+        assertThat(row.getValue().getSubject()).isEqualTo("<script>alert(1)</script>");
+        assertThat(row.getValue().getContentSnapshot()).doesNotContain("/l/private", "<script>");
+        assertThat(row.getValue().getVariablesSnapshot()).doesNotContain("/l/private");
     }
 
     @Test

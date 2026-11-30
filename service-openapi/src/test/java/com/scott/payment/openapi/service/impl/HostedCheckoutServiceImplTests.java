@@ -77,6 +77,66 @@ class HostedCheckoutServiceImplTests {
     }
 
     @Test
+    void merchantBrandCapabilitiesRemainSeparateFromSessionPaymentMethods() {
+        var service = newCheckoutService(new CapturingCheckoutClient());
+        var source = new com.scott.payment.openapi.client.payment.dto.checkout.PaymentCheckoutClientDTOs.Merchant();
+        source.setDisplayName("Fixture Merchant");
+        source.setSupportedPaymentMethods(java.util.List.of("BANK_CARD", "PAYPAL", "APPLE_PAY"));
+        source.setSupportedCardBrands(java.util.List.of("VISA", "MASTERCARD"));
+        com.scott.payment.openapi.vo.checkout.HostedCheckoutSessionVO.MerchantVO result =
+                org.springframework.test.util.ReflectionTestUtils.invokeMethod(service, "toMerchantVO", source);
+        assertThat(result.getSupportedPaymentMethods()).containsExactly("BANK_CARD", "PAYPAL", "APPLE_PAY");
+        assertThat(result.getSupportedCardBrands()).containsExactly("VISA", "MASTERCARD");
+    }
+
+    @Test
+    void shouldRetainActualCardBrandInBothSessionAndPolledBrowserResults() {
+        var detail = new PaymentCheckoutClientDTOs.PaymentResult();
+        detail.setPaymentMethod("BANK_CARD");
+        detail.setCardBrand("MASTERCARD");
+        detail.setAmount(new BigDecimal("49.97"));
+        detail.setCurrency("USD");
+        var result = new PaymentCheckoutClientDTOs.PaymentResultResponse();
+        result.setCheckoutSessionId("CS202607270001");
+        result.setCheckoutAttemptId("CA202607270001");
+        result.setPageState("SUCCEEDED");
+        result.setResult(detail);
+        var client = new CapturingCheckoutClient() {
+            @Override
+            public PaymentCheckoutClientDTOs.SessionQueryResponse queryCheckoutSession(
+                    PaymentCheckoutClientDTOs.SessionQueryRequest request) {
+                var response = super.queryCheckoutSession(request);
+                response.setPageState("SUCCEEDED");
+                response.setPaymentResult(result);
+                return response;
+            }
+
+            @Override
+            public PaymentCheckoutClientDTOs.PaymentResultResponse queryCheckoutPaymentStatus(
+                    PaymentCheckoutClientDTOs.PaymentStatusRequest request) {
+                return result;
+            }
+        };
+        var checkoutService = newCheckoutService(client);
+        bindRequestContext("200001");
+        var sessionQuery = new HostedCheckoutBrowserRequestDTOs.SessionQueryRequest();
+        sessionQuery.setOpaqueToken(RAW_OPAQUE_TOKEN);
+        sessionQuery.setCover("visual-cover");
+        var sessionDetail = checkoutService.querySession(sessionQuery).getPaymentResult().getResult();
+        var statusQuery = new HostedCheckoutBrowserRequestDTOs.PaymentStatusRequest();
+        statusQuery.setOpaqueToken(RAW_OPAQUE_TOKEN);
+        statusQuery.setCheckoutSessionId("CS202607270001");
+        statusQuery.setCheckoutAttemptId("CA202607270001");
+        var polledDetail = checkoutService.queryPaymentStatus(statusQuery).getResult();
+        for (var actual : List.of(sessionDetail, polledDetail)) {
+            assertThat(actual.getPaymentMethod()).isEqualTo("BANK_CARD");
+            assertThat(actual.getCardBrand()).isEqualTo("MASTERCARD");
+            assertThat(actual.getCardNumberMasked()).isNull();
+            assertThat(actual.getAuthCode()).isNull();
+        }
+    }
+
+    @Test
     void shouldCreateHostedCheckoutSessionWithMerchantBindingAndDefaults() {
         CapturingCheckoutClient paymentInternalClient = new CapturingCheckoutClient();
         HostedCheckoutServiceImpl checkoutService = newCheckoutService(paymentInternalClient);
@@ -106,6 +166,7 @@ class HostedCheckoutServiceImplTests {
         assertThat(captured.getCheckoutDomain()).isEqualTo("https://pay.example.com");
         assertThat(captured.getRetryAllowed()).isEqualTo(1);
         assertThat(captured.getMerchantDisplayName()).isEqualTo("Demo Sub Merchant");
+        assertThat(captured.isIncludeConfiguredNonCardOptions()).isTrue();
         assertThat(captured.getAllowedPaymentMethods()).singleElement()
                 .satisfies(method -> {
                     assertThat(method.getPaymentMethod()).isEqualTo("BANK_CARD");
@@ -126,7 +187,7 @@ class HostedCheckoutServiceImplTests {
     }
 
     @Test
-    void shouldLimitHostedCheckoutV1ToBankCardWithoutPinningAChannel() {
+    void shouldAskPaymentToDiscoverNonCardOptionsWithoutPinningACardChannel() {
         CapturingCheckoutClient paymentInternalClient = new CapturingCheckoutClient();
         HostedCheckoutServiceImpl checkoutService = newCheckoutService(paymentInternalClient);
         bindRequestContext("200001");
@@ -139,6 +200,7 @@ class HostedCheckoutServiceImplTests {
                     assertThat(method.getChannelCode()).isNull();
                     assertThat(method.getBrands()).isEmpty();
                 });
+        assertThat(paymentInternalClient.sessionCreateRequest.isIncludeConfiguredNonCardOptions()).isTrue();
         assertThat(paymentInternalClient.sessionCreateRequest.getCheckoutDomain()).isEqualTo("https://pay.example.com");
         assertThat(paymentInternalClient.sessionCreateRequest.getRetryAllowed()).isEqualTo(1);
     }
@@ -244,6 +306,7 @@ class HostedCheckoutServiceImplTests {
         assertThat(responseVO.getCardEncryption().getPublicKey()).isEqualTo("public-key-base64");
         assertThat(responseVO.getCardEncryption().getNonce()).isEqualTo("checkout-nonce");
         assertThat(responseVO.getCheckout().getServerTime().toLocalDateTime()).isEqualTo(CHECKOUT_SERVER_TIME);
+        assertThat(responseVO.getPaymentCountryScopes()).containsEntry("CARD_BRAND:VISA", Map.of("ALL", false, "USA", true));
         assertThat(JsonUtils.toJsonString(captured)).doesNotContain(RAW_OPAQUE_TOKEN);
         log.info("用例结果：Token 仅以下游摘要传输，serverTime 已转换为带偏移时间返回浏览器");
     }
@@ -749,6 +812,10 @@ class HostedCheckoutServiceImplTests {
             cardEncryption.setPublicKey("public-key-base64");
             cardEncryption.setNonce("checkout-nonce");
             responseDTO.setCardEncryption(cardEncryption);
+            responseDTO.setPaymentCountryScopes(Map.of("CARD_BRAND:VISA", Map.of("ALL", false, "USA", true)));
+            var wallet = new PaymentCheckoutClientDTOs.PaymentMethod();
+            wallet.setPaymentMethod("APPLE_PAY");
+            responseDTO.setPaymentOptions(List.of(wallet));
             return responseDTO;
         }
 

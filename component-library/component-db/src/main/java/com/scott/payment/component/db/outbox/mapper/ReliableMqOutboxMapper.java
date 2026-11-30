@@ -15,6 +15,13 @@ import java.util.List;
  */
 public interface ReliableMqOutboxMapper {
 
+    String CAPABILITY_EVENT_TAG = "MERCHANT_PAYMENT_CAPABILITY";
+    String CAPABILITY_MAIL_TAG = "MERCHANT_PAYMENT_CAPABILITY_MAIL";
+    String CAPABILITY_JOB_SCOPE = """
+              ((producer_service = 'service-admin' AND tag IN ('MERCHANT_PAYMENT_CAPABILITY','MERCHANT_PAYMENT_CAPABILITY_MAIL'))
+               OR (producer_service = 'service-merchant' AND tag = 'MERCHANT_PAYMENT_CAPABILITY'))
+            """;
+
     /**
      * 在调用方事务中写入消息意图。
      */
@@ -61,6 +68,19 @@ public interface ReliableMqOutboxMapper {
     List<ReliableMqOutboxDO> selectDue(@Param("producerService") String producerService,
                                       @Param("now") LocalDateTime now,
                                       @Param("limit") int limit);
+
+    /**
+     * 读取已满足投递时间和状态条件的支付能力事件。
+     */
+    @Select("""
+            SELECT * FROM sys_mq_outbox
+            WHERE """ + CAPABILITY_JOB_SCOPE + """
+              AND event_status IN ('INIT','RETRY_WAIT') AND retry_count < max_retry_count
+              AND (next_retry_time IS NULL OR next_retry_time <= #{now})
+            ORDER BY create_time, id LIMIT #{limit}
+            """)
+    List<ReliableMqOutboxDO> selectPaymentCapabilityDue(@Param("now") LocalDateTime now,
+                                                       @Param("limit") int limit);
 
     /**
      * CAS 抢占一条待投递消息。
@@ -133,11 +153,11 @@ public interface ReliableMqOutboxMapper {
                     WHEN retry_count + 1 >= max_retry_count THEN 'CLOSED'
                     ELSE 'RETRY_WAIT'
                 END,
-                retry_count = retry_count + 1,
                 next_retry_time = CASE
                     WHEN retry_count + 1 >= max_retry_count THEN NULL
                     ELSE #{now}
                 END,
+                retry_count = retry_count + 1,
                 processing_started_time = NULL,
                 failure_reason = 'relay processing timeout',
                 version = version + 1,
@@ -149,6 +169,22 @@ public interface ReliableMqOutboxMapper {
     int recoverStale(@Param("producerService") String producerService,
                      @Param("staleBefore") LocalDateTime staleBefore,
                      @Param("now") LocalDateTime now);
+
+    /**
+     * 恢复超过领取租约的能力事件，使其能够再次投递。
+     */
+    @Update("""
+            UPDATE sys_mq_outbox
+            SET event_status = CASE WHEN retry_count + 1 >= max_retry_count THEN 'CLOSED' ELSE 'RETRY_WAIT' END,
+                next_retry_time = CASE WHEN retry_count + 1 >= max_retry_count THEN NULL ELSE #{now} END,
+                retry_count = retry_count + 1, processing_started_time = NULL,
+                failure_reason = 'relay processing timeout', version = version + 1, update_time = #{now}
+            WHERE """ + CAPABILITY_JOB_SCOPE + """
+              AND event_status = 'PROCESSING' AND processing_started_time < #{staleBefore}
+            ORDER BY processing_started_time, id LIMIT #{limit}
+            """)
+    int recoverPaymentCapabilityStale(@Param("staleBefore") LocalDateTime staleBefore,
+                                      @Param("now") LocalDateTime now, @Param("limit") int limit);
 
     /**
      * 查询低基数 Outbox 运维指标快照。

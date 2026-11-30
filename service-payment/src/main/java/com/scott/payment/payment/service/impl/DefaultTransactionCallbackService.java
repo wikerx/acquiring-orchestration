@@ -1,10 +1,12 @@
 package com.scott.payment.payment.service.impl;
 
 import com.baomidou.dynamic.datasource.annotation.DS;
+import com.scott.payment.channel.payment.dto.request.ChannelRequestReference;
 import com.scott.payment.channel.payment.dto.callback.ChannelCallbackResult;
 import com.scott.payment.channel.payment.enums.ChannelCallbackKind;
 import com.scott.payment.component.core.enums.ApiResultEnum;
 import com.scott.payment.component.core.exception.ServiceException;
+import com.scott.payment.component.core.id.GlobalIdValidator;
 import com.scott.payment.component.core.json.JsonUtils;
 import com.scott.payment.component.core.trace.TraceContext;
 import com.scott.payment.component.core.util.SensitiveDataMaskUtils;
@@ -120,6 +122,9 @@ public class DefaultTransactionCallbackService implements TransactionCallbackSer
      * 回调重复或终态保护忽略。
      */
     private static final String PROCESS_RESULT_TERMINAL_IGNORED = "TERMINAL_IGNORED";
+
+    /** 相反的终态回调已登记待渠道查询，平台终态不变。 */
+    private static final String PROCESS_RESULT_CHANNEL_MATCH_QUEUED = "CHANNEL_MATCH_QUEUED";
 
     /**
      * 回调来源安全校验失败处理结果。
@@ -362,17 +367,44 @@ public class DefaultTransactionCallbackService implements TransactionCallbackSer
         logDO.setHttpMethod(commandDTO.getHttpMethod());
         logDO.setSourceIp(commandDTO.getSourceIp());
         logDO.setRequestHeaderJsonMasked(maskedJson(commandDTO.getRequestHeaders()));
-        logDO.setRequestBodyJsonMasked(JsonUtils.toJsonString(Map.of(
-                "length", commandDTO.getRequestBodyLength(),
-                "sha256", commandDTO.getRequestBodySha256())));
-        logDO.setSignatureValid(Boolean.TRUE.equals(commandDTO.getSignatureValid()) ? 1 : 0);
-        logDO.setIpAllowed(Boolean.TRUE.equals(commandDTO.getIpAllowed()) ? 1 : 0);
-        logDO.setPlatformResponseCode("ACCEPTED");
-        logDO.setPlatformResponseBody("{\"result\":\"ACCEPTED\"}");
+        boolean signatureValid = Boolean.TRUE.equals(commandDTO.getSignatureValid());
+        boolean ipAllowed = Boolean.TRUE.equals(commandDTO.getIpAllowed());
+        boolean verifiedScottCallback = "SCOTT_CHANNEL_A".equals(logDO.getChannelCode()) && signatureValid && ipAllowed;
+        logDO.setRequestBodyJsonMasked(callbackAuditBody(commandDTO, verifiedScottCallback));
+        logDO.setSignatureValid(signatureValid ? 1 : 0);
+        logDO.setIpAllowed(ipAllowed ? 1 : 0);
+        if (verifiedScottCallback && Integer.valueOf(200).equals(commandDTO.getGatewayAckHttpStatus())
+                && "SUCCESS".equals(commandDTO.getGatewayAckBody())) {
+            logDO.setPlatformResponseCode(commandDTO.getGatewayAckHttpStatus().toString());
+            logDO.setPlatformResponseBody(commandDTO.getGatewayAckBody());
+        } else {
+            logDO.setPlatformResponseCode("ACCEPTED");
+            logDO.setPlatformResponseBody("{\"result\":\"ACCEPTED\"}");
+        }
         logDO.setCallbackReceivedTime(receivedTime);
         fillTransactionTime(logDO, context.transactionDateTime());
         logDO.setCreateTime(now);
         return logDO;
+    }
+
+    /** 按固定字段保存已验签业务摘要，排除任意扩展、描述、凭据及原文。 */
+    private String callbackAuditBody(TransactionChannelCallbackCommandDTO command, boolean verifiedScottCallback) {
+        Map<String, Object> body = new java.util.LinkedHashMap<>();
+        body.put("length", command.getRequestBodyLength());
+        body.put("sha256", command.getRequestBodySha256());
+        if (verifiedScottCallback) {
+            Map<String, Object> fields = new java.util.LinkedHashMap<>();
+            fields.put("callbackKind", command.getCallbackKind());
+            fields.put("channelTradeStatus", command.getChannelTradeStatus());
+            fields.put("amount", command.getAmount());
+            fields.put("currency", command.getCurrency());
+            String responseCode = command.getChannelResponseCode();
+            if (responseCode != null && responseCode.matches("[a-zA-Z0-9_-]{1,12}")) {
+                fields.put("channelResponseCode", responseCode);
+            }
+            body.put("verifiedFields", fields);
+        }
+        return JsonUtils.toJsonString(body);
     }
 
     /**
@@ -437,6 +469,16 @@ public class DefaultTransactionCallbackService implements TransactionCallbackSer
                                                              String callbackId,
                                                              LocalDateTime now) {
         String securityFailReason = callbackSecurityFailReason(commandDTO);
+        boolean scottCallback = "SCOTT_CHANNEL_A".equals(normalizeChannelCode(commandDTO.getChannelCode()));
+        if (securityFailReason == null && context.operationDO() != null
+                && CheckoutWalletSimulationService.isSimulationOrder(
+                    context.operationDO().getChannelCode(), context.operationDO().getChannelOrderNo())) {
+            securityFailReason = "wallet simulation requires its dedicated callback handler";
+        }
+        if (securityFailReason == null && scottCallback && context.operationDO() != null
+                && !"SCOTT_CHANNEL_A".equals(normalizeChannelCode(context.operationDO().getChannelCode()))) {
+            securityFailReason = "callback channel does not match the transaction channel";
+        }
         if (securityFailReason != null) {
             log.warn("渠道回调安全校验拒绝, event: PAYMENT_CHANNEL_CALLBACK_SECURITY_REJECTED, stage: CALLBACK_SECURITY, traceId: {}, channelCode: {}, callbackId: {}, transactionId: {}, operationId: {}, channelOrderNo: {}, channelTransactionId: {}, signatureValid: {}, ipAllowed: {}, failReason: {}",
                     TraceContext.getTraceId(),
@@ -547,6 +589,13 @@ public class DefaultTransactionCallbackService implements TransactionCallbackSer
                 parsedStatus.channelResponseCode());
         if (changed) {
             saveCallbackProcessedEvent(context, parsedStatus, callbackId, now);
+        } else if (scottCallback && !parsedStatus.targetStatus().equals(context.operationDO().getTransactionStatus())
+                && transactionRecordService.enqueueTerminalCallbackMatch(
+                context.operationDO(), context.orderDO(), parsedStatus.targetStatus(), now)) {
+            return updateCallbackProcessResult(callbackTable, context.transactionDateTime(), callbackId,
+                    CALLBACK_STATUS_PROCESSED, parsedStatus.targetStatus(),
+                    context.operationDO().getTransactionStatus(), parsedStatus.targetStatus(),
+                    PROCESS_RESULT_CHANNEL_MATCH_QUEUED, "conflicting terminal result awaits channel query match", now);
         }
         return updateCallbackProcessResult(callbackTable,
                 context.transactionDateTime(),
@@ -759,19 +808,25 @@ public class DefaultTransactionCallbackService implements TransactionCallbackSer
         String channelOrderNo = firstText(commandDTO.getChannelOrderNo(), payload.channelOrderNo(), commandDTO.getTransactionId(), payload.transactionId());
         String channelTransactionId = firstText(commandDTO.getChannelTransactionId(), payload.channelTransactionId());
         String transactionId = firstText(commandDTO.getTransactionId(), payload.transactionId(), channelOrderNo);
-        LocalDateTime transactionDateTime = parseTransactionDateTime(transactionId);
+        boolean globalTransactionId = GlobalIdValidator.isValid(transactionId);
+        LocalDateTime transactionDateTime = globalTransactionId ? null : parseTransactionDateTime(transactionId);
         String operationId = null;
         TransactionOperationDO operationDO = null;
         TransactionOrderDO orderDO = null;
-        boolean resolved = transactionDateTime != null;
-        if (resolved) {
+        boolean resolved = false;
+        boolean scottReference = "SCOTT_CHANNEL_A".equals(normalizeChannelCode(commandDTO.getChannelCode()))
+                && ChannelRequestReference.isPrepared(transactionId);
+        if (transactionDateTime != null || globalTransactionId || scottReference
+                || StringUtils.hasText(commandDTO.getPathTransactionId()) || GlobalIdValidator.isValid(channelOrderNo)) {
             try {
                 operationDO = resolveCallbackOperation(
                         commandDTO, channelCallbackResult, transactionId, channelOrderNo, channelTransactionId);
-                if (operationDO == null) {
-                    resolved = false;
-                } else {
-                    LocalDateTime orderTransactionDateTime = parseOperationDateTime(operationDO.getOperationId());
+                if (operationDO != null) {
+                    resolved = true;
+                    LocalDateTime orderTransactionDateTime = "SCOTT_CHANNEL_A".equals(
+                            normalizeChannelCode(commandDTO.getChannelCode()))
+                            ? transactionRecordService.resolveOrderDateTime(operationDO)
+                            : parseOperationDateTime(operationDO.getOperationId());
                     if (orderTransactionDateTime == null) {
                         orderTransactionDateTime = operationDO.getTransactionDateTime();
                     }
@@ -783,6 +838,9 @@ public class DefaultTransactionCallbackService implements TransactionCallbackSer
                         channelOrderNo = orderDO.getRootTransactionId();
                     }
                 }
+            } catch (DefaultTransactionRecordService.CheckoutChannelTupleUnresolvedException unresolved) {
+                transactionId = UNKNOWN_TRANSACTION_ID;
+                resolved = false;
             } catch (ServiceException exception) {
                 resolved = false;
             }
@@ -790,8 +848,11 @@ public class DefaultTransactionCallbackService implements TransactionCallbackSer
         if (transactionDateTime == null) {
             transactionDateTime = LocalDateTime.now(ZoneId.of(DEFAULT_TIME_ZONE));
         }
+        String resolvedOrAuditTransactionId = resolved || !GlobalIdValidator.isValid(transactionId)
+                ? firstText(transactionId, commandDTO.getChannelOrderNo(), payload.channelOrderNo(), UNKNOWN_TRANSACTION_ID)
+                : UNKNOWN_TRANSACTION_ID;
         return new CallbackContext(
-                firstText(transactionId, commandDTO.getChannelOrderNo(), payload.channelOrderNo(), UNKNOWN_TRANSACTION_ID),
+                resolvedOrAuditTransactionId,
                 operationId,
                 firstText(channelOrderNo, transactionId),
                 channelTransactionId,
@@ -816,13 +877,22 @@ public class DefaultTransactionCallbackService implements TransactionCallbackSer
         if (isThreeDsCallback(commandDTO, channelCallbackResult)) {
             return transactionRecordService.findSourceOperationByTransactionId(transactionId);
         }
+        if ("SCOTT_CHANNEL_A".equals(normalizeChannelCode(commandDTO.getChannelCode()))) {
+            return callbackSecurityFailReason(commandDTO) == null && !commandDTO.isScottIdentityUnresolved()
+                    ? transactionRecordService.findScottCallbackOperation(commandDTO) : null;
+        }
         if (StringUtils.hasText(channelOrderNo) && StringUtils.hasText(channelTransactionId)) {
             try {
-                TransactionOperationDO operationDO = transactionRecordService.findOperationByChannelTransaction(
-                        channelOrderNo, channelTransactionId);
+                boolean trustedMpgs = "MPGS".equals(normalizeChannelCode(commandDTO.getChannelCode()))
+                        && GlobalIdValidator.isValid(channelOrderNo) && callbackSecurityFailReason(commandDTO) == null;
+                TransactionOperationDO operationDO = trustedMpgs
+                        ? transactionRecordService.findOperationByTrustedMpgsCallback(channelOrderNo, channelTransactionId)
+                        : transactionRecordService.findOperationByChannelTransaction(channelOrderNo, channelTransactionId);
                 if (operationDO != null) {
                     return operationDO;
                 }
+            } catch (DefaultTransactionRecordService.CheckoutChannelTupleUnresolvedException unresolved) {
+                throw unresolved;
             } catch (ServiceException exception) {
                 // 渠道部分回调可能只携带 order.id，继续按平台交易号降级定位原交易。
             }
@@ -859,10 +929,11 @@ public class DefaultTransactionCallbackService implements TransactionCallbackSer
         Map<String, String> extension = channelCallbackResult.getExtension() == null
                 ? Map.of()
                 : channelCallbackResult.getExtension();
-        operationDO.setChannelOrderNo(firstText(
-                extension.get("authorizationId"),
-                channelCallbackResult.getChannelOrderNo(),
-                operationDO.getChannelOrderNo()));
+        operationDO.setCallbackAuthorizationId(extension.get("authorizationId"));
+        String channelOrderNo = "SCOTT_CHANNEL_A".equalsIgnoreCase(channelCallbackResult.getChannelCode())
+                ? firstText(extension.get("refundId"), channelCallbackResult.getChannelTransactionId())
+                : channelCallbackResult.getChannelOrderNo();
+        operationDO.setChannelOrderNo(firstText(channelOrderNo, operationDO.getChannelOrderNo()));
         operationDO.setChannelTransactionId(firstText(
                 channelCallbackResult.getChannelTransactionId(),
                 operationDO.getChannelTransactionId()));
@@ -947,7 +1018,10 @@ public class DefaultTransactionCallbackService implements TransactionCallbackSer
                                        CallbackContext context) {
         String eventId = channelCallbackResult == null ? null : channelCallbackResult.getCallbackEventId();
         if (StringUtils.hasText(eventId)) {
-            return normalizeChannelCode(commandDTO.getChannelCode()) + ":EVENT:" + eventId;
+            boolean unresolvedScott = "SCOTT_CHANNEL_A".equals(normalizeChannelCode(commandDTO.getChannelCode()))
+                    && !context.transactionIdResolved();
+            return normalizeChannelCode(commandDTO.getChannelCode())
+                    + (unresolvedScott ? ":UNRESOLVED_EVENT:" : ":EVENT:") + eventId;
         }
         return normalizeChannelCode(commandDTO.getChannelCode())
                 + ":ORDER:" + firstText(context.channelOrderNo(), "-")

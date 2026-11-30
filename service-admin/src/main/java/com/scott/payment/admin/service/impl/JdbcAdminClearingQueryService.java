@@ -10,6 +10,7 @@ import com.scott.payment.admin.service.AdminClearingQueryService;
 import com.scott.payment.component.core.enums.ApiResultEnum;
 import com.scott.payment.component.core.exception.ServiceException;
 import com.scott.payment.component.core.model.PageResult;
+import com.scott.payment.component.db.settlement.TransactionFeeFactQuery;
 import com.scott.payment.component.db.sharding.TransactionLogicalReadExecutor;
 import com.scott.payment.component.db.sharding.TransactionQueryJdbcTemplateFactory;
 import com.scott.payment.component.db.sharding.TransactionShardingProperties;
@@ -130,6 +131,7 @@ public class JdbcAdminClearingQueryService implements AdminClearingQueryService 
                 () -> detailNormalized(normalizedId, transactionDateTime));
     }
 
+    /** 以交易号和原交易时间定位分片，在逻辑读边界内分页读取清分修订明细。 */
     @Override
     public PageResult<TransactionLine> searchTransactionDetails(
             String transactionId, LocalDateTime transactionDateTime,
@@ -141,6 +143,7 @@ public class JdbcAdminClearingQueryService implements AdminClearingQueryService 
                 TransactionLine.class));
     }
 
+    /** 以完整交易身份定位分片并分页读取保证金清分明细，查询不触发重算。 */
     @Override
     public PageResult<ReserveLine> searchReserveDetails(
             String transactionId, LocalDateTime transactionDateTime,
@@ -215,7 +218,11 @@ public class JdbcAdminClearingQueryService implements AdminClearingQueryService 
     private DetailResponse detailNormalized(String transactionId,
                                             LocalDateTime transactionDateTime) {
         DetailResponse response = new DetailResponse();
-        response.setSummary(findSummary(transactionId, transactionDateTime));
+        Summary summary = findSummary(transactionId, transactionDateTime);
+        response.setSummary(summary);
+        int revision = summary.getClearingRevision() == null ? 0 : summary.getClearingRevision();
+        response.setFeeFacts(TransactionFeeFactQuery.read(jdbcTemplate, summary.getMerchantId(), transactionId,
+                transactionDateTime, revision, summary.getSourceTransactionId(), maxResultRows));
         return response;
     }
 

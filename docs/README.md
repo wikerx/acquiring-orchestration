@@ -5,11 +5,15 @@
 ## 1. 架构设计
 
 * [支付收单平台系统架构说明](architecture/system-architecture.md)：完整系统全景，覆盖 12 个后端服务、三类公共库、三个前端应用、Gateway 路由、同步调用、支付与 Hosted Checkout、渠道回调、MQ/Outbox、清分结算、数据所有权、安全运行模型、当前风险和 V2 演进基线。
+* [任务调度与补偿运行说明](architecture/job-scheduling-and-recovery.md)
 * [支付收单系统工程约束](architecture/payment-engineering.md)：资金安全、模块边界、状态机、幂等、金额币种、OpenAPI、渠道回调、内部接口和前端限制。
 * [Hosted Checkout V1 数据库与状态机设计草案](architecture/hosted-checkout-v1-database-design.md)：自建收银台的会话表、token、支付尝试、事件、安全事件和 MPGS 3DS 状态机设计。
 * [ShardingSphere SQL 兼容矩阵](architecture/shardingsphere-sql-compatibility-matrix.md)：动态 Mapper、分片键 SQL、事务、分页、治理和回归证据基线。
 * [全系统数据源路由审计与整改基线](architecture/datasource-routing-audit-and-remediation.md)：`@DS` 方法级约束、主从路由、交易逻辑数据源和跨数据源事务风险。
 * [收单交易清分落地设计](architecture/transaction-clearing-implementation-design.md)：交易终态触发、费用和保证金计算、清分明细、MQ 幂等、补偿及后续结算边界。
+* [商户支持工单双端闭环设计](architecture/merchant-support-ticket-design.md)：单笔/多笔交易、系统功能与对接问题的双端页面、图文附件、处理协作、状态机、时效、通知和验收设计提案。
+* [商户支付方式开通与交易能力闭环需求](architecture/merchant-payment-capability-requirements.md)：R1.4 评审稿，含 35 条确认要求、51 项验收场景，补充管理端商户详情能力展示。
+* [商户支付方式准入与收银台联动方案](architecture/merchant-payment-capability-design.md)：V1.5 技术设计候选，包含事务和恢复、Job 统一调度及 60 秒验证、环境及灰度证据清单，并补充商户详情收单、代付能力修复及 200045 的验收预期。保留申请明细和授权两张候选业务表。
 * [企业级重构路线图](architecture/refactor-roadmap.md)：后续分阶段重构顺序和重点。
 * [操作日志后续规划](architecture/operation-log-roadmap.md)：操作日志链路的后续演进方向。
 
@@ -114,15 +118,8 @@ SQL 参考脚本统一放在 `docs/sql/`。
 
 ## 8. 前端协作文档
 
-前端仓库独立维护：
+前端仓库 `acquiring-frontend` 独立维护以下文档。
 
-```text
-/Users/scott/Documents/code/ideaCodex/acquiring-frontend
-```
-
-关键文档：
-
-* `AGENTS.md`：前端仓库 AI 协作边界。
 * `PAYMENT_RULES.md`：前端支付业务展示规则。
 * `UI_DESIGN_RULES.md`：前端 UI 设计规则。
 * `docs/architecture/refactor-roadmap.md`：前端架构收敛路线图。

@@ -12,6 +12,11 @@ import java.util.List;
 public interface MerchantLimitReservationStateService {
 
     /**
+     * 延后当前非终态的复查，保持原状态、余额和终态时间。
+     */
+    void deferReconciliation(MerchantLimitReservationDO reservation, LocalDateTime checkedAt);
+
+    /**
      * 幂等创建或读取一笔累计限额预占事实，初始状态为准备中。
      *
      * @param candidate 包含交易、规则、周期和最小金额单位的预占候选

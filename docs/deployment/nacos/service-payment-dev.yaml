@@ -1,6 +1,22 @@
 # service-payment 专属配置：收单交易核心、幂等、消息事件等参数。
 payment:
+  link:
+    # 先执行 payment_link 五表、邮件与权限迁移，再开启入口；默认关闭不影响旧 Checkout。
+    enabled: ${PAYMENT_LINK_ENABLED:false}
+    # 迁移后保持 true，关闭入口时仍约束已签发会话，不能回退成 false 绕过停用校验。
+    storage-ready: ${PAYMENT_LINK_STORAGE_READY:false}
+    # 托管收银台独立 origin，生产必须 HTTPS；不得包含路径、查询或凭据。
+    frontend-base-url: ${PAYMENT_LINK_FRONTEND_ORIGIN:}
+    # 参数说明：新链接使用的专用 HMAC 密钥版本；必须存在于 signing-keys。
+    active-key-version: ${PAYMENT_LINK_ACTIVE_KEY_VERSION:v1}
+    signing-keys:
+      # 专用随机密钥至少 32 字节，由 Secret 注入；轮换时保留未过期链接使用的旧版本。
+      v1: ${PAYMENT_LINK_SIGNING_KEY_V1:}
   checkout:
+    wallet-simulation:
+      # 异机挡板发渠道通知时读取系统参数 platform.gateway.base-url。
+      # 如浏览器回跳由开发网关代理，填写浏览器可访问的网关地址。
+      browser-return-base-url: ${PAYMENT_CHECKOUT_WALLET_SIMULATION_BROWSER_RETURN_BASE_URL:}
     card-vault:
       # 表、分片规则、Topic、消费组和 service-data 密钥全部完成发布后再开启。
       enabled: ${CHECKOUT_CARD_VAULT_PUBLISH_ENABLED:false}
@@ -95,8 +111,8 @@ payment:
       # 环境说明：环境变量 PAYMENT_TRANSACTION_MERCHANT_NOTIFICATION_MAX_RETRY_COUNT；当前协议只允许 5。
       max-retry-count: ${PAYMENT_TRANSACTION_MERCHANT_NOTIFICATION_MAX_RETRY_COUNT:5}
     callback-inbox:
-      # 执行 transaction_callback_inbox 迁移并完成回滚评审前必须保持 false。
-      worker-enabled: ${PAYMENT_TRANSACTION_CALLBACK_INBOX_WORKER_ENABLED:false}
+      # 开发库已部署回调收件箱，随 Payment 服务启动消费。需要暂停时可显式配置为 false。
+      worker-enabled: ${PAYMENT_TRANSACTION_CALLBACK_INBOX_WORKER_ENABLED:true}
       # 单次到期扫描和超时恢复的记录上限，服务端强制限制为 1 至 500。
       batch-size: ${PAYMENT_TRANSACTION_CALLBACK_INBOX_BATCH_SIZE:100}
       # PROCESSING 租约必须覆盖单条支付回调事务的最长正常耗时。
@@ -184,6 +200,14 @@ internal-service:
   auth:
     # enabled 安全门禁固定在本地；外部入口、后台、商户后台和任务服务分别按最小路径授权。
     callers:
+      service-risk:
+        # 参数说明：支付准备归属复核调用边当前的 HMAC 验签密钥引用。
+        active-secret: ${acquiring.internal-auth.edges.risk-payment.active-secret}
+        # 参数说明：滚动换钥时验证上一版签名；常态使用空值。
+        previous-secret: ${acquiring.internal-auth.edges.risk-payment.previous-secret:}
+        # 参数说明：明确授权的唯一内部 POST 路径，其他路径使用各自独立调用边。
+        allowed-paths:
+          - /internal/payment/preparation-ownership/reconcile-cancellation
       service-openapi:
         # 参数说明：OpenAPI 调用支付受理和查询内部协议时使用的当前验签密钥引用。
         active-secret: ${acquiring.internal-auth.edges.openapi-payment.active-secret}
@@ -214,6 +238,9 @@ internal-service:
           - /internal/payment/transactions/merchant-api-logs/response
           # 路径说明：Hosted Checkout 会话和交易受理内部入口集合。
           - /internal/payment/checkout/**
+          # 路径说明：匿名付款边界仅可解析和开始链接，不能读取管理详情或修改链接。
+          - /internal/payment/payment-links/resolve
+          - /internal/payment/payment-links/start
       service-merchant:
         # 参数说明：Merchant 发起交易写操作时使用的当前验签密钥引用。
         active-secret: ${acquiring.internal-auth.edges.merchant-payment.active-secret}
@@ -228,6 +255,8 @@ internal-service:
           - /internal/payment/refund
           # 路径说明：商户后台发起交易撤销。
           - /internal/payment/void
+          # 路径说明：链接控制器仍核对服务身份、操作者应用和商户范围，禁止浏览器直接调用。
+          - /internal/payment/payment-links/**
       service-admin:
         # 参数说明：Admin 发起支付管理命令时使用的当前验签密钥引用。
         active-secret: ${acquiring.internal-auth.edges.admin-payment.active-secret}
@@ -242,12 +271,16 @@ internal-service:
           - /internal/payment/refund
           # 路径说明：管理后台发起交易撤销。
           - /internal/payment/void
+          # 路径说明：链接控制器仍核对服务身份、操作者应用和商户范围，禁止浏览器直接调用。
+          - /internal/payment/payment-links/**
           # 路径说明：管理后台执行渠道交易勾兑和异常处置命令。
           - /internal/payment/channel-match/**
           # 路径说明：管理后台执行退款 Maker-Checker 审批命令。
           - /internal/payment/refund-approvals/**
           # 路径说明：管理后台按可信交易定位信息解析系统交易黑名单候选事实。
           - /internal/payment/risk/trade-black/transactions/resolve
+          # 路径说明：管理后台只读评估商户支付方式授权、费率覆盖和路由配置。
+          - /internal/payment/merchant-capabilities/evaluate
       service-job:
         # 参数说明：Job 发起支付到期和补偿任务时使用的当前验签密钥引用。
         active-secret: ${acquiring.internal-auth.edges.job-payment.active-secret}

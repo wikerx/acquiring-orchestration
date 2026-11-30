@@ -3,6 +3,7 @@ package com.scott.payment.payment.service.impl;
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.spi.ILoggingEvent;
 import ch.qos.logback.core.read.ListAppender;
+import com.scott.payment.component.core.id.LuhnMod10Utils;
 import com.scott.payment.component.db.sharding.TransactionShardingKeyParser;
 import com.scott.payment.component.core.exception.ServiceException;
 import com.scott.payment.channel.payment.enums.ChannelCallbackKind;
@@ -16,12 +17,15 @@ import com.scott.payment.payment.entity.TransactionChannelCallbackDO;
 import com.scott.payment.payment.entity.TransactionEventOutboxDO;
 import com.scott.payment.payment.entity.TransactionOperationDO;
 import com.scott.payment.payment.entity.TransactionOrderDO;
+import com.scott.payment.payment.entity.TransactionChannelCallbackLogDO;
 import com.scott.payment.payment.mapper.TransactionChannelCallbackLogMapper;
 import com.scott.payment.payment.mapper.TransactionChannelCallbackMapper;
 import com.scott.payment.payment.mq.TransactionMqConstants;
 import com.scott.payment.payment.service.TransactionEventOutboxService;
 import com.scott.payment.payment.service.TransactionRecordService;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.ArgumentCaptor;
 import org.slf4j.LoggerFactory;
 import org.springframework.dao.DuplicateKeyException;
@@ -48,6 +52,29 @@ import static org.mockito.Mockito.when;
 class DefaultTransactionCallbackServiceTests {
 
     @Test
+    void unconfirmedScottCallbackUsesSeparateBusinessIdempotencyKey() {
+        var callbackLogMapper = mock(TransactionChannelCallbackLogMapper.class);
+        var callbackMapper = mock(TransactionChannelCallbackMapper.class);
+        var recordService = mock(TransactionRecordService.class);
+        when(callbackLogMapper.insertLogical(any())).thenReturn(1);
+        when(callbackMapper.insertLogical(any())).thenReturn(1);
+        when(callbackMapper.updateProcessResultLogical(anyString(), any(), any(), any(), any(),
+                any(), any(), any(), any(), any(), any())).thenReturn(1);
+        var service = new DefaultTransactionCallbackService(callbackLogMapper, callbackMapper, recordService,
+                new CapturingEventOutboxService(), new TransactionShardingKeyParser(),
+                new DefaultChannelTransactionStatusResolver());
+        var command = callbackCommand();
+        command.setChannelCode("SCOTT_CHANNEL_A");
+        command.setCallbackEventId("same-event");
+        command.setScottIdentityUnresolved(true);
+
+        service.recordChannelCallback(command);
+
+        verify(callbackMapper).selectByIdempotency(eq("SCOTT_CHANNEL_A"),
+                eq("SCOTT_CHANNEL_A:UNRESOLVED_EVENT:same-event"), any());
+    }
+
+    @Test
     void shouldApplyCardAuthorizationReferencesBeforeCompletingCallback() {
         TransactionChannelCallbackLogMapper callbackLogMapper = mock(TransactionChannelCallbackLogMapper.class);
         TransactionChannelCallbackMapper callbackMapper = mock(TransactionChannelCallbackMapper.class);
@@ -57,10 +84,9 @@ class DefaultTransactionCallbackServiceTests {
         when(callbackMapper.updateProcessResultLogical(anyString(), any(), any(), any(), anyString(),
                 any(), any(), any(), anyString(), any(), any())).thenReturn(1);
         TransactionOperationDO operationDO = operation();
-        when(recordService.findOperationByChannelTransaction("CMA-001", "CMT-CHANNEL-001"))
-                .thenReturn(null);
-        when(recordService.findSourceOperationByTransactionId("202607141000000000001"))
-                .thenReturn(operationDO);
+        operationDO.setChannelCode("SCOTT_CHANNEL_A");
+        when(recordService.findScottCallbackOperation(any())).thenReturn(operationDO);
+        when(recordService.resolveOrderDateTime(operationDO)).thenReturn(operationDO.getTransactionDateTime());
         when(recordService.findOrder(any(LocalDateTime.class), eq("OP202607141000000000001")))
                 .thenReturn(order());
         when(recordService.completeByChannelCallback(any(), any(), anyString(),
@@ -82,6 +108,9 @@ class DefaultTransactionCallbackServiceTests {
         commandDTO.setChannelTradeStatus(ChannelTradeStatus.SUCCESS.getCode());
         commandDTO.setChannelResponseCode("SUCCESS");
         commandDTO.setChannelResponseMessage("Captured");
+        commandDTO.setCallbackKind("FINANCIAL_TRANSACTION");
+        commandDTO.setGatewayAckHttpStatus(200);
+        commandDTO.setGatewayAckBody("SUCCESS");
         commandDTO.setExtension(Map.of(
                 "merchantOrderNo", "202607141000000000001",
                 "authorizationId", "CMA-001",
@@ -103,11 +132,70 @@ class DefaultTransactionCallbackServiceTests {
                 eq("succeeded"),
                 eq("SUCCESS"),
                 eq("Captured"));
-        assertThat(operationCaptor.getValue().getChannelOrderNo()).isEqualTo("CMA-001");
+        assertThat(operationCaptor.getValue().getChannelOrderNo()).isEqualTo("CMT-CHANNEL-001");
+        assertThat(operationCaptor.getValue().getCallbackAuthorizationId()).isEqualTo("CMA-001");
         assertThat(operationCaptor.getValue().getChannelTransactionId()).isEqualTo("CMT-CHANNEL-001");
         assertThat(operationCaptor.getValue().getAuthCode()).isEqualTo("000101");
         assertThat(operationCaptor.getValue().getAcquirerReferenceNo())
                 .isEqualTo("20261031000000000000101");
+        var auditCaptor = ArgumentCaptor.forClass(TransactionChannelCallbackLogDO.class);
+        verify(callbackLogMapper).insertLogical(auditCaptor.capture());
+        var audit = auditCaptor.getValue();
+        assertThat(audit.getPlatformResponseCode()).isEqualTo("200");
+        assertThat(audit.getPlatformResponseBody()).isEqualTo("SUCCESS");
+        assertThat(audit.getRequestBodyJsonMasked()).contains(
+                "sha256", "verifiedFields", "channelTradeStatus", "FINANCIAL_TRANSACTION");
+        assertThat(audit.getRequestBodyJsonMasked()).doesNotContain("Captured", "authorizationCode",
+                "merchantOrderNo", "acquirerReferenceNumber");
+    }
+
+    /** 终态冲突或回调 CAS 竞争只登记勾兑，不能生成商户通知事件。 */
+    @ParameterizedTest
+    @CsvSource({
+            "SUCCESS,FAILED,SCOTT_CHANNEL_A,true,CHANNEL_MATCH_QUEUED",
+            "FAILED,SUCCESS,SCOTT_CHANNEL_A,true,CHANNEL_MATCH_QUEUED",
+            "PROCESSING,SUCCESS,SCOTT_CHANNEL_A,true,CHANNEL_MATCH_QUEUED",
+            "SUCCESS,SUCCESS,SCOTT_CHANNEL_A,false,TERMINAL_IGNORED",
+            "FAILED,SUCCESS,MPGS,false,SECURITY_REJECTED"
+    })
+    void shouldQueueScottTerminalConflictWithoutSendingAnotherNotification(
+            String currentStatus, String incomingStatus, String storedChannel,
+            boolean expectQueue, String processResult) {
+        TransactionChannelCallbackLogMapper callbackLogMapper = mock(TransactionChannelCallbackLogMapper.class);
+        TransactionChannelCallbackMapper callbackMapper = mock(TransactionChannelCallbackMapper.class);
+        TransactionRecordService recordService = mock(TransactionRecordService.class);
+        when(callbackLogMapper.insertLogical(any())).thenReturn(1);
+        when(callbackMapper.insertLogical(any())).thenReturn(1);
+        when(callbackMapper.updateProcessResultLogical(anyString(), any(), any(), any(), anyString(),
+                any(), any(), any(), anyString(), any(), any())).thenReturn(1);
+        TransactionOperationDO operation = operation();
+        operation.setChannelCode(storedChannel);
+        operation.setTransactionType("PAYMENT");
+        operation.setTransactionStatus(currentStatus);
+        TransactionOrderDO order = order();
+        when(recordService.findScottCallbackOperation(any())).thenReturn(operation);
+        when(recordService.resolveOrderDateTime(operation)).thenReturn(order.getTransactionDateTime());
+        when(recordService.findOrder(order.getTransactionDateTime(), operation.getOperationId())).thenReturn(order);
+        if (expectQueue) {
+            when(recordService.enqueueTerminalCallbackMatch(eq(operation), eq(order), eq(incomingStatus), any()))
+                    .thenReturn(true);
+        }
+        CapturingEventOutboxService outbox = new CapturingEventOutboxService();
+        DefaultTransactionCallbackService callbackService = new DefaultTransactionCallbackService(
+                callbackLogMapper, callbackMapper, recordService, outbox, new TransactionShardingKeyParser());
+        TransactionChannelCallbackCommandDTO command = callbackCommand();
+        command.setChannelCode("SCOTT_CHANNEL_A");
+        command.setRawChannelStatus(incomingStatus);
+        command.setChannelTradeStatus(incomingStatus.equals("SUCCESS")
+                ? ChannelTradeStatus.SUCCESS.getCode() : ChannelTradeStatus.FAILED.getCode());
+
+        TransactionChannelCallbackResultDTO result = callbackService.recordChannelCallback(command);
+
+        assertThat(result.getProcessResult()).isEqualTo(processResult);
+        assertThat(outbox.eventDO).isNull();
+        verify(recordService, times(expectQueue ? 1 : 0))
+                .enqueueTerminalCallbackMatch(eq(operation), eq(order), eq(incomingStatus), any());
+        assertThat(operation.getTransactionStatus()).isEqualTo(currentStatus);
     }
 
     /**
@@ -325,6 +413,69 @@ class DefaultTransactionCallbackServiceTests {
         assertThat(eventOutboxService.eventDO.getEventType())
                 .isEqualTo(TransactionMqConstants.TRANSACTION_CALLBACK_PROCESSED_TAG);
         assertThat(eventOutboxService.eventDO.getTransactionId()).isEqualTo("202607141000000000001");
+    }
+
+    @Test
+    void checkoutAnchorAndFundsNumberUseThePersistedCallbackPartition() {
+        var callbackMapper = mock(TransactionChannelCallbackMapper.class);
+        var recordService = mock(TransactionRecordService.class);
+        String idBody = "261001000000000000001";
+        String checkoutAnchor = idBody + LuhnMod10Utils.calculateCheckDigit(idBody);
+        String fundsBody = "261001000100000000002";
+        String id = fundsBody + LuhnMod10Utils.calculateCheckDigit(fundsBody);
+        var originalTime = LocalDateTime.of(2026, 9, 30, 23, 59, 59, 999_000_000);
+        var operation = operation();
+        operation.setTransactionId(id);
+        operation.setTransactionDateTime(originalTime);
+        operation.setOperationId("OP202609302359599990001");
+        when(callbackMapper.insertLogical(any(TransactionChannelCallbackDO.class))).thenReturn(1);
+        when(callbackMapper.updateProcessResultLogical(anyString(), any(), any(), any(), anyString(),
+                any(), any(), any(), anyString(), any(), any())).thenReturn(1);
+        when(recordService.findOperationByTrustedMpgsCallback(eq(checkoutAnchor), anyString())).thenReturn(operation);
+        when(recordService.findOrder(originalTime, operation.getOperationId())).thenReturn(order());
+        when(recordService.completeByChannelCallback(any(), any(), anyString(), eq(PaymentTransactionStatusEnum.SUCCESS.getCode()),
+                any(), any(), eq("AUTHORIZED"), eq("00"), eq("Approved"))).thenReturn(true);
+        var events = new CapturingEventOutboxService();
+        var service = new DefaultTransactionCallbackService(mock(TransactionChannelCallbackLogMapper.class),
+                callbackMapper, recordService, events, new TransactionShardingKeyParser());
+        var command = callbackCommand();
+        command.setChannelOrderNo(checkoutAnchor);
+        command.setTransactionId(null);
+
+        var result = service.recordChannelCallback(command);
+
+        assertThat(result.getCallbackStatus()).isEqualTo("PROCESSED");
+        assertThat(result.getTransactionId()).isEqualTo(id);
+        assertThat(events.eventDO.getTransactionDateTime()).isEqualTo(originalTime);
+    }
+
+    @Test
+    void unresolvedCheckoutChannelTupleNeverFallsBackToTheOriginalFundsNumber() {
+        var callbackMapper = mock(TransactionChannelCallbackMapper.class);
+        var recordService = mock(TransactionRecordService.class);
+        String idBody = "261001000000000000001";
+        String checkoutAnchor = idBody + LuhnMod10Utils.calculateCheckDigit(idBody);
+        String fundsBody = "261001000100000000002";
+        String originalFundsOrder = fundsBody + LuhnMod10Utils.calculateCheckDigit(fundsBody);
+        when(callbackMapper.insertLogical(any(TransactionChannelCallbackDO.class))).thenReturn(1);
+        when(callbackMapper.updateProcessResultLogical(anyString(), any(), any(), any(), anyString(),
+                any(), any(), any(), any(), any(), any())).thenReturn(1);
+        when(recordService.findOperationByTrustedMpgsCallback(checkoutAnchor, "UNMATCHED-ACTION"))
+                .thenThrow(new DefaultTransactionRecordService.CheckoutChannelTupleUnresolvedException());
+        var service = new DefaultTransactionCallbackService(mock(TransactionChannelCallbackLogMapper.class),
+                callbackMapper, recordService, new CapturingEventOutboxService(), new TransactionShardingKeyParser());
+        var command = callbackCommand();
+        command.setChannelOrderNo(checkoutAnchor);
+        command.setChannelTransactionId("UNMATCHED-ACTION");
+        command.setTransactionId(originalFundsOrder);
+
+        var result = service.recordChannelCallback(command);
+
+        assertThat(result.getCallbackStatus()).isEqualTo("FAILED");
+        assertThat(result.getTransactionId()).isEqualTo("UNKNOWN");
+        verify(recordService, never()).findSourceOperationByTransactionId(anyString());
+        verify(recordService, never()).completeByChannelCallback(any(), any(), anyString(),
+                anyString(), any(), any(), any(), any(), any());
     }
 
     /**

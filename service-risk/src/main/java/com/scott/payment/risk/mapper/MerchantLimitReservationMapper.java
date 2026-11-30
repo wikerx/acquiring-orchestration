@@ -16,6 +16,17 @@ import java.util.List;
 public interface MerchantLimitReservationMapper {
 
     /**
+     * 仅当前非终态版本可移动到下一轮复核。
+     */
+    @Update("""
+            UPDATE risk_merchant_limit_reservation SET update_time = #{now}
+            WHERE id = #{id} AND version = #{version} AND reservation_status = #{status}
+              AND reservation_status IN ('PREPARING','RESERVED') AND deleted = 0 AND update_time < #{now}
+            """)
+    int deferReconciliation(@Param("id") Long id, @Param("version") Integer version,
+                            @Param("status") String status, @Param("now") LocalDateTime now);
+
+    /**
      * 写入一条 PREPARING 状态的限额预占事实，业务唯一键冲突由上层按幂等语义处理。
      *
      * @param record 包含交易、规则、周期及六位小数整数金额单位的预占记录
@@ -27,6 +38,7 @@ public interface MerchantLimitReservationMapper {
               transaction_id, risk_record_no, merchant_id, rule_id, limit_type, currency,
               period_bucket, period_begin_time, period_end_time, amount_units, counter_mode,
               reservation_status, cancel_reason, expires_at, reserved_time, confirmed_time,
+              payment_preparation_key, payment_preparation_generation, payment_transaction_date_time,
               cancelled_time, version, deleted, create_time, update_time
             )
             VALUES
@@ -35,7 +47,8 @@ public interface MerchantLimitReservationMapper {
               #{record.limitType}, #{record.currency}, #{record.periodBucket}, #{record.periodBeginTime},
               #{record.periodEndTime}, #{record.amountUnits}, #{record.counterMode},
               #{record.reservationStatus}, #{record.cancelReason}, #{record.expiresAt},
-              #{record.reservedTime}, #{record.confirmedTime}, #{record.cancelledTime},
+              #{record.reservedTime}, #{record.confirmedTime}, #{record.paymentPreparationKey},
+              #{record.paymentPreparationGeneration}, #{record.paymentTransactionDateTime}, #{record.cancelledTime},
               #{record.version}, #{record.deleted}, #{record.createTime}, #{record.updateTime}
             )
             """)

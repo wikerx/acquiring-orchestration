@@ -1,6 +1,7 @@
 package com.scott.payment.payment.service;
 
 import com.scott.payment.payment.api.internal.dto.PaymentCreateCommandDTO;
+import com.scott.payment.payment.entity.TransactionIdempotencyDO;
 import com.scott.payment.payment.service.dto.PaymentInitialPreparationResultDTO;
 
 /**
@@ -18,4 +19,9 @@ public interface PaymentTransactionPreparationService {
      * @return 本地准备结果
      */
     PaymentInitialPreparationResultDTO prepareInitialTransaction(PaymentCreateCommandDTO commandDTO, String transactionType);
+
+    /** 锁繁忙时使用原规范指纹验证已提交结果，并保留原分片定位时间。 */
+    PaymentInitialPreparationResultDTO recoverExistingInitialTransaction(PaymentCreateCommandDTO commandDTO,
+                                                                         String transactionType,
+                                                                         TransactionIdempotencyDO existing);
 }

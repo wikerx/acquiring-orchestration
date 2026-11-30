@@ -1,5 +1,6 @@
 package com.scott.payment.admin.service;
 
+import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.ChannelCallbackDetailResponse;
 import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.ChannelCallbackQuery;
 import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.ChannelCallbackResponse;
 import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.ChannelInteractionLogResponse;
@@ -8,10 +9,14 @@ import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.MerchantNoti
 import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.MerchantNotificationDeliveryLogResponse;
 import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.MerchantNotificationQuery;
 import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.MerchantNotificationResponse;
+import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.OpenApiAdmissionAttemptQuery;
+import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.OpenApiAdmissionAttemptResponse;
 import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.TransactionDetailResponse;
 import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.TransactionDetailRecordResponse;
 import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.TransactionOperationResponse;
+import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.TransactionOperationSummaryResponse;
 import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.TransactionOperationSearchResponse;
+import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.TransactionOrderSummaryResponse;
 import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.TransactionOrderSearchResponse;
 import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.TransactionOrderResponse;
 import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.TransactionPageQuery;
@@ -23,6 +28,10 @@ import java.time.LocalDateTime;
  * 管理后台交易只读查询服务，位于 service-admin 服务层，直接读取交易备库分表。
  */
 public interface AdminTransactionQueryService {
+
+    /** 用原动作幂等定位固定分片并读取建单前 OpenAPI 拒绝事实。 */
+    OpenApiAdmissionAttemptResponse findOpenApiAdmissionAttempt(OpenApiAdmissionAttemptQuery query,
+                                                              AdminMerchantDataScope scope);
 
     /**
      * 查询交易主单；筛选条件、分页上限和数据范围由方法参数共同限定。
@@ -51,6 +60,9 @@ public interface AdminTransactionQueryService {
      * @return 主单分页和全量统计
      */
     TransactionOrderSearchResponse searchOrders(TransactionPageQuery query);
+
+    /** 查询交易主单全量统计。 */
+    TransactionOrderSummaryResponse summarizeOrders(TransactionPageQuery query);
 
     /**
      * 查询交易动作；筛选条件、分页上限和数据范围由方法参数共同限定。
@@ -81,6 +93,9 @@ public interface AdminTransactionQueryService {
      * @return 查询得到的业务对象、分页结果或空结果
      */
     TransactionOperationSearchResponse searchOperations(TransactionPageQuery query);
+
+    /** 查询交易动作全量统计。 */
+    TransactionOperationSummaryResponse summarizeOperations(TransactionPageQuery query);
 
     /**
      * 查询指定业务单据详情，并执行调用方数据范围校验。
@@ -160,6 +175,11 @@ public interface AdminTransactionQueryService {
      * @return 查询得到的业务对象、分页结果或空结果
      */
     PageResult<ChannelCallbackResponse> pageChannelCallbacks(ChannelCallbackQuery query);
+
+    /** 按回调业务号、分片时间和操作员商户范围查询单条脱敏记录。 */
+    ChannelCallbackDetailResponse channelCallbackDetail(String callbackId, LocalDateTime transactionDateTime,
+                                                        int deliveryPage,
+                                                        AdminMerchantDataScope dataScope);
 
     /**
      * 查询商户通知任务；筛选条件、分页上限和数据范围由方法参数共同限定。

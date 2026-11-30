@@ -779,6 +779,58 @@ class AdminFeeVersioningServiceTests {
     }
 
     /**
+     * 预警规则可与普通交易规则一起保存，且不会继承交易维度或触发普通清分。
+     */
+    @Test
+    void shouldSaveIndependentFixedDisputeEventFees() {
+        Fixture fixture = new Fixture();
+        FeePlanDO plan = templatePlan(1L, "ENABLED", 20L, 3);
+        AtomicReference<FeePlanVersionDO> insertedVersion = new AtomicReference<>();
+        List<FeeRuleDO> insertedRules = new ArrayList<>();
+        when(fixture.planMapper.selectByIdForUpdate(1L)).thenReturn(plan);
+        when(fixture.versionMapper.selectCount(any())).thenReturn(0L);
+        when(fixture.versionMapper.selectOne(any()))
+                .thenReturn(version(20L, 1L, 3, "ACTIVE"))
+                .thenAnswer(invocation -> insertedVersion.get());
+        when(fixture.versionMapper.selectList(any())).thenAnswer(invocation -> List.of(insertedVersion.get()));
+        doAnswer(invocation -> {
+            FeePlanVersionDO row = invocation.getArgument(0);
+            row.setId(21L);
+            insertedVersion.set(row);
+            return 1;
+        }).when(fixture.versionMapper).insert(any(FeePlanVersionDO.class));
+        doAnswer(invocation -> {
+            FeeRuleDO row = invocation.getArgument(0);
+            row.setId(31L + insertedRules.size());
+            insertedRules.add(row);
+            return 1;
+        }).when(fixture.ruleMapper).insert(any(FeeRuleDO.class));
+        when(fixture.ruleMapper.selectList(any())).thenReturn(List.of());
+
+        FeeRuleRequest rdr = new FeeRuleRequest();
+        rdr.setFeeCategory("RDR_FEE");
+        rdr.setFixedAmountUsd(new BigDecimal("15.00000001"));
+        FeeRuleRequest ethoca = standardRule();
+        ethoca.setFeeCategory("ETHOCA_ALERT_FEE");
+        ethoca.setFixedAmountUsd(new BigDecimal("15.00000000"));
+        FeeVersionSaveRequest request = standardVersionRequest();
+        request.setRules(List.of(standardRule(), rdr, ethoca));
+
+        fixture.service.createTemplateVersion(1L, request, 8L, "提交人");
+
+        assertThat(insertedRules).extracting(FeeRuleDO::getFeeCategory)
+                .containsExactly("TRANSACTION_FEE", "RDR_FEE", "ETHOCA_ALERT_FEE");
+        assertThat(insertedRules.subList(1, 3)).allSatisfy(rule -> {
+            assertThat(rule.getTransactionType()).isEqualTo("NONE");
+            assertThat(rule.getPaymentType()).isEqualTo("NONE");
+            assertThat(rule.getChargeTrigger()).isEqualTo("NO_CHARGE");
+            assertThat(rule.getPercentageRate()).isEqualByComparingTo("0");
+        });
+        assertThat(insertedRules.get(1).getFixedAmountUsd()).isEqualByComparingTo("15.00000001");
+        assertThat(insertedRules.get(2).getFixedAmountUsd()).isEqualByComparingTo("15");
+    }
+
+    /**
      * 新费用配置省略交易类型时，服务端必须按费用分类生成受控的原子交易动作。
      */
     @Test
@@ -1573,8 +1625,11 @@ class AdminFeeVersioningServiceTests {
         pending.setSubmitById(8L);
         pending.setSubmitByName("提交人");
         pending.setSettlementCurrency("USD");
+        when(fixture.versionMapper.selectById(21L)).thenReturn(pending);
         when(fixture.versionMapper.selectByIdForUpdate(21L)).thenReturn(pending);
+        when(fixture.planMapper.selectOne(any())).thenReturn(plan);
         when(fixture.planMapper.selectByIdForUpdate(1L)).thenReturn(plan);
+        when(fixture.merchantInfoMapper.selectOne(any())).thenReturn(new BaseMerchantInfoDO());
         when(fixture.versionMapper.selectList(any())).thenReturn(List.of(pending));
         when(fixture.ruleMapper.selectList(any())).thenReturn(List.of());
 
@@ -1588,6 +1643,38 @@ class AdminFeeVersioningServiceTests {
         assertThat(pending.getVersionStatus()).isEqualTo("ACTIVE");
     }
 
+    @Test
+    void shouldLockMerchantPlanAndFeeVersionsInPaymentProtectionOrder() {
+        Fixture fixture = new Fixture();
+        FeePlanDO plan = merchantPlan(1L, "M10001");
+        plan.setCurrentVersionId(20L);
+        FeePlanVersionDO current = version(20L, 1L, 3, "ACTIVE");
+        FeePlanVersionDO pending = version(21L, 1L, 4, "PENDING_REVIEW");
+        pending.setSubmitById(8L);
+        when(fixture.versionMapper.selectById(21L)).thenReturn(pending);
+        when(fixture.planMapper.selectOne(any())).thenReturn(plan);
+        when(fixture.merchantInfoMapper.selectOne(any())).thenReturn(new BaseMerchantInfoDO());
+        when(fixture.planMapper.selectByIdForUpdate(1L)).thenReturn(plan);
+        when(fixture.versionMapper.selectByIdForUpdate(20L)).thenReturn(current);
+        when(fixture.versionMapper.selectByIdForUpdate(21L)).thenReturn(pending);
+        when(fixture.versionMapper.selectList(any())).thenReturn(List.of(current, pending));
+        when(fixture.ruleMapper.selectList(any())).thenReturn(List.of());
+
+        fixture.service.approveVersion(21L, "同意", 9L, "审核人");
+
+        var order = org.mockito.Mockito.inOrder(
+                fixture.merchantInfoMapper, fixture.planMapper, fixture.versionMapper, fixture.approvalEvents);
+        order.verify(fixture.merchantInfoMapper).selectOne(any());
+        order.verify(fixture.planMapper).selectByIdForUpdate(1L);
+        order.verify(fixture.versionMapper).selectByIdForUpdate(20L);
+        order.verify(fixture.versionMapper).selectByIdForUpdate(21L);
+        order.verify(fixture.planMapper).updateById(plan);
+        order.verify(fixture.approvalEvents).publishEvent(
+                org.mockito.ArgumentMatchers.argThat((Object value) ->
+                        value instanceof com.scott.payment.capability.governance.MerchantPaymentFeeChangedEvent event
+                                && "M10001".equals(event.merchantId()) && Long.valueOf(21L).equals(event.versionId())));
+    }
+
     /**
      * 提交人不能审核自己提交的费用版本。
      */
@@ -1597,7 +1684,7 @@ class AdminFeeVersioningServiceTests {
         FeePlanVersionDO pending = version(21L, 1L, 4, "PENDING_REVIEW");
         pending.setSubmitById(8L);
         pending.setSubmitByName("同一人");
-        when(fixture.versionMapper.selectByIdForUpdate(21L)).thenReturn(pending);
+        when(fixture.versionMapper.selectById(21L)).thenReturn(pending);
 
         assertThatThrownBy(() -> fixture.service.approveVersion(21L, "同意", 8L, "同一人"))
                 .isInstanceOf(ServiceException.class)
@@ -1634,7 +1721,9 @@ class AdminFeeVersioningServiceTests {
         FeePlanVersionDO pending = version(21L, 1L, 4, "PENDING_REVIEW");
         pending.setSubmitById(8L);
         pending.setSubmitByName("提交人");
+        when(fixture.versionMapper.selectById(21L)).thenReturn(pending);
         when(fixture.versionMapper.selectByIdForUpdate(21L)).thenReturn(pending);
+        when(fixture.planMapper.selectOne(any())).thenReturn(plan);
         when(fixture.planMapper.selectByIdForUpdate(1L)).thenReturn(plan);
         when(fixture.versionMapper.selectOne(any())).thenReturn(current).thenReturn(null);
         when(fixture.versionMapper.selectList(any())).thenReturn(List.of(pending, current));
@@ -1940,10 +2029,12 @@ class AdminFeeVersioningServiceTests {
                 mock(AdminMerchantSettlementCurrencyService.class);
         private final ManagedCacheInvalidationCoordinator cacheInvalidationCoordinator =
                 mock(ManagedCacheInvalidationCoordinator.class);
+        private final org.springframework.context.ApplicationEventPublisher approvalEvents =
+                mock(org.springframework.context.ApplicationEventPublisher.class);
         private final AdminFeeServiceImpl service = new AdminFeeServiceImpl(
                 planMapper, versionMapper, ruleMapper, tierMapper, simulationMapper, simulationDetailMapper,
                 merchantInfoMapper, new AdminFeeSimulationCalculator(), settlementRateResolver,
-                settlementCurrencyService, cacheInvalidationCoordinator);
+                settlementCurrencyService, cacheInvalidationCoordinator, approvalEvents);
 
         private Fixture() {
             when(settlementCurrencyService.validateConfiguredCurrency(any())).thenReturn("USD");

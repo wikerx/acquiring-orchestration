@@ -40,6 +40,7 @@ import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneId;
 import java.util.HexFormat;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
@@ -205,6 +206,19 @@ public class HostedCheckoutServiceImpl implements HostedCheckoutService {
         return toSessionVO(response);
     }
 
+    @Override
+    public String handleWalletReturn(
+            HostedCheckoutBrowserRequestDTOs.WalletSimulationReturnRequest request) {
+        return paymentInternalClient.handleCheckoutWalletReturn(request).getCheckoutUrl();
+    }
+
+    @Override
+    public java.util.Map<String, String> simulateWallet(HostedCheckoutBrowserRequestDTOs.WalletSimulationRequest request) {
+        return paymentInternalClient.simulateCheckoutWallet(new PaymentCheckoutClientDTOs.WalletSimulationRequest(
+                tokenHash(request.opaqueToken()), request.checkoutSessionId(), request.paymentMethod(), request.action(),
+                toClientBillingInfo(request.billingCardHolderInfo()), request.payerCountry(), request.attemptRequestId()));
+    }
+
     /**
      * 提交一次 Hosted Checkout 付款尝试。
      *
@@ -323,6 +337,7 @@ public class HostedCheckoutServiceImpl implements HostedCheckoutService {
         bankCardMethod.setPaymentMethod(PAYMENT_METHOD_BANK_CARD);
         bankCardMethod.setBrands(List.of());
         target.setAllowedPaymentMethods(List.of(bankCardMethod));
+        target.setIncludeConfiguredNonCardOptions(true);
         target.setCheckoutDomain(resolveCheckoutFrontendBaseUrl());
         target.setLocale(transactionInfo == null ? null : transactionInfo.getLanguage());
         target.setMerchantDisplayName(resolveMerchantDisplayName(requestDTO));
@@ -435,11 +450,16 @@ public class HostedCheckoutServiceImpl implements HostedCheckoutService {
         HostedCheckoutSessionVO vo = new HostedCheckoutSessionVO();
         vo.setCheckoutSessionId(response.getCheckoutSessionId());
         vo.setPageState(response.getPageState());
+        vo.setPaymentLink(response.getPaymentLink());
         vo.setMerchant(toMerchantVO(response.getMerchant()));
         vo.setOrder(toOrderVO(response.getOrder()));
         vo.setPaymentMethods(response.getPaymentMethods() == null ? List.of() : response.getPaymentMethods().stream()
                 .map(this::toPaymentMethodVO)
                 .toList());
+        vo.setPaymentOptions(response.getPaymentOptions() == null ? null : response.getPaymentOptions().stream()
+                .map(this::toPaymentMethodVO)
+                .toList());
+        vo.setPaymentCountryScopes(response.getPaymentCountryScopes());
         vo.setCheckout(toCheckoutVO(response.getCheckout()));
         vo.setPayerInfo(toPayerInfoVO(response.getPayerInfo()));
         vo.setBillingInfo(toBillingInfoVO(response.getBillingInfo()));
@@ -540,6 +560,8 @@ public class HostedCheckoutServiceImpl implements HostedCheckoutService {
         HostedCheckoutSessionVO.MerchantVO target = new HostedCheckoutSessionVO.MerchantVO();
         target.setDisplayName(source.getDisplayName());
         target.setLogoUrl(source.getLogoUrl());
+        target.setSupportedPaymentMethods(source.getSupportedPaymentMethods());
+        target.setSupportedCardBrands(source.getSupportedCardBrands());
         return target;
     }
 
@@ -570,6 +592,8 @@ public class HostedCheckoutServiceImpl implements HostedCheckoutService {
         target.setChannelCode(source.getChannelCode());
         target.setBrands(source.getBrands());
         target.setThreeDsMode(source.getThreeDsMode());
+        target.setServerSubmitAllowed(source.getServerSubmitAllowed());
+        target.setExecutionStatus(source.getExecutionStatus());
         return target;
     }
 

@@ -1,5 +1,10 @@
 package com.scott.payment.payment.service.impl;
 
+import com.scott.payment.link.service.ChannelSingleAmountLimits;
+import com.scott.payment.payment.api.internal.dto.CheckoutWalletSimulationCommand;
+import com.scott.payment.payment.api.internal.dto.WalletSimulationReturnCommand;
+
+import com.alibaba.fastjson2.JSON;
 import com.alibaba.fastjson2.TypeReference;
 import com.baomidou.dynamic.datasource.annotation.DS;
 import com.scott.payment.component.core.enums.ApiResultEnum;
@@ -10,9 +15,11 @@ import com.scott.payment.component.core.openapi.result.OpenApiMessageAudience;
 import com.scott.payment.component.core.openapi.result.OpenApiMessageLocale;
 import com.scott.payment.component.core.openapi.result.OpenApiTransactionProjection;
 import com.scott.payment.component.core.openapi.result.OpenApiTransactionResultProjector;
+import com.scott.payment.component.core.security.OutboundHttpUrlPolicy;
 import com.scott.payment.component.core.util.SensitiveDataMaskUtils;
 import com.scott.payment.component.core.util.identity.PaymentOrderNoGenerator;
 import com.scott.payment.component.db.constant.DataSourceName;
+import com.scott.payment.component.db.systemconfig.service.SystemConfigReadService;
 import com.scott.payment.payment.api.internal.dto.PaymentCheckoutPaymentResultDTO;
 import com.scott.payment.payment.api.internal.dto.PaymentCheckoutPaymentStatusCommandDTO;
 import com.scott.payment.payment.api.internal.dto.PaymentCheckoutPaymentSubmitCommandDTO;
@@ -44,6 +51,7 @@ import com.scott.payment.payment.entity.PaymentCheckoutSecurityEventDO;
 import com.scott.payment.payment.entity.PaymentCheckoutSessionDO;
 import com.scott.payment.payment.entity.PaymentCheckoutTokenDO;
 import com.scott.payment.payment.entity.TransactionMerchantNotificationDO;
+import com.scott.payment.payment.entity.TransactionIdempotencyDO;
 import com.scott.payment.payment.mapper.PaymentCheckoutAttemptMapper;
 import com.scott.payment.payment.mapper.PaymentCheckoutEventMapper;
 import com.scott.payment.payment.mapper.PaymentCheckoutSecurityEventMapper;
@@ -57,10 +65,15 @@ import com.scott.payment.payment.service.PaymentCheckoutService;
 import com.scott.payment.payment.service.PaymentAuthenticationRecordService;
 import com.scott.payment.payment.service.PaymentCheckoutThreeDsService;
 import com.scott.payment.payment.service.PaymentTransactionService;
+import com.scott.payment.payment.service.capability.PaymentPreparationOwnershipService;
+import com.scott.payment.payment.service.capability.PaymentPreparationOwnershipService.CheckoutRecoveryState;
+import com.scott.payment.payment.service.dto.PaymentPreparedChannelRequestDTO;
+import com.scott.payment.payment.service.dto.PaymentRouteResultDTO;
 import com.scott.payment.payment.service.dto.PaymentCheckoutThreeDsResultDTO;
 import com.scott.payment.payment.service.dto.PaymentInitialPreparationResultDTO;
 import com.scott.payment.payment.support.PaymentCheckoutTokenSupport;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
@@ -71,6 +84,7 @@ import lombok.extern.slf4j.Slf4j;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.net.URI;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -78,12 +92,16 @@ import java.security.NoSuchAlgorithmException;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 /**
  * Hosted Checkout 会话与付款尝试编排服务。
@@ -288,6 +306,31 @@ public class DefaultPaymentCheckoutService implements PaymentCheckoutService {
      */
     private PaymentCheckoutCardVaultPublisher cardVaultPublisher;
 
+    /** 只约束关联支付链接的新尝试，3DS 在途续程和普通 Checkout 保持原规则。 */
+    private com.scott.payment.payment.service.link.PaymentLinkCheckoutGuard paymentLinkGuard;
+    private PaymentPreparationOwnershipService preparationOwnership;
+    private SystemConfigReadService systemConfigReadService;
+    private CheckoutWalletSimulationService walletSimulation;
+
+    @Autowired(required = false)
+    void setWalletSimulation(CheckoutWalletSimulationService walletSimulation) {
+        this.walletSimulation = walletSimulation;
+    }
+
+    /** 控制旧收银台会话是否跟随本次交易准入。 */
+    @org.springframework.beans.factory.annotation.Value("${payment.admission.enforcement-enabled:false}")
+    private boolean admissionEnforcementEnabled;
+
+    @Autowired
+    void setPreparationOwnership(PaymentPreparationOwnershipService preparationOwnership) {
+        this.preparationOwnership = preparationOwnership;
+    }
+
+    @Autowired
+    void setSystemConfigReadService(SystemConfigReadService systemConfigReadService) {
+        this.systemConfigReadService = systemConfigReadService;
+    }
+
     /**
      * 创建 Hosted Checkout 默认服务。
      *
@@ -328,6 +371,7 @@ public class DefaultPaymentCheckoutService implements PaymentCheckoutService {
                                          PaymentCheckoutCardEnvelopeService cardEnvelopeService,
                                          PaymentCheckoutCardVaultPublisher cardVaultPublisher,
                                          MerchantNotificationInitialDeliveryService merchantNotificationInitialDeliveryService,
+                                         com.scott.payment.payment.service.link.PaymentLinkCheckoutGuard paymentLinkGuard,
                                          PlatformTransactionManager transactionManager) {
         this.sessionMapper = sessionMapper;
         this.tokenMapper = tokenMapper;
@@ -345,6 +389,7 @@ public class DefaultPaymentCheckoutService implements PaymentCheckoutService {
         this.cardEnvelopeService = cardEnvelopeService;
         this.cardVaultPublisher = cardVaultPublisher;
         this.merchantNotificationInitialDeliveryService = merchantNotificationInitialDeliveryService;
+        this.paymentLinkGuard = paymentLinkGuard;
         this.transactionOperations = new TransactionTemplate(transactionManager);
     }
 
@@ -469,20 +514,34 @@ public class DefaultPaymentCheckoutService implements PaymentCheckoutService {
     @Transactional(rollbackFor = Exception.class)
     public PaymentCheckoutSessionCreateResultDTO createSession(PaymentCheckoutSessionCreateCommandDTO commandDTO) {
         LocalDateTime now = LocalDateTime.now();
+        // 链接截止时间不能在进入本方法前刚过期时触发旧接口的默认 24 小时兜底。
+        if ("PAY_BY_LINK".equals(commandDTO.getRequestSource())
+                && (commandDTO.getExpireTime() == null || !commandDTO.getExpireTime().isAfter(now))) {
+            throw new ServiceException(ApiResultEnum.ORIGINAL_TRANSACTION_REJECTED);
+        }
+        if ("PAY_BY_LINK".equals(commandDTO.getRequestSource())) {
+            paymentLinkGuard.requireOwnedDeadline(commandDTO, now);
+        }
         PaymentCheckoutSessionDO existed = sessionMapper.selectByMerchantRequest(
                 commandDTO.getMerchantId(), commandDTO.getMerchantRequestId());
         if (existed != null) {
-            validateIdempotentFingerprint(existed, commandDTO);
-            IssuedCheckoutToken issuedToken = createToken(existed.getCheckoutSessionId(), existed.getMerchantId(),
-                    existed.getExpireTime(), "IDEMPOTENT_REISSUE", now);
-            tokenMapper.insert(issuedToken.tokenDO());
-            insertEvent(event(existed, null, EVENT_SESSION_REISSUED, PaymentCheckoutProcessStageEnum.SESSION_CREATED,
-                    PaymentCheckoutEventResultEnum.SUCCESS, commandDTO.getTraceId(), null, now));
-            return createResult(existed, issuedToken, true);
+            return reissueSession(existed, commandDTO, now);
         }
 
         PaymentCheckoutSessionDO sessionDO = buildSession(commandDTO, now);
-        sessionMapper.insert(sessionDO);
+        try {
+            sessionMapper.insert(sessionDO);
+        } catch (DuplicateKeyException concurrentCreate) {
+            if (!isDirectCheckout(commandDTO)) {
+                throw concurrentCreate;
+            }
+            PaymentCheckoutSessionDO winner = sessionMapper.selectByMerchantRequestForShare(
+                    commandDTO.getMerchantId(), commandDTO.getMerchantRequestId());
+            if (winner == null) {
+                throw concurrentCreate;
+            }
+            return reissueSession(winner, commandDTO, now);
+        }
         IssuedCheckoutToken issuedToken = createToken(sessionDO.getCheckoutSessionId(), sessionDO.getMerchantId(),
                 sessionDO.getExpireTime(), "SESSION_CREATE", now);
         tokenMapper.insert(issuedToken.tokenDO());
@@ -526,6 +585,97 @@ public class DefaultPaymentCheckoutService implements PaymentCheckoutService {
         insertEvent(event(sessionDO, null, EVENT_SESSION_OPENED, PaymentCheckoutProcessStageEnum.WAITING_PAYER,
                 PaymentCheckoutEventResultEnum.SUCCESS, commandDTO.getTraceId(), null, now));
         return sessionResult(sessionDO, now);
+    }
+
+    @Override
+    @DS(DataSourceName.TRANSACTION)
+    public Map<String, String> simulateWallet(CheckoutWalletSimulationCommand command) {
+        if (walletSimulation == null) {
+            throw new ServiceException(ApiResultEnum.TRANSACTION_TYPE_NOT_SUPPORTED);
+        }
+        LocalDateTime now = LocalDateTime.now();
+        validateTokenAndSession(command.tokenHash(), command.checkoutSessionId(), now,
+                null, null, null, null, null, null);
+        PaymentCheckoutSessionDO session = sessionMapper.selectByCheckoutSessionId(command.checkoutSessionId());
+        if (!walletSimulation.supports(session, command.paymentMethod())) {
+            throw new ServiceException(ApiResultEnum.MERCHANT_PAYMENT_CONFIG_UNAVAILABLE);
+        }
+        var methods = readSessionMethods(session);
+        boolean explicit = isExplicitLinkScope(methods);
+        boolean linked = paymentLinkGuard != null && paymentLinkGuard.isLinkedSession(session.getCheckoutSessionId());
+        if (explicit != linked || !walletScope(methods, explicit).contains(command.paymentMethod())) {
+            throw new ServiceException(ApiResultEnum.MERCHANT_PAYMENT_CONFIG_UNAVAILABLE);
+        }
+        var requestedMethod = Set.of(command.paymentMethod());
+        if ("STATUS".equals(command.action())) {
+            // 已发起尝试继续使用原渠道回读，不受付款页筛选或后续国家配置影响。
+            return walletSimulation.execute(session, command.paymentMethod(), command.action(), linked, null);
+        }
+        if (!linked) {
+            var prefill = parseCheckoutSnapshot(session.getBillingInfoJson(),
+                    PaymentCreateCommandDTO.BillingCardHolderInfoDTO.class);
+            String country = firstText(command.payerCountry(),
+                    firstText(prefill == null ? null : prefill.getCountry(), session.getPayerCountry()));
+            if (resolveHostedNonCardMethods(session, requestedMethod, () -> country).isEmpty()) {
+                throw new ServiceException(ApiResultEnum.MERCHANT_PAYMENT_CONFIG_UNAVAILABLE);
+            }
+            if (command.payerCountry() == null && command.attemptRequestId() == null) {
+                return walletSimulation.execute(session, command.paymentMethod(), command.action());
+            }
+            var billing = prefill == null ? new PaymentCreateCommandDTO.BillingCardHolderInfoDTO() : prefill;
+            billing.setCountry(country);
+            return command.attemptRequestId() == null
+                    ? walletSimulation.execute(session, command.paymentMethod(), command.action(), false, billing)
+                    : walletSimulation.execute(session, command.paymentMethod(), command.action(), false, billing, command.attemptRequestId());
+        }
+        var billing = command.billingCardHolderInfo();
+        if (billing == null || !StringUtils.hasText(billing.getFirstName())
+                || !StringUtils.hasText(billing.getLastName()) || billing.getEmail() == null
+                || !billing.getEmail().matches("^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$")
+                || billing.getCountry() == null || !billing.getCountry().matches("[A-Z]{3}")) {
+            throw new ServiceException(ApiResultEnum.PARAM_INVALID);
+        }
+        if (resolveHostedNonCardMethods(session, requestedMethod, billing::getCountry).isEmpty()) {
+            throw new ServiceException(ApiResultEnum.MERCHANT_PAYMENT_CONFIG_UNAVAILABLE);
+        }
+        if (command.attemptRequestId() == null) {
+            return walletSimulation.execute(session, command.paymentMethod(), command.action(), true, toCoreBillingInfo(billing));
+        }
+        return walletSimulation.execute(session, command.paymentMethod(), command.action(), true,
+                toCoreBillingInfo(billing), command.attemptRequestId());
+    }
+
+    @Override
+    @DS(DataSourceName.TRANSACTION)
+    public PaymentCheckoutSessionCreateResultDTO handleWalletReturn(WalletSimulationReturnCommand command) {
+        if (walletSimulation == null) {
+            throw new ServiceException(ApiResultEnum.TRANSACTION_TYPE_NOT_SUPPORTED);
+        }
+        String checkoutSessionId = walletSimulation.returned(command.returnToken(), command.transactionId());
+        String resultBase = null;
+        if (paymentLinkGuard != null && paymentLinkGuard.isLinkedSession(checkoutSessionId)) {
+            // 与 OpenAPI 使用同一平台配置，兼容已固化了旧入口 origin 的链接。
+            resultBase = systemConfigReadService.findEnabledValue("platform.checkout.frontend-base-url")
+                    .filter(OutboundHttpUrlPolicy::isStructurallyValid)
+                    .map(base -> base.replaceFirst("/+$", ""))
+                    .orElseThrow(() -> new ServiceException(ApiResultEnum.MERCHANT_PAYMENT_CONFIG_UNAVAILABLE));
+        }
+        String checkoutResultBase = resultBase;
+        return transactionOperations.execute(status -> {
+            LocalDateTime now = LocalDateTime.now();
+            PaymentCheckoutSessionDO session = sessionMapper.selectByCheckoutSessionIdForUpdate(checkoutSessionId);
+            if (session == null) {
+                throw new ServiceException(ApiResultEnum.UNAUTHORIZED);
+            }
+            IssuedCheckoutToken issuedToken = createToken(session.getCheckoutSessionId(), session.getMerchantId(),
+                    session.getExpireTime(), "WALLET_CHANNEL_RETURN", now);
+            tokenMapper.insert(issuedToken.tokenDO());
+            insertEvent(event(session, null, EVENT_SESSION_REISSUED,
+                    PaymentCheckoutProcessStageEnum.RESULT_RENDERED,
+                    PaymentCheckoutEventResultEnum.SUCCESS, null, null, now));
+            return createResult(session, issuedToken, true,
+                    checkoutResultBase == null ? session.getCheckoutDomain() : checkoutResultBase);
+        });
     }
 
     /**
@@ -588,7 +738,7 @@ public class DefaultPaymentCheckoutService implements PaymentCheckoutService {
                 throw new ServiceException(ApiResultEnum.INTERNAL_SERVER_ERROR.getCode(), "checkout payment submission failed");
             }
             if (context.duplicate()) {
-                return paymentResult(context.sessionDO(), context.attemptDO());
+                return recoverCorePreparation(context.sessionDO(), context.attemptDO());
             }
 
             PaymentInitialPreparationResultDTO corePreparation;
@@ -599,14 +749,31 @@ public class DefaultPaymentCheckoutService implements PaymentCheckoutService {
                             "payment core preparation returned no transaction");
                 }
             } catch (RuntimeException exception) {
+                if (exception instanceof ServiceException serviceException
+                        && ApiResultEnum.TRANSACTION_ACTION_IN_PROGRESS.getCode().equals(serviceException.getCode())) {
+                    logPreChannelFailure(context, "CORE_PREPARE_UNKNOWN", exception);
+                    return waitForCorePreparation(context);
+                }
                 logPreChannelFailure(context, "CORE_PREPARE", exception);
-                return applyPreChannelFailure(context);
+                return applyPreChannelFailure(context, true);
             }
-            if (corePreparation.isDuplicate() || !corePreparation.isCallChannel()) {
-                return applyPaymentCoreResult(context.sessionDO(), context.attemptDO(), corePreparation.getResultDTO());
+            boolean observationOnly = corePreparation.isDuplicate() || !corePreparation.isCallChannel();
+            boolean hasCommittedLocation = corePreparation.getCommittedTransactionDateTime() != null;
+            if (observationOnly && !hasCommittedLocation && preparationOwnership != null) {
+                return waitForCorePreparation(context);
             }
-            PaymentCheckoutAttemptDO preparedAttempt = markCorePrepared(
-                    context.sessionDO(), context.attemptDO(), corePreparation);
+            PaymentCheckoutAttemptDO preparedAttempt;
+            try {
+                preparedAttempt = observationOnly && !hasCommittedLocation
+                        ? context.attemptDO()
+                        : markCorePrepared(context.sessionDO(), context.attemptDO(), corePreparation);
+            } catch (RuntimeException exception) {
+                logPreChannelFailure(context, "CORE_ASSOCIATION_UNKNOWN", exception);
+                return waitForCorePreparation(context);
+            }
+            if (observationOnly) {
+                return applyPaymentCoreResult(context.sessionDO(), preparedAttempt, corePreparation.getResultDTO());
+            }
             context = new PaymentSubmissionContext(context.sessionDO(), preparedAttempt,
                     context.threeDsReturnUrl(), context.threeDsReturnTokenHash(), false);
 
@@ -647,7 +814,7 @@ public class DefaultPaymentCheckoutService implements PaymentCheckoutService {
     }
 
     /**
-     * 查询最新付款状态；处理中页面轮询只允许收敛已超过服务端截止时间的前置 3DS 状态，不能推进资金交易。
+     * 查询最新付款状态，可按权威回执收敛本地准备和前置 3DS，不推进资金交易。
      *
      * @param commandDTO token 摘要、会话号和可选尝试号
      * @return 当前尝试对应的结果页视图
@@ -659,6 +826,14 @@ public class DefaultPaymentCheckoutService implements PaymentCheckoutService {
                 commandDTO.getTraceId(), commandDTO.getClientIpHash(), commandDTO.getUserAgentHash(), null, null, null);
         PaymentCheckoutSessionDO loadedSession = sessionMapper.selectByCheckoutSessionId(tokenDO.getCheckoutSessionId());
         PaymentCheckoutAttemptDO resolvedAttempt = resolveAttempt(loadedSession, commandDTO.getCheckoutAttemptId());
+        if (walletSimulation != null && walletSimulation.isSimulationAttempt(resolvedAttempt)) {
+            walletSimulation.recover(loadedSession, resolvedAttempt);
+            return paymentResult(sessionMapper.selectByCheckoutSessionId(tokenDO.getCheckoutSessionId()),
+                    attemptMapper.selectByCheckoutAttemptId(resolvedAttempt.getCheckoutAttemptId()));
+        }
+        if (canRecoverCorePreparation(loadedSession, resolvedAttempt)) {
+            return recoverCorePreparation(loadedSession, resolvedAttempt);
+        }
         PaymentStatusContext statusContext = transactionOperations.execute(
                 status -> convergeTimedOutThreeDs(loadedSession, resolvedAttempt, now));
         PaymentCheckoutSessionDO sessionDO = statusContext == null ? loadedSession : statusContext.sessionDO();
@@ -990,19 +1165,53 @@ public class DefaultPaymentCheckoutService implements PaymentCheckoutService {
         sessionDO.setOrderSubject(commandDTO.getOrderSubject());
         sessionDO.setOrderDescription(commandDTO.getOrderDescription());
         sessionDO.setOrderItemsJson(commandDTO.getOrderItemsJson());
-        List<PaymentCheckoutSessionCreateCommandDTO.AllowedPaymentMethodDTO> allowedMethods = cardCapabilityService == null
-                ? defaultAllowedPaymentMethods(commandDTO.getAllowedPaymentMethods())
-                : cardCapabilityService.resolveAllowedMethods(commandDTO.getMerchantId(), commandDTO.getAllowedPaymentMethods());
+        sessionDO.setBillingInfoJson(commandDTO.getBillingInfoJson());
+        boolean explicitLinkScope = commandDTO.isExplicitLinkMethodScope();
+        if (explicitLinkScope && (!"PAY_BY_LINK".equals(commandDTO.getRequestSource())
+                || commandDTO.getAllowedPaymentMethods() == null || commandDTO.getAllowedPaymentMethods().isEmpty())) {
+            throw new ServiceException(ApiResultEnum.PARAM_INVALID);
+        }
+        List<PaymentCheckoutSessionCreateCommandDTO.AllowedPaymentMethodDTO> allowedMethods;
+        if (explicitLinkScope) {
+            allowedMethods = List.copyOf(commandDTO.getAllowedPaymentMethods());
+            allowedMethods.forEach(method -> method.setLinkScopeVerified(true));
+        } else {
+            List<PaymentCheckoutSessionCreateCommandDTO.AllowedPaymentMethodDTO> resolvedMethods = cardCapabilityService == null
+                    ? defaultAllowedPaymentMethods(commandDTO.getAllowedPaymentMethods())
+                    : cardCapabilityService.resolveAllowedMethods(commandDTO.getMerchantId(), commandDTO.getAllowedPaymentMethods());
+            // 普通 Hosted Checkout 的基础快照仍由银行卡契约承载；钱包等非卡方式必须经过下方
+            // 独立的授权、费率、币种和唯一路由核验后才能写入 hostedNonCardVerified 快照。
+            // 不能把商户路由画像中的全部方式直接塞入 V1 银行卡快照，否则既会触发旧契约校验，
+            // 也会让未经本次订单条件核验的钱包混入付款页。
+            allowedMethods = resolvedMethods.stream()
+                    .filter(method -> PAYMENT_METHOD_BANK_CARD.equals(normalizeCode(method.getPaymentMethod())))
+                    .toList();
+        }
+        boolean discoverNonCard = !explicitLinkScope && isDirectCheckout(commandDTO)
+                && commandDTO.isIncludeConfiguredNonCardOptions()
+                && PaymentTransactionTypeEnum.PAYMENT.getCode().equals(normalizePaymentAction(sessionDO.getPaymentAction()));
+        sessionDO.setChannelCode(explicitLinkScope ? null : resolveChannelCode(allowedMethods));
+        if (discoverNonCard) {
+            var nonCardMethods = discoverHostedNonCardScopes(sessionDO, null).keySet().stream()
+                    .map(this::hostedNonCardMethod).toList();
+            if (!nonCardMethods.isEmpty()) {
+                nonCardMethods.forEach(method -> method.setHostedNonCardVerified(true));
+                var sessionMethods = new ArrayList<>(allowedMethods);
+                sessionMethods.addAll(nonCardMethods);
+                allowedMethods = sessionMethods;
+            }
+        }
         sessionDO.setAllowedPaymentMethodsJson(JsonUtils.toJsonString(allowedMethods));
-        sessionDO.setSelectedPaymentMethod(PAYMENT_METHOD_BANK_CARD);
+        boolean hasCardOption = allowedMethods.stream()
+                .anyMatch(method -> PAYMENT_METHOD_BANK_CARD.equals(method.getPaymentMethod()));
+        sessionDO.setSelectedPaymentMethod((!explicitLinkScope && !discoverNonCard) || hasCardOption
+                ? PAYMENT_METHOD_BANK_CARD : null);
         sessionDO.setSelectedPaymentBrand(null);
-        sessionDO.setChannelCode(resolveChannelCode(allowedMethods));
         sessionDO.setMerchantDisplayName(commandDTO.getMerchantDisplayName());
         sessionDO.setMerchantLogoUrl(commandDTO.getMerchantLogoUrl());
         sessionDO.setMerchantNotifyUrl(commandDTO.getMerchantNotifyUrl());
         sessionDO.setSubMerchantInfoJson(commandDTO.getSubMerchantInfoJson());
         sessionDO.setPayerInfoJson(commandDTO.getPayerInfoJson());
-        sessionDO.setBillingInfoJson(commandDTO.getBillingInfoJson());
         sessionDO.setShippingInfoJson(commandDTO.getShippingInfoJson());
         sessionDO.setRedirectUrl(commandDTO.getRedirectUrl());
         sessionDO.setLocale(defaultIfBlank(commandDTO.getLocale(), "en-US"));
@@ -1013,7 +1222,9 @@ public class DefaultPaymentCheckoutService implements PaymentCheckoutService {
         sessionDO.setMaxAttemptCount(LEGACY_UNBOUNDED_MAX_ATTEMPT_COUNT);
         sessionDO.setAttemptCount(0);
         sessionDO.setCheckoutDomain(commandDTO.getCheckoutDomain());
-        sessionDO.setExpireTime(resolveExpireTime(commandDTO.getExpireTime(), now));
+        // 链接期限已由领域核对冻结事实，普通收银台仍保留既有 24 小时上限。
+        sessionDO.setExpireTime("PAY_BY_LINK".equals(commandDTO.getRequestSource())
+                ? commandDTO.getExpireTime() : resolveExpireTime(commandDTO.getExpireTime(), now));
         sessionDO.setVersion(0);
         sessionDO.setDeleted(0);
         sessionDO.setCreateTime(now);
@@ -1051,10 +1262,17 @@ public class DefaultPaymentCheckoutService implements PaymentCheckoutService {
     private PaymentCheckoutSessionCreateResultDTO createResult(PaymentCheckoutSessionDO sessionDO,
                                                                IssuedCheckoutToken issuedToken,
                                                                boolean idempotentHit) {
+        return createResult(sessionDO, issuedToken, idempotentHit, sessionDO.getCheckoutDomain());
+    }
+
+    private PaymentCheckoutSessionCreateResultDTO createResult(PaymentCheckoutSessionDO sessionDO,
+                                                               IssuedCheckoutToken issuedToken,
+                                                               boolean idempotentHit,
+                                                               String checkoutDomain) {
         PaymentCheckoutSessionCreateResultDTO resultDTO = new PaymentCheckoutSessionCreateResultDTO();
         resultDTO.setCheckoutSessionId(sessionDO.getCheckoutSessionId());
         resultDTO.setCheckoutTokenId(issuedToken.tokenDO().getCheckoutTokenId());
-        resultDTO.setCheckoutUrl(buildCheckoutUrl(sessionDO.getCheckoutDomain(), issuedToken.opaqueToken()));
+        resultDTO.setCheckoutUrl(buildCheckoutUrl(checkoutDomain, issuedToken.opaqueToken()));
         resultDTO.setCheckoutStatus(sessionDO.getCheckoutStatus());
         resultDTO.setExpireTime(sessionDO.getExpireTime());
         resultDTO.setIdempotentHit(idempotentHit);
@@ -1094,7 +1312,8 @@ public class DefaultPaymentCheckoutService implements PaymentCheckoutService {
         attemptDO.setChannelRequestAmount(sessionDO.getLabelAmount());
         attemptDO.setOperationId("OP" + globalIdGenerator.nextId());
         attemptDO.setTransactionId(globalIdGenerator.nextId());
-        attemptDO.setTransactionDateTime(now);
+        // 入库前对齐核心锚点，避免 DATETIME(3) 舍入而跨越季度边界。
+        attemptDO.setTransactionDateTime(now.truncatedTo(ChronoUnit.MILLIS));
         attemptDO.setChannelCode(sessionDO.getChannelCode());
         fillMaskedCardInfo(attemptDO, commandDTO.getCardInfo());
         attemptDO.setThreeDsRequired(0);
@@ -1125,6 +1344,9 @@ public class DefaultPaymentCheckoutService implements PaymentCheckoutService {
         }
 
         ensureSessionPayable(sessionDO, now);
+        if (paymentLinkGuard != null) {
+            paymentLinkGuard.requireNewSubmissionAllowed(sessionDO.getCheckoutSessionId(), now);
+        }
         decryptCardDataIfRequired(commandDTO, sessionDO);
         ensurePaymentMethodAllowed(sessionDO, commandDTO);
         PaymentCheckoutAttemptDO attemptDO = buildAttempt(sessionDO, commandDTO, now);
@@ -1201,17 +1423,129 @@ public class DefaultPaymentCheckoutService implements PaymentCheckoutService {
         return paymentTransactionService.preparePayment(createCommand);
     }
 
+    private PaymentCheckoutPaymentResultDTO waitForCorePreparation(PaymentSubmissionContext context) {
+        PaymentCheckoutAttemptDO attempt = context.attemptDO();
+        attemptMapper.markCorePreparationUnknownCas(attempt.getCheckoutAttemptId(), attempt.getVersion(), LocalDateTime.now());
+        return paymentResult(context.sessionDO(), attempt);
+    }
+
+    private boolean canRecoverCorePreparation(PaymentCheckoutSessionDO session, PaymentCheckoutAttemptDO attempt) {
+        return preparationOwnership != null && session != null && attempt != null
+                && Objects.equals(session.getLastAttemptId(), attempt.getCheckoutAttemptId())
+                && PaymentCheckoutSessionStatusEnum.PROCESSING.getCode().equals(session.getCheckoutStatus())
+                && PaymentCheckoutAttemptStatusEnum.CARD_SUBMITTED.getCode().equals(attempt.getAttemptStatus())
+                && !StringUtils.hasText(attempt.getChannelRequestId())
+                && (PaymentCheckoutProcessStageEnum.WAITING_CORE_PREPARATION.getCode().equals(attempt.getProcessStage())
+                    || PaymentCheckoutProcessStageEnum.CARD_SUBMITTED.getCode().equals(attempt.getProcessStage()));
+    }
+
+    private PaymentCheckoutPaymentResultDTO recoverCorePreparation(PaymentCheckoutSessionDO session,
+                                                                    PaymentCheckoutAttemptDO attempt) {
+        if (!canRecoverCorePreparation(session, attempt)) {
+            return paymentResult(session, attempt);
+        }
+        try {
+            String transactionType = normalizePaymentAction(session.getPaymentAction());
+            // 普通 CARD_SUBMITTED 也可能是进程中断，租约有效时仍由前台持有原付款上下文。
+            boolean requireExpiredLease = PaymentCheckoutProcessStageEnum.CARD_SUBMITTED.getCode()
+                    .equals(attempt.getProcessStage());
+            var authority = preparationOwnership.recoverCheckoutPreparation(
+                    session.getMerchantId(), session.getMerchantOrderNo(), attempt.getAttemptRequestId(),
+                    transactionType, attempt.getTransactionId(), attempt.getOperationId(), attempt.getTransactionDateTime(),
+                    requireExpiredLease);
+            if (authority.state() == CheckoutRecoveryState.TERMINATED) {
+                return applyConfirmedPreparationTermination(session, attempt);
+            }
+            TransactionIdempotencyDO operation = authority.operation();
+            if (authority.state() != CheckoutRecoveryState.ATTACHED || operation == null
+                    || !StringUtils.hasText(operation.getResultSnapshot())) {
+                return paymentResult(session, attempt);
+            }
+            PaymentCreateResultDTO result = JsonUtils.parseObject(operation.getResultSnapshot(), PaymentCreateResultDTO.class);
+            if (result == null || !Objects.equals(result.getTransactionId(), operation.getTransactionId())
+                    || !Objects.equals(result.getOperationId(), operation.getOperationId())) {
+                return paymentResult(session, attempt);
+            }
+            PaymentPersistedResultSupport.overwriteLatestIdempotencyStatus(result, operation.getTransactionStatus());
+            PaymentInitialPreparationResultDTO recovery = PaymentInitialPreparationResultDTO.duplicate(result);
+            recovery.setCommittedTransactionDateTime(operation.getTransactionDateTime());
+            PaymentCheckoutAttemptDO associated = markCorePrepared(session, attempt, recovery);
+            return applyPaymentCoreResult(session, associated, result);
+        } catch (RuntimeException failure) {
+            // 主库或关联 CAS 暂不可确认时保留原尝试，后续轮询继续回读。
+            log.warn("收银台核心准备回读待重试, event: CHECKOUT_CORE_PREPARATION_READ_RETRY, checkoutAttemptId: {}, errorType: {}",
+                    attempt.getCheckoutAttemptId(), failure.getClass().getSimpleName());
+            return paymentResult(session, attempt);
+        }
+    }
+
+    private PaymentCheckoutPaymentResultDTO applyConfirmedPreparationTermination(
+            PaymentCheckoutSessionDO session, PaymentCheckoutAttemptDO attempt) {
+        PaymentStatusContext failed = transactionOperations.execute(status -> {
+            LocalDateTime now = LocalDateTime.now();
+            String stage = PaymentCheckoutProcessStageEnum.RESULT_RENDERED.getCode();
+            int completed = attemptMapper.markResultCas(attempt.getCheckoutAttemptId(),
+                    PaymentCheckoutAttemptStatusEnum.FAILED.getCode(), stage, null, null, null,
+                    PaymentFailureReasonEnum.CHANNEL_REQUEST_NOT_SENT.getCode(), null,
+                    DEFAULT_PAYER_FAILURE_MESSAGE, paymentSnapshot(PaymentCheckoutPageStateEnum.FAILED_RETRYABLE, null),
+                    attempt.getVersion(), now);
+            if (completed != 1) {
+                return null;
+            }
+            int sessionUpdated = sessionMapper.markFailedCas(session.getCheckoutSessionId(),
+                    PaymentCheckoutSessionStatusEnum.FAILED.getCode(), stage, session.getVersion(), now);
+            if (sessionUpdated != 1) {
+                status.setRollbackOnly();
+                return null;
+            }
+            var latestSession = sessionMapper.selectByCheckoutSessionId(session.getCheckoutSessionId());
+            var latestAttempt = attemptMapper.selectByCheckoutAttemptId(attempt.getCheckoutAttemptId());
+            insertEvent(event(latestSession, latestAttempt, EVENT_PRE_CHANNEL_FAILED,
+                    PaymentCheckoutProcessStageEnum.RESULT_RENDERED, PaymentCheckoutEventResultEnum.FAILED,
+                    null, attempt.getAttemptRequestId(), now));
+            return new PaymentStatusContext(latestSession, latestAttempt, false);
+        });
+        return failed == null ? paymentResult(session, attempt) : paymentResult(failed.sessionDO(), failed.attemptDO());
+    }
+
     /**
-     * 把核心生成的权威路由和渠道请求身份同步到收银台尝试，供 3DS 和回跳恢复。
+     * 把核心权威身份同步到原收银台尝试和会话，两个 CAS 同事务提交。
      */
     private PaymentCheckoutAttemptDO markCorePrepared(PaymentCheckoutSessionDO sessionDO,
                                                       PaymentCheckoutAttemptDO attemptDO,
                                                       PaymentInitialPreparationResultDTO preparation) {
+        if (preparation.getCommittedTransactionDateTime() == null && preparation.getCommandDTO() == null) {
+            throw new ServiceException(ApiResultEnum.TRANSACTION_ACTION_IN_PROGRESS);
+        }
+        return transactionOperations.execute(status -> associateCoreIdentity(sessionDO, attemptDO, preparation));
+    }
+
+    private PaymentCheckoutAttemptDO associateCoreIdentity(PaymentCheckoutSessionDO sessionDO,
+                                                            PaymentCheckoutAttemptDO attemptDO,
+                                                            PaymentInitialPreparationResultDTO preparation) {
+        PaymentCreateCommandDTO command = preparation.getCommandDTO();
+        PaymentRouteResultDTO route = preparation.getRouteResultDTO();
+        PaymentPreparedChannelRequestDTO request = preparation.getPreparedChannelRequestDTO();
         String authoritativeOperationId = preparation.getResultDTO().getOperationId();
         String authoritativeTransactionId = preparation.getResultDTO().getTransactionId();
-        LocalDateTime authoritativeTransactionTime = preparation.getCommandDTO().getTransactionDateTime();
-        String authoritativeChannelCode = preparation.getRouteResultDTO().getChannelCode();
-        Long authoritativeMidConfigId = preparation.getRouteResultDTO().getMidConfigId();
+        LocalDateTime authoritativeTransactionTime = preparation.getCommittedTransactionDateTime() != null
+                ? preparation.getCommittedTransactionDateTime() : command.getTransactionDateTime();
+        if (!StringUtils.hasText(authoritativeOperationId) || !StringUtils.hasText(authoritativeTransactionId)
+                || authoritativeTransactionTime == null) {
+            throw new ServiceException(ApiResultEnum.TRANSACTION_ACTION_IN_PROGRESS);
+        }
+        String authoritativeChannelCode = route == null ? attemptDO.getChannelCode() : route.getChannelCode();
+        Long authoritativeMidConfigId = route == null ? attemptDO.getChannelMidConfigId() : route.getMidConfigId();
+        String channelOrderNo = request == null ? attemptDO.getChannelOrderNo() : request.getChannelOrderNo();
+        String channelTransactionId = request == null ? attemptDO.getChannelTransactionId() : request.getChannelTransactionId();
+        String channelRequestId = request == null ? attemptDO.getChannelRequestId() : request.getRequestId();
+        String currency = command == null ? attemptDO.getChannelRequestCurrency() : command.getTransactionCurrency();
+        BigDecimal amount = command == null ? attemptDO.getChannelRequestAmount() : command.getTransactionAmount();
+        if (request == null && Objects.equals(attemptDO.getOperationId(), authoritativeOperationId)
+                && Objects.equals(attemptDO.getTransactionId(), authoritativeTransactionId)
+                && Objects.equals(attemptDO.getTransactionDateTime(), authoritativeTransactionTime)) {
+            return attemptDO;
+        }
         LocalDateTime now = LocalDateTime.now();
         int updated = attemptMapper.markCorePreparedCas(
                 attemptDO.getCheckoutAttemptId(),
@@ -1220,11 +1554,11 @@ public class DefaultPaymentCheckoutService implements PaymentCheckoutService {
                 authoritativeTransactionTime,
                 authoritativeChannelCode,
                 authoritativeMidConfigId,
-                preparation.getPreparedChannelRequestDTO().getChannelOrderNo(),
-                preparation.getPreparedChannelRequestDTO().getChannelTransactionId(),
-                preparation.getPreparedChannelRequestDTO().getRequestId(),
-                preparation.getCommandDTO().getTransactionCurrency(),
-                preparation.getCommandDTO().getTransactionAmount(),
+                channelOrderNo,
+                channelTransactionId,
+                channelRequestId,
+                currency,
+                amount,
                 attemptDO.getVersion(),
                 now);
         if (updated != 1) {
@@ -1253,11 +1587,11 @@ public class DefaultPaymentCheckoutService implements PaymentCheckoutService {
         attemptDO.setTransactionDateTime(authoritativeTransactionTime);
         attemptDO.setChannelCode(authoritativeChannelCode);
         attemptDO.setChannelMidConfigId(authoritativeMidConfigId);
-        attemptDO.setChannelOrderNo(preparation.getPreparedChannelRequestDTO().getChannelOrderNo());
-        attemptDO.setChannelTransactionId(preparation.getPreparedChannelRequestDTO().getChannelTransactionId());
-        attemptDO.setChannelRequestId(preparation.getPreparedChannelRequestDTO().getRequestId());
-        attemptDO.setChannelRequestCurrency(preparation.getCommandDTO().getTransactionCurrency());
-        attemptDO.setChannelRequestAmount(preparation.getCommandDTO().getTransactionAmount());
+        attemptDO.setChannelOrderNo(channelOrderNo);
+        attemptDO.setChannelTransactionId(channelTransactionId);
+        attemptDO.setChannelRequestId(channelRequestId);
+        attemptDO.setChannelRequestCurrency(currency);
+        attemptDO.setChannelRequestAmount(amount);
         return attemptDO;
     }
 
@@ -1405,10 +1739,25 @@ public class DefaultPaymentCheckoutService implements PaymentCheckoutService {
      * 收敛渠道提交前的路由、策略或 3DS 编排异常，避免付款尝试永久停留在 CARD_SUBMITTED。
      */
     private PaymentCheckoutPaymentResultDTO applyPreChannelFailure(PaymentSubmissionContext context) {
+        return applyPreChannelFailure(context, false);
+    }
+
+    /** 收敛尚未调用渠道的失败；仅核心准备事务已回滚时容许订单确实不存在，其他清理失败继续上抛。 */
+    private PaymentCheckoutPaymentResultDTO applyPreChannelFailure(PaymentSubmissionContext context,
+                                                                   boolean corePreparationFailed) {
         LocalDateTime now = LocalDateTime.now();
         // 前置编排失败尚未调用渠道，但已准备的核心交易必须幂等收敛，避免永久停留在准备态。
-        failPreparedCoreTransaction(context.attemptDO(), PaymentFailureReasonEnum.ROUTE_FAILED.getCode(),
-                "checkout routing or 3DS preparation failed");
+        try {
+            failPreparedCoreTransaction(context.attemptDO(), PaymentFailureReasonEnum.ROUTE_FAILED.getCode(),
+                    "checkout routing or 3DS preparation failed");
+        } catch (ServiceException exception) {
+            // 仅核心准备本身失败时，允许已回滚、确实不存在的核心记录；其他清理异常仍保持未知状态。
+            if (!corePreparationFailed || !ApiResultEnum.ORDER_NOT_FOUND.getCode().equals(exception.getCode())) {
+                throw exception;
+            }
+            log.warn("收银台核心准备已回滚, event: CHECKOUT_CORE_PREPARE_ROLLED_BACK, checkoutSessionId: {}, checkoutAttemptId: {}",
+                    context.sessionDO().getCheckoutSessionId(), context.attemptDO().getCheckoutAttemptId());
+        }
         PaymentCheckoutAttemptDO latestAttempt = markAttemptResult(context.attemptDO(),
                 PaymentCheckoutAttemptStatusEnum.FAILED,
                 PaymentCheckoutProcessStageEnum.RESULT_RENDERED,
@@ -1617,12 +1966,19 @@ public class DefaultPaymentCheckoutService implements PaymentCheckoutService {
     }
 
     /**
-     * 组装收银台展示视图，使用创建时快照，避免商户后续配置变更影响已创建会话。
+     * 组装收银台视图：付款授权使用创建时快照，辅助品牌轮转单独读取当前商户能力。
      */
     private PaymentCheckoutSessionQueryResultDTO sessionResult(PaymentCheckoutSessionDO sessionDO, LocalDateTime serverTime) {
         PaymentCheckoutSessionQueryResultDTO resultDTO = new PaymentCheckoutSessionQueryResultDTO();
         resultDTO.setCheckoutSessionId(sessionDO.getCheckoutSessionId());
         resultDTO.setPageState(toPageState(sessionDO).getCode());
+        boolean linked = paymentLinkGuard != null && paymentLinkGuard.isLinkedSession(sessionDO.getCheckoutSessionId());
+        if (linked) {
+            resultDTO.setPaymentLink(true);
+        }
+        boolean basePayable = mayStartPayment(sessionDO);
+        boolean newSubmissionAllowed = basePayable && (paymentLinkGuard == null
+                || paymentLinkGuard.allowsNewSubmissionRead(sessionDO.getCheckoutSessionId(), serverTime));
         PaymentCheckoutSessionQueryResultDTO.MerchantDTO merchantDTO = new PaymentCheckoutSessionQueryResultDTO.MerchantDTO();
         merchantDTO.setDisplayName(sessionDO.getMerchantDisplayName());
         merchantDTO.setLogoUrl(sessionDO.getMerchantLogoUrl());
@@ -1636,22 +1992,83 @@ public class DefaultPaymentCheckoutService implements PaymentCheckoutService {
         orderDTO.setCurrencyExponent(sessionDO.getCurrencyExponent());
         orderDTO.setItemsJson(sessionDO.getOrderItemsJson());
         resultDTO.setOrder(orderDTO);
-        resultDTO.setPaymentMethods(parsePaymentMethods(sessionDO.getAllowedPaymentMethodsJson()));
+        List<PaymentCheckoutSessionCreateCommandDTO.AllowedPaymentMethodDTO> methodSnapshot = readSessionMethods(sessionDO);
+        boolean explicitScope = isExplicitLinkScope(methodSnapshot);
+        List<PaymentCheckoutSessionQueryResultDTO.PaymentMethodDTO> options =
+                resolvePaymentOptions(sessionDO, methodSnapshot, explicitScope);
+        Set<String> hostedNonCardScope = walletScope(methodSnapshot, false);
+        Set<String> walletScope = explicitScope ? walletScope(methodSnapshot, true) : hostedNonCardScope;
+        var walletCountryScopes = walletScope.isEmpty() || (explicitScope && (!newSubmissionAllowed || walletSimulation == null))
+                ? Map.<String, Map<String, Boolean>>of() : discoverHostedNonCardScopes(sessionDO, walletScope);
+        if (!explicitScope && !hostedNonCardScope.isEmpty()) {
+            options = new ArrayList<>(options);
+            walletCountryScopes.keySet().stream().map(this::hostedNonCardMethod)
+                    .map(this::toPaymentOption).forEach(options::add);
+        }
+        boolean governedOptions = explicitScope || requiresCurrentCardAdmission(sessionDO);
+        boolean showFrozenMethods = linked && explicitScope && newSubmissionAllowed;
+        if (governedOptions && options.isEmpty()) {
+            newSubmissionAllowed = false;
+        }
+        if (basePayable && !newSubmissionAllowed && !showFrozenMethods) {
+            resultDTO.setPageState(PaymentCheckoutPageStateEnum.BLOCKED.getCode());
+        }
+        for (var option : options) {
+            boolean card = PAYMENT_METHOD_BANK_CARD.equals(option.getPaymentMethod());
+            option.setServerSubmitAllowed(card && newSubmissionAllowed);
+            if (card) {
+                option.setExecutionStatus(newSubmissionAllowed ? "READY" : "UNAVAILABLE");
+            } else {
+                boolean simulate = newSubmissionAllowed && walletSimulation != null
+                        && walletCountryScopes.containsKey(option.getPaymentMethod())
+                        && walletSimulation.supports(sessionDO, option.getPaymentMethod());
+                option.setExecutionStatus(simulate ? "REDIRECT_AVAILABLE" : "COMPONENT_UNAVAILABLE");
+            }
+        }
+        resultDTO.setPaymentMethods(options.stream()
+                .filter(method -> PAYMENT_METHOD_BANK_CARD.equals(method.getPaymentMethod())).toList());
+        var displayOptions = showFrozenMethods ? withFrozenLinkOptions(methodSnapshot, options) : options;
+        resultDTO.setPaymentOptions(displayOptions);
+        if (basePayable) {
+            resultDTO.setPaymentCountryScopes(Map.of());
+        }
+        if (basePayable && !displayOptions.isEmpty() && cardCapabilityService != null) {
+            try {
+                resultDTO.setPaymentCountryScopes(cardCapabilityService.checkoutCountryScopes(
+                        sessionDO.getMerchantId(), sessionDO.getLabelCurrency(), normalizePaymentAction(sessionDO.getPaymentAction()),
+                        displayOptions, walletCountryScopes, serverTime));
+            } catch (RuntimeException exception) {
+                log.warn("收银台付款国家范围暂不可用, event: CHECKOUT_COUNTRY_SCOPE_UNAVAILABLE, exceptionType: {}",
+                        exception.getClass().getSimpleName());
+            }
+        }
+        if (linked || governedOptions || !hostedNonCardScope.isEmpty()) {
+            merchantDTO.setSupportedPaymentMethods(displayOptions.stream()
+                    .map(PaymentCheckoutSessionQueryResultDTO.PaymentMethodDTO::getPaymentMethod).distinct().toList());
+            merchantDTO.setSupportedCardBrands(resultDTO.getPaymentMethods().stream()
+                    .filter(method -> method.getBrands() != null)
+                    .flatMap(method -> method.getBrands().stream()).distinct().toList());
+        } else {
+            populateLegacyMerchantDisplay(sessionDO, merchantDTO);
+        }
         PaymentCheckoutSessionQueryResultDTO.CheckoutDTO checkoutDTO = new PaymentCheckoutSessionQueryResultDTO.CheckoutDTO();
         checkoutDTO.setExpireTime(sessionDO.getExpireTime());
         checkoutDTO.setServerTime(serverTime);
-        checkoutDTO.setRetryAllowed(mayStartPayment(sessionDO));
+        checkoutDTO.setRetryAllowed(newSubmissionAllowed);
         checkoutDTO.setPollingIntervalSeconds(properties.getPollingIntervalSeconds());
         resultDTO.setCheckout(checkoutDTO);
-        resultDTO.setPayerInfo(parseCheckoutSnapshot(
-                sessionDO.getPayerInfoJson(), PaymentCheckoutSessionQueryResultDTO.PayerInfoDTO.class));
-        resultDTO.setBillingInfo(parseCheckoutSnapshot(
-                sessionDO.getBillingInfoJson(), PaymentCheckoutSessionQueryResultDTO.BillingInfoDTO.class));
+        if (!linked) {
+            resultDTO.setPayerInfo(parseCheckoutSnapshot(
+                    sessionDO.getPayerInfoJson(), PaymentCheckoutSessionQueryResultDTO.PayerInfoDTO.class));
+            resultDTO.setBillingInfo(parseCheckoutSnapshot(
+                    sessionDO.getBillingInfoJson(), PaymentCheckoutSessionQueryResultDTO.BillingInfoDTO.class));
+        }
         PaymentCheckoutAttemptDO latestAttempt = resolveAttempt(sessionDO, null);
         if (latestAttempt != null || !PaymentCheckoutSessionStatusEnum.PENDING.getCode().equals(sessionDO.getCheckoutStatus())) {
             resultDTO.setPaymentResult(paymentResult(sessionDO, latestAttempt));
         }
-        if (cardEnvelopeService != null && mayStartPayment(sessionDO)) {
+        if (cardEnvelopeService != null && resultDTO.getPaymentMethods().stream()
+                .anyMatch(PaymentCheckoutSessionQueryResultDTO.PaymentMethodDTO::isServerSubmitAllowed)) {
             resultDTO.setCardEncryption(cardEnvelopeService.issue(sessionDO.getCheckoutSessionId()));
         }
         return resultDTO;
@@ -1661,18 +2078,7 @@ public class DefaultPaymentCheckoutService implements PaymentCheckoutService {
      * 只有仍可新建支付尝试的页面状态才下发一次性卡数据 nonce。
      */
     private boolean mayStartPayment(PaymentCheckoutSessionDO sessionDO) {
-        if (sessionDO == null || sessionDO.getExpireTime() == null
-                || !sessionDO.getExpireTime().isAfter(LocalDateTime.now())) {
-            return false;
-        }
-        String status = sessionDO.getCheckoutStatus();
-        if (PaymentCheckoutSessionStatusEnum.PENDING.getCode().equals(status)) {
-            return sessionDO.getLastSubmitTime() == null
-                    && PaymentCheckoutProcessStageEnum.WAITING_PAYER.getCode().equals(sessionDO.getProcessStage());
-        }
-        return PaymentCheckoutSessionStatusEnum.FAILED.getCode().equals(status)
-                && sessionDO.getLastSubmitTime() != null
-                && Integer.valueOf(1).equals(sessionDO.getRetryAllowed());
+        return com.scott.payment.payment.domain.state.PaymentCheckoutPayability.mayStart(sessionDO, LocalDateTime.now());
     }
 
     /**
@@ -1711,7 +2117,7 @@ public class DefaultPaymentCheckoutService implements PaymentCheckoutService {
     }
 
     /**
-     * 输出付款人可见的交易摘要，只包含掩码卡号和平台交易标识。
+     * 输出付款人可见的交易摘要；支付链接保留实际卡品牌用于 Logo 展示，隐藏卡号和授权码。
      */
     private PaymentCheckoutPaymentResultDTO.PaymentResultDTO paymentResultDetail(PaymentCheckoutSessionDO sessionDO,
                                                                                  PaymentCheckoutAttemptDO attemptDO) {
@@ -1728,6 +2134,20 @@ public class DefaultPaymentCheckoutService implements PaymentCheckoutService {
         resultDTO.setTransactionId(attemptDO == null ? sessionDO.getLatestTransactionId() : attemptDO.getTransactionId());
         resultDTO.setTransactionDateTime(attemptDO == null ? sessionDO.getTransactionDateTime() : attemptDO.getTransactionDateTime());
         resultDTO.setAuthCode(attemptDO == null ? null : attemptDO.getChannelResponseCode());
+        boolean paymentLink = paymentLinkGuard != null && paymentLinkGuard.isLinkedSession(sessionDO.getCheckoutSessionId());
+        if (paymentLink || preparationOwnership != null) {
+            String persistedTransactionId = StringUtils.hasText(resultDTO.getTransactionId())
+                    ? sessionMapper.selectPersistedTransactionId(sessionDO.getMerchantId(),
+                            sessionDO.getMerchantOrderNo(), resultDTO.getTransactionId()) : null;
+            resultDTO.setTransactionId(persistedTransactionId);
+            if (persistedTransactionId == null) {
+                resultDTO.setTransactionDateTime(null);
+            }
+        }
+        if (paymentLink) {
+            resultDTO.setCardNumberMasked(null);
+            resultDTO.setAuthCode(null);
+        }
         return resultDTO;
     }
 
@@ -1788,14 +2208,13 @@ public class DefaultPaymentCheckoutService implements PaymentCheckoutService {
     }
 
     /**
-     * 只为已形成 SUCCESS/FAILED 动作终态且配置 redirectUrl 的交易返回 Form POST。
+     * 只为已成功且配置 redirectUrl 的交易返回 Form POST；失败留在收银台供付款人重试。
      * Form 会跨系统提交给商户，因此 message 固定使用商户英文文案，不跟随付款人页面语言。
      */
     private PaymentCheckoutPaymentResultDTO.ActionDTO actionDetail(PaymentCheckoutSessionDO sessionDO,
                                                                     PaymentCheckoutAttemptDO attemptDO) {
         if (sessionDO == null || attemptDO == null
-                || (!PaymentTransactionStatusEnum.SUCCESS.getCode().equals(attemptDO.getChannelStatus())
-                && !PaymentTransactionStatusEnum.FAILED.getCode().equals(attemptDO.getChannelStatus()))) {
+                || !PaymentTransactionStatusEnum.SUCCESS.getCode().equals(attemptDO.getChannelStatus())) {
             return null;
         }
         String redirectUrl = sessionDO.getRedirectUrl();
@@ -2058,13 +2477,29 @@ public class DefaultPaymentCheckoutService implements PaymentCheckoutService {
     private String buildThreeDsReturnUrl(PaymentCheckoutSessionDO sessionDO,
                                          PaymentCheckoutAttemptDO attemptDO,
                                          String threeDsReturnToken) {
-        String domain = sessionDO.getCheckoutDomain().endsWith("/")
-                ? sessionDO.getCheckoutDomain().substring(0, sessionDO.getCheckoutDomain().length() - 1)
-                : sessionDO.getCheckoutDomain();
+        String origin = threeDsReturnOrigin(sessionDO.getCheckoutDomain(), attemptDO.getChannelCode());
+        String domain = origin.endsWith("/") ? origin.substring(0, origin.length() - 1) : origin;
         return domain + "/checkout/api/v1/3ds/bridge"
                 + "?checkoutSessionId=" + urlEncode(attemptDO.getCheckoutSessionId())
                 + "&checkoutAttemptId=" + urlEncode(attemptDO.getCheckoutAttemptId())
                 + "&threeDsReturnToken=" + urlEncode(threeDsReturnToken);
+    }
+
+    /** 本地 HTTP 收银台通过平台已配置的 HTTPS 网关接收外部 ACS 浏览器回跳。 */
+    private String threeDsReturnOrigin(String checkoutOrigin, String channelCode) {
+        if (!"MPGS".equalsIgnoreCase(channelCode) || systemConfigReadService == null
+                || !StringUtils.startsWithIgnoreCase(checkoutOrigin, "http://")) {
+            return checkoutOrigin;
+        }
+        return systemConfigReadService.findEnabledValue("platform.gateway.base-url")
+                .map(String::trim)
+                .filter(OutboundHttpUrlPolicy::isStructurallyValid)
+                .filter(value -> {
+                    URI uri = URI.create(value);
+                    return "https".equalsIgnoreCase(uri.getScheme()) && uri.getRawQuery() == null
+                            && (uri.getRawPath().isEmpty() || "/".equals(uri.getRawPath()));
+                })
+                .orElse(checkoutOrigin);
     }
 
     /**
@@ -2108,14 +2543,77 @@ public class DefaultPaymentCheckoutService implements PaymentCheckoutService {
         }
     }
 
-    /**
-     * 商户幂等号命中时必须校验请求摘要一致，防止同一 orderId 被复用为不同订单。
-     */
-    private void validateIdempotentFingerprint(PaymentCheckoutSessionDO existed, PaymentCheckoutSessionCreateCommandDTO commandDTO) {
-        if (!Objects.equals(existed.getRequestFingerprint(), commandDTO.getRequestFingerprint())) {
+    /** 已存在的会话和截止时间保持冻结，仅为通过幂等校验的重试重新签发访问令牌。 */
+    private PaymentCheckoutSessionCreateResultDTO reissueSession(PaymentCheckoutSessionDO existed,
+                                                                PaymentCheckoutSessionCreateCommandDTO commandDTO,
+                                                                LocalDateTime now) {
+        boolean matchingFingerprint = Objects.equals(existed.getRequestFingerprint(), commandDTO.getRequestFingerprint());
+        if (!matchingFingerprint && (!isDirectCheckout(commandDTO) || !matchesOriginalRequest(existed, commandDTO))) {
             throw new ServiceException(ApiResultEnum.IDEMPOTENCY_REQUEST_CONFLICT.getCode(),
                     "checkout session idempotency conflict");
         }
+        IssuedCheckoutToken issuedToken = createToken(existed.getCheckoutSessionId(), existed.getMerchantId(),
+                existed.getExpireTime(), "IDEMPOTENT_REISSUE", now);
+        tokenMapper.insert(issuedToken.tokenDO());
+        insertEvent(event(existed, null, EVENT_SESSION_REISSUED, PaymentCheckoutProcessStageEnum.SESSION_CREATED,
+                PaymentCheckoutEventResultEnum.SUCCESS, commandDTO.getTraceId(), null, now));
+        return createResult(existed, issuedToken, true);
+    }
+
+    private boolean isDirectCheckout(PaymentCheckoutSessionCreateCommandDTO commandDTO) {
+        return !"PAY_BY_LINK".equals(commandDTO.getRequestSource())
+                && !StringUtils.startsWithIgnoreCase(commandDTO.getMerchantRequestId(), "PAYMENT_LINK:");
+    }
+
+    /** 已验签的商户请求可重新加密。比较初次持久化的商户参数，沿用原会话的平台配置和密文摘要。 */
+    private boolean matchesOriginalRequest(PaymentCheckoutSessionDO session,
+                                           PaymentCheckoutSessionCreateCommandDTO command) {
+        return Objects.equals(session.getMerchantId(), command.getMerchantId())
+                && Objects.equals(session.getMerchantRequestId(), command.getMerchantRequestId())
+                && Objects.equals(session.getMerchantOrderNo(), command.getMerchantOrderNo())
+                && session.getLabelAmount().compareTo(command.getAmount()) == 0
+                && Objects.equals(session.getLabelCurrency(), normalizeCurrency(command.getCurrency()))
+                && Objects.equals(session.getPaymentAction(),
+                        defaultIfBlank(command.getPaymentAction(), properties.getDefaultPaymentAction()))
+                && Objects.equals(session.getLocale(), defaultIfBlank(command.getLocale(), "en-US"))
+                && Objects.equals(session.getOrderSubject(), command.getOrderSubject())
+                && Objects.equals(session.getOrderDescription(), command.getOrderDescription())
+                && Objects.equals(session.getMerchantDisplayName(), command.getMerchantDisplayName())
+                && Objects.equals(session.getMerchantNotifyUrl(), command.getMerchantNotifyUrl())
+                && Objects.equals(session.getRedirectUrl(), command.getRedirectUrl())
+                && sameSnapshot(session.getOrderItemsJson(), command.getOrderItemsJson())
+                && sameSnapshot(session.getSubMerchantInfoJson(), command.getSubMerchantInfoJson())
+                && sameSnapshot(session.getPayerInfoJson(), command.getPayerInfoJson())
+                && sameSnapshot(session.getBillingInfoJson(), command.getBillingInfoJson())
+                && sameSnapshot(session.getShippingInfoJson(), command.getShippingInfoJson());
+    }
+
+    private boolean sameSnapshot(String original, String retry) {
+        return Objects.equals(original, retry)
+                || (original != null && retry != null && sameJsonValue(JSON.parse(original), JSON.parse(retry)));
+    }
+
+    /** MySQL 会重新排列 JSON 对象键及规范化数字，数组的顺序仍属于商户提交的快照。 */
+    private boolean sameJsonValue(Object original, Object retry) {
+        if (original instanceof Number originalNumber && retry instanceof Number retryNumber) {
+            return new BigDecimal(originalNumber.toString()).compareTo(new BigDecimal(retryNumber.toString())) == 0;
+        }
+        if (original instanceof Map<?, ?> originalObject && retry instanceof Map<?, ?> retryObject) {
+            return originalObject.keySet().equals(retryObject.keySet()) && originalObject.entrySet().stream()
+                    .allMatch(entry -> sameJsonValue(entry.getValue(), retryObject.get(entry.getKey())));
+        }
+        if (original instanceof List<?> originalItems && retry instanceof List<?> retryItems) {
+            if (originalItems.size() != retryItems.size()) {
+                return false;
+            }
+            for (int index = 0; index < originalItems.size(); index++) {
+                if (!sameJsonValue(originalItems.get(index), retryItems.get(index))) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return Objects.equals(original, retry);
     }
 
     /**
@@ -2309,7 +2807,7 @@ public class DefaultPaymentCheckoutService implements PaymentCheckoutService {
                     "hosted checkout v1 only supports BANK_CARD");
         }
         String cardBrand = resolveCardBrand(commandDTO.getCardInfo());
-        boolean allowed = parsePaymentMethods(sessionDO.getAllowedPaymentMethodsJson()).stream()
+        boolean allowed = resolvePaymentOptions(sessionDO).stream()
                 .anyMatch(method -> PAYMENT_METHOD_BANK_CARD.equals(method.getPaymentMethod())
                         && (method.getBrands() == null || method.getBrands().stream()
                         .map(this::normalizeCode).anyMatch(cardBrand::equals)));
@@ -2324,7 +2822,7 @@ public class DefaultPaymentCheckoutService implements PaymentCheckoutService {
      */
     private boolean isCardBrandAllowed(PaymentCheckoutSessionDO sessionDO, String cardBrand) {
         return StringUtils.hasText(cardBrand) && !"UNKNOWN".equals(cardBrand)
-                && parsePaymentMethods(sessionDO.getAllowedPaymentMethodsJson()).stream()
+                && resolvePaymentOptions(sessionDO).stream()
                 .filter(method -> PAYMENT_METHOD_BANK_CARD.equals(method.getPaymentMethod()))
                 .anyMatch(method -> method.getBrands() != null && method.getBrands().stream()
                         .map(this::normalizeCode).anyMatch(cardBrand::equals));
@@ -2495,33 +2993,170 @@ public class DefaultPaymentCheckoutService implements PaymentCheckoutService {
     /**
      * 解析创建会话时保存的支付方式快照，用于页面展示和提交校验。
      */
-    private List<PaymentCheckoutSessionQueryResultDTO.PaymentMethodDTO> parsePaymentMethods(String json) {
+    private List<PaymentCheckoutSessionQueryResultDTO.PaymentMethodDTO> resolvePaymentOptions(PaymentCheckoutSessionDO session) {
+        var methods = readSessionMethods(session);
+        return resolvePaymentOptions(session, methods, isExplicitLinkScope(methods));
+    }
+
+    private List<PaymentCheckoutSessionCreateCommandDTO.AllowedPaymentMethodDTO> readSessionMethods(
+            PaymentCheckoutSessionDO session) {
+        String json = session.getAllowedPaymentMethodsJson();
         if (!StringUtils.hasText(json)) {
             return Collections.emptyList();
         }
         List<PaymentCheckoutSessionCreateCommandDTO.AllowedPaymentMethodDTO> methods =
                 JsonUtils.parseObject(json, new TypeReference<>() {
                 });
-        if (methods == null) {
-            return Collections.emptyList();
+        return methods == null ? List.of() : methods;
+    }
+
+    private boolean isExplicitLinkScope(List<PaymentCheckoutSessionCreateCommandDTO.AllowedPaymentMethodDTO> methods) {
+        return !methods.isEmpty() && methods.stream()
+                .allMatch(PaymentCheckoutSessionCreateCommandDTO.AllowedPaymentMethodDTO::isLinkScopeVerified);
+    }
+
+    private List<PaymentCheckoutSessionQueryResultDTO.PaymentMethodDTO> resolvePaymentOptions(
+            PaymentCheckoutSessionDO session,
+            List<PaymentCheckoutSessionCreateCommandDTO.AllowedPaymentMethodDTO> methods,
+            boolean explicit) {
+        if (!explicit) {
+            methods = methods.stream().filter(method -> PAYMENT_METHOD_BANK_CARD.equals(method.getPaymentMethod())).toList();
         }
-        List<PaymentCheckoutSessionQueryResultDTO.PaymentMethodDTO> result = new ArrayList<>();
-        for (PaymentCheckoutSessionCreateCommandDTO.AllowedPaymentMethodDTO method : methods) {
-            PaymentCheckoutSessionQueryResultDTO.PaymentMethodDTO dto = new PaymentCheckoutSessionQueryResultDTO.PaymentMethodDTO();
-            dto.setPaymentMethod(method.getPaymentMethod());
-            dto.setChannelCode(method.getChannelCode());
-            dto.setBrands(method.getBrands());
-            dto.setThreeDsMode(method.getThreeDsMode());
-            result.add(dto);
+        if (!methods.isEmpty() && (explicit || requiresCurrentCardAdmission(session))) {
+            try {
+                if (cardCapabilityService == null) {
+                    methods = List.of();
+                } else {
+                    methods = cardCapabilityService.revalidateLinkScope(
+                            session.getMerchantId(), session.getLabelCurrency(), methods);
+                }
+            } catch (RuntimeException exception) {
+                log.warn("收银台选项本次无法核验, event: CHECKOUT_METHOD_SCOPE_UNAVAILABLE, exceptionType: {}",
+                        exception.getClass().getSimpleName());
+                methods = List.of();
+            }
         }
-        return result;
+        return methods.stream().map(this::toPaymentOption).toList();
+    }
+
+    /** 保留链接明确勾选的方式；当前已经无法收款的选项只供查看。 */
+    private List<PaymentCheckoutSessionQueryResultDTO.PaymentMethodDTO> withFrozenLinkOptions(
+            List<PaymentCheckoutSessionCreateCommandDTO.AllowedPaymentMethodDTO> frozen,
+            List<PaymentCheckoutSessionQueryResultDTO.PaymentMethodDTO> eligible) {
+        var display = new ArrayList<>(eligible);
+        Set<String> listed = eligible.stream()
+                .map(PaymentCheckoutSessionQueryResultDTO.PaymentMethodDTO::getPaymentMethod)
+                .collect(Collectors.toSet());
+        for (var method : frozen) {
+            String paymentMethod = method.getPaymentMethod();
+            if (listed.add(paymentMethod)) {
+                var option = toPaymentOption(method);
+                option.setExecutionStatus("COMPONENT_UNAVAILABLE");
+                if (PAYMENT_METHOD_BANK_CARD.equals(paymentMethod)) {
+                    option.setBrands(frozen.stream()
+                            .filter(item -> PAYMENT_METHOD_BANK_CARD.equals(item.getPaymentMethod()))
+                            .flatMap(item -> item.getBrands().stream()).distinct().toList());
+                }
+                display.add(option);
+            }
+        }
+        return display;
+    }
+
+    private Set<String> walletScope(List<PaymentCheckoutSessionCreateCommandDTO.AllowedPaymentMethodDTO> methods,
+                                    boolean explicitLink) {
+        return methods.stream()
+                .filter(method -> explicitLink ? method.isDevelopmentLinkScope() && method.isLinkScopeVerified()
+                        : method.isHostedNonCardVerified())
+                .map(PaymentCheckoutSessionCreateCommandDTO.AllowedPaymentMethodDTO::getPaymentMethod)
+                .filter(method -> !explicitLink || com.scott.payment.link.service.PaymentLinkMethodScope.supportsDevelopmentWallet(method))
+                .collect(Collectors.toSet());
+    }
+
+    private PaymentCheckoutSessionQueryResultDTO.PaymentMethodDTO toPaymentOption(
+            PaymentCheckoutSessionCreateCommandDTO.AllowedPaymentMethodDTO method) {
+        var option = new PaymentCheckoutSessionQueryResultDTO.PaymentMethodDTO();
+        option.setPaymentMethod(method.getPaymentMethod());
+        option.setChannelCode(method.getChannelCode());
+        option.setBrands(method.getBrands());
+        option.setThreeDsMode(method.getThreeDsMode());
+        return option;
+    }
+
+    private PaymentCheckoutSessionCreateCommandDTO.AllowedPaymentMethodDTO hostedNonCardMethod(String code) {
+        var method = new PaymentCheckoutSessionCreateCommandDTO.AllowedPaymentMethodDTO();
+        method.setPaymentMethod(code);
+        method.setBrands(List.of());
+        return method;
+    }
+
+    /** 以配置与商户授权为限保留钱包候选，预填国家仅用于付款页筛选。 */
+    private Map<String, Map<String, Boolean>> discoverHostedNonCardScopes(
+            PaymentCheckoutSessionDO session, Set<String> frozenMethods) {
+        if (cardCapabilityService == null) {
+            return Map.of();
+        }
+        try {
+            return cardCapabilityService.resolveHostedNonCardCountryScopes(
+                    session.getMerchantId(), session.getLabelCurrency(), frozenMethods);
+        } catch (RuntimeException exception) {
+            log.warn("收银台非卡选项暂不可核验, event: CHECKOUT_NON_CARD_SCOPE_UNAVAILABLE, exceptionType: {}",
+                    exception.getClass().getSimpleName());
+            return Map.of();
+        }
+    }
+
+    /** 钱包提交按本次实际付款国家复核商户授权和路由。 */
+    private List<PaymentCheckoutSessionCreateCommandDTO.AllowedPaymentMethodDTO> resolveHostedNonCardMethods(
+            PaymentCheckoutSessionDO session, Set<String> frozenMethods, java.util.function.Supplier<String> country) {
+        if (cardCapabilityService == null) {
+            return List.of();
+        }
+        try {
+            return cardCapabilityService.resolveHostedNonCardMethods(
+                    session.getMerchantId(), session.getLabelCurrency(), country.get(), frozenMethods);
+        } catch (RuntimeException exception) {
+            log.warn("收银台非卡选项暂不可核验, event: CHECKOUT_NON_CARD_SCOPE_UNAVAILABLE, exceptionType: {}",
+                    exception.getClass().getSimpleName());
+            return List.of();
+        }
+    }
+
+    /** 启用准入后，一步支付收银台复验冻结范围内的银行卡。 */
+    private boolean requiresCurrentCardAdmission(PaymentCheckoutSessionDO session) {
+        return admissionEnforcementEnabled
+                && PaymentTransactionTypeEnum.PAYMENT.getCode().equals(normalizePaymentAction(session.getPaymentAction()));
+    }
+
+    private void populateLegacyMerchantDisplay(PaymentCheckoutSessionDO session,
+                                                PaymentCheckoutSessionQueryResultDTO.MerchantDTO merchant) {
+        if (cardCapabilityService == null) {
+            return;
+        }
+        try {
+            var configured = cardCapabilityService.resolveAllowedMethods(
+                    session.getMerchantId(), List.of(), session.getLabelCurrency());
+            merchant.setSupportedPaymentMethods(configured.stream()
+                    .map(PaymentCheckoutSessionCreateCommandDTO.AllowedPaymentMethodDTO::getPaymentMethod)
+                    .distinct().toList());
+            merchant.setSupportedCardBrands(configured.stream()
+                    .filter(method -> PAYMENT_METHOD_BANK_CARD.equals(method.getPaymentMethod()))
+                    .flatMap(method -> method.getBrands().stream()).distinct().toList());
+        } catch (RuntimeException exception) {
+            log.warn("收银台商户展示能力暂不可用, event: CHECKOUT_BRAND_CAPABILITY_UNAVAILABLE, merchantId: {}, exceptionType: {}",
+                    session.getMerchantId(), exception.getClass().getSimpleName());
+        }
     }
 
     /**
      * 从允许支付方式快照中读取商户显式指定的渠道；未指定时保持为空交给支付路由。
      */
     private String resolveChannelCode(List<PaymentCheckoutSessionCreateCommandDTO.AllowedPaymentMethodDTO> methods) {
-        return defaultAllowedPaymentMethods(methods).stream()
+        if (methods == null || methods.isEmpty()) {
+            return null;
+        }
+        return methods.stream()
+                .filter(method -> PAYMENT_METHOD_BANK_CARD.equals(normalizeCode(method.getPaymentMethod())))
                 .map(PaymentCheckoutSessionCreateCommandDTO.AllowedPaymentMethodDTO::getChannelCode)
                 .filter(StringUtils::hasText)
                 .findFirst()

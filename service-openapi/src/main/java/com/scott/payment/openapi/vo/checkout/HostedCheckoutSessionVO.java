@@ -1,11 +1,13 @@
 package com.scott.payment.openapi.vo.checkout;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import lombok.Data;
 
 import java.io.Serializable;
 import java.math.BigDecimal;
 import java.time.OffsetDateTime;
 import java.util.List;
+import java.util.Map;
 
 /**
  * 付款人浏览器查询收银台展示响应。
@@ -24,6 +26,9 @@ public class HostedCheckoutSessionVO implements Serializable {
      * 付款页状态，用于前端选择展示、过期或结果页面。
      */
     private String pageState;
+    /** 仅支付链接收银台使用的付款人流程标志。 */
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    private Boolean paymentLink;
 
     /**
      * 付款页可公开展示的商户资料。
@@ -39,6 +44,11 @@ public class HostedCheckoutSessionVO implements Serializable {
      * 当前会话允许选择的支付方式。
      */
     private List<PaymentMethodVO> paymentMethods;
+    /** 区分可展示选项与服务端实际允许提交的方式。 */
+    private List<PaymentMethodVO> paymentOptions;
+
+    /** 仅供付款页展示筛选，键为 METHOD:方式或 CARD_BRAND:品牌，ALL 为默认值。 */
+    private Map<String, Map<String, Boolean>> paymentCountryScopes;
 
     /**
      * 会话有效期、重试次数和轮询配置。
@@ -182,6 +192,10 @@ public class HostedCheckoutSessionVO implements Serializable {
          * 商户 Logo 的受控公开地址。
          */
         private String logoUrl;
+        /** 当前币种下商户有效收单能力，仅用于品牌展示，不改变本会话的付款授权。 */
+        private List<String> supportedPaymentMethods = List.of();
+        /** 商户银行卡能力的实际品牌交集，不包含 MID 或渠道配置。 */
+        private List<String> supportedCardBrands = List.of();
     }
 
     /**
@@ -255,7 +269,10 @@ public class HostedCheckoutSessionVO implements Serializable {
          * 当前支付方式的 3DS 执行模式。
          */
         private String threeDsMode;
+        private Boolean serverSubmitAllowed;
+        private String executionStatus;
     }
+
 
     /**
      * 付款页会话行为配置。

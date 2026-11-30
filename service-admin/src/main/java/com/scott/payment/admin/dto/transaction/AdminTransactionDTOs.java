@@ -7,6 +7,9 @@ import com.scott.payment.component.core.model.PageResult;
 import lombok.Data;
 import lombok.EqualsAndHashCode;
 import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.Pattern;
+import jakarta.validation.constraints.Size;
 
 import java.io.Serializable;
 import java.math.BigDecimal;
@@ -25,6 +28,22 @@ public final class AdminTransactionDTOs {
      * 阻止仅提供静态能力的类型被实例化。
      */
     private AdminTransactionDTOs() {
+    }
+
+    /** 以商户号、原业务动作请求号和交易动作精确查证一条建单前拒绝。 */
+    public record OpenApiAdmissionAttemptQuery(
+            @NotBlank @Size(max = 64) String merchantId,
+            @NotBlank @Size(max = 128) String merchantOrderId,
+            @NotBlank @Pattern(regexp = "PAYMENT|AUTHORIZATION|PRE_AUTHORIZATION") String transactionType) {
+    }
+
+    /** 仅返回运营查证需要的受控字段，建单前的系统订单号明确为空。 */
+    public record OpenApiAdmissionAttemptResponse(
+            String attemptId, String merchantId, String merchantOrderNo, String merchantOrderId,
+            String transactionType, String itemKey, String admissionStage, String outcome,
+            String reasonCode, String authorizationRevision, String responseCode,
+            @JsonFormat(pattern = "yyyy-MM-dd HH:mm:ss.SSS") LocalDateTime occurredAt,
+            @JsonInclude(JsonInclude.Include.ALWAYS) String transactionId) {
     }
 
     /**
@@ -293,6 +312,10 @@ public final class AdminTransactionDTOs {
          * 退款原因稳定编码；新版控制台提交，旧版文本请求可为空。
          */
         private String reasonCode;
+
+        /** 请款、预授权完成及撤销的补充说明；OTHER 必填，最多200字。 */
+        private String operationDescription;
+
 
         /**
          * 补充退款说明，最多 200 字；OTHER 必填，其他原因选填。
@@ -693,6 +716,13 @@ public final class AdminTransactionDTOs {
     public static class TransactionOperationResponse implements Serializable {
 
         private static final long serialVersionUID = 1L;
+
+        /** 基于完整生命周期事实的页面操作提示；最终校验仍由支付核心在主单锁内执行。 */
+        private java.util.List<String> availableActions = java.util.List.of();
+
+        /** 当前成功资金来源的标签币种退款额度快照。 */
+        private com.scott.payment.component.core.model.RefundContext refundContext;
+
 
         /**
          * 平台操作号，由支付核心生成，用于定位一次授权、请款、退款、撤销或回调处理动作。
@@ -2029,6 +2059,22 @@ public final class AdminTransactionDTOs {
         private String channelResponseMessage;
     }
 
+    /** 渠道回调业务事实、脱敏报文及逐次投递分页。 */
+    public record ChannelCallbackDetailResponse(ChannelCallbackResponse callback, ChannelCallbackLogResponse log,
+                                                PageResult<ChannelCallbackDeliveryResponse> deliveries) {
+    }
+
+    /** 经过现有回调详情权限校验后返回的逐次投递审计。 */
+    public record ChannelCallbackDeliveryResponse(String deliveryId, LocalDateTime receivedTime,
+                                                  boolean signatureValid, String acceptResult,
+                                                  Integer httpStatus, String responseBody, Long durationMillis,
+                                                  String requestBodyMasked, String requestBodySha256) implements Serializable {
+    }
+
+    /** 渠道回调菜单使用的筛选项。 */
+    public record ChannelCallbackChannelOption(String channelCode, String channelName) {
+    }
+
     /**
      * 管理后台渠道回调处理记录。
      */
@@ -2136,6 +2182,12 @@ public final class AdminTransactionDTOs {
          * 回调接收时间。
          */
         private LocalDateTime callbackReceivedTime;
+
+        /** 已留存的实际投递次数，历史事件可能为空。 */
+        private Long deliveryCount;
+
+        /** 已留存的最近一次投递时间。 */
+        private LocalDateTime latestDeliveryTime;
 
         /**
          * 回调处理完成时间。

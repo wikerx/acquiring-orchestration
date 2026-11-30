@@ -2,6 +2,7 @@ package com.scott.payment.payment.service.impl;
 
 import com.baomidou.dynamic.datasource.annotation.DS;
 import com.scott.payment.channel.payment.dto.request.ChannelPaymentRequest;
+import com.scott.payment.capability.MerchantAdmissionPolicy;
 import com.scott.payment.component.core.enums.ApiResultEnum;
 import com.scott.payment.component.core.exception.ServiceException;
 import com.scott.payment.component.core.iso.IsoCurrencyInfo;
@@ -10,7 +11,9 @@ import com.scott.payment.component.core.trace.TraceContext;
 import com.scott.payment.component.core.util.identity.PaymentOrderNoGenerator;
 import com.scott.payment.component.db.iso.service.IsoDictionaryService;
 import com.scott.payment.component.db.constant.DataSourceName;
+import com.scott.payment.component.db.sharding.TransactionPrimaryRouteScope;
 import com.scott.payment.component.mq.constant.MqTopic;
+import com.scott.payment.link.service.ChannelSingleAmountLimits;
 import com.scott.payment.payment.api.internal.dto.PaymentCreateCommandDTO;
 import com.scott.payment.payment.api.internal.dto.PaymentCreateResultDTO;
 import com.scott.payment.payment.domain.state.PaymentFailureReasonEnum;
@@ -18,8 +21,11 @@ import com.scott.payment.payment.domain.state.PaymentProcessStageEnum;
 import com.scott.payment.payment.domain.state.PaymentRiskDecisionEnum;
 import com.scott.payment.payment.domain.state.PaymentTransactionStatusEnum;
 import com.scott.payment.payment.domain.state.PaymentTransactionTypeEnum;
+import com.scott.payment.payment.entity.TransactionChannelRequestDO;
 import com.scott.payment.payment.entity.TransactionEventOutboxDO;
 import com.scott.payment.payment.entity.TransactionIdempotencyDO;
+import com.scott.payment.payment.entity.TransactionOperationDO;
+import com.scott.payment.payment.entity.TransactionOrderDO;
 import com.scott.payment.payment.mq.TransactionMqConstants;
 import com.scott.payment.payment.mq.message.TransactionEventMessage;
 import com.scott.payment.payment.service.PaymentChannelRouteService;
@@ -57,6 +63,15 @@ import java.util.HexFormat;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import com.scott.payment.payment.service.capability.PaymentAdmissionExecutionGuard;
+import com.scott.payment.payment.service.capability.PaymentAdmissionRejectedException;
+import com.scott.payment.payment.service.capability.OpenApiAdmissionAttemptRecorder;
+import com.scott.payment.payment.service.capability.PaymentPreparationOwnershipService;
+import com.scott.payment.payment.service.capability.PaymentPreparationOwnershipService.Acquisition;
+import com.scott.payment.payment.service.capability.PaymentPreparationOwnershipService.CancellationDecision;
+import com.scott.payment.payment.service.capability.PaymentPreparationOwnershipService.Lease;
 
 /**
  * 在首次交易调用渠道前完成事务外业务规划，并以短事务提交完整的本地准备事实。
@@ -79,6 +94,7 @@ public class DefaultPaymentTransactionPreparationService implements PaymentTrans
      * 平台渠道请求 ID 前缀，对应 transaction_channel_request.request_id。
      */
     private static final String CHANNEL_REQUEST_ID_PREFIX = "CR";
+    private static final String CHANNEL_REQUEST_STATUS_INIT = "INIT";
 
     /**
      * 渠道交易 ID 前缀，用于 MPGS transaction.id 等渠道侧资金动作幂等标识。
@@ -158,6 +174,21 @@ public class DefaultPaymentTransactionPreparationService implements PaymentTrans
      * 首次交易准备事实的短事务执行器；远程风控、路由和汇率读取不得进入该事务。
      */
     private final TransactionOperations transactionOperations;
+    private PaymentAdmissionExecutionGuard admissionGuard;
+    private PaymentPreparationOwnershipService preparationOwnership;
+
+    @Autowired
+    private ChannelSingleAmountLimits singleAmountLimits;
+
+    @Autowired
+    void setAdmissionGuard(PaymentAdmissionExecutionGuard admissionGuard) {
+        this.admissionGuard = admissionGuard;
+    }
+
+    @Autowired
+    void setPreparationOwnership(PaymentPreparationOwnershipService preparationOwnership) {
+        this.preparationOwnership = preparationOwnership;
+    }
 
     /**
      * 创建首次交易本地准备默认实现。
@@ -271,10 +302,67 @@ public class DefaultPaymentTransactionPreparationService implements PaymentTrans
                 commandDTO.getAmount(),
                 idempotencyKey,
                 commandDTO.getRequestFingerprint());
-        // 已完成或正在处理的重复请求在远程风控前直接返回，避免无意义地重复预占商户限额。
-        if (transactionIdempotencyService.find(TRANSACTION_OPERATION_SCOPE, idempotencyKey).isPresent()) {
-            return resolveDuplicate(commandDTO, idempotencyKey, transactionType);
+        Lease lease = null;
+        boolean enforcementEnabled = admissionGuard != null && admissionGuard.isEnabled();
+        if (enforcementEnabled) {
+            TransactionIdempotencyDO existing = findCommittedInitialAction(idempotencyKey);
+            if (existing != null) {
+                return resolveDuplicate(commandDTO, idempotencyKey, transactionType, existing);
+            }
+            try {
+                admissionGuard.precheck(commandDTO);
+            } catch (PaymentAdmissionRejectedException rejection) {
+                // 并发关闭期间仍优先恢复已经提交的原动作，不把既有付款改判为拒绝。
+                existing = findCommittedInitialAction(idempotencyKey);
+                if (existing != null) {
+                    return resolveDuplicate(commandDTO, idempotencyKey, transactionType, existing);
+                }
+                throw rejection;
+            }
         }
+        if (preparationOwnership != null && enforcementEnabled) {
+            String candidateTransactionId = preparationOwnership.nextCandidate();
+            Acquisition acquisition = preparationOwnership.acquire(commandDTO, idempotencyKey,
+                    transactionType, DEFAULT_TIME_ZONE, candidateTransactionId);
+            if (acquisition.committedOperation() != null) {
+                return resolveDuplicate(commandDTO, idempotencyKey, transactionType, acquisition.committedOperation());
+            }
+            lease = acquisition.lease();
+            commandDTO.setTransactionDateTime(lease.transactionDateTime());
+            commandDTO.setTransactionId(lease.candidateTransactionId());
+            commandDTO.setRiskPreparationOwnershipKey(lease.key());
+            commandDTO.setRiskPreparationGeneration((long) lease.generation());
+        } else {
+            commandDTO.setRiskPreparationOwnershipKey(null);
+            commandDTO.setRiskPreparationGeneration(null);
+            TransactionIdempotencyDO existing = preparationOwnership == null
+                    ? transactionIdempotencyService.find(TRANSACTION_OPERATION_SCOPE, idempotencyKey).orElse(null)
+                    : preparationOwnership.readBeforeLegacyPreparation(idempotencyKey);
+            if (existing != null) {
+                return resolveDuplicate(commandDTO, idempotencyKey, transactionType, existing);
+            }
+        }
+        PreparationAttempt attempt = new PreparationAttempt(lease);
+        try {
+            return prepareOwnedTransaction(commandDTO, transactionType, idempotencyKey,
+                    merchantOrderFlowKey, startNanos, attempt);
+        } catch (PreparationOutcomeUnknownException unknown) {
+            throw unknown;
+        } catch (RuntimeException failure) {
+            terminateOwnedPreparation(commandDTO, attempt, "payment preparation not committed");
+            throw failure;
+        }
+    }
+
+    private TransactionIdempotencyDO findCommittedInitialAction(String idempotencyKey) {
+        try (TransactionPrimaryRouteScope ignored = TransactionPrimaryRouteScope.open()) {
+            return transactionIdempotencyService.find(TRANSACTION_OPERATION_SCOPE, idempotencyKey).orElse(null);
+        }
+    }
+
+    private PaymentInitialPreparationResultDTO prepareOwnedTransaction(
+            PaymentCreateCommandDTO commandDTO, String transactionType, String idempotencyKey,
+            String merchantOrderFlowKey, long startNanos, PreparationAttempt attempt) {
         String operationId = PaymentOrderNoGenerator.nextOrderNo(OPERATION_ID_PREFIX, commandDTO.getTransactionDateTime());
         String transactionId = StringUtils.hasText(commandDTO.getTransactionId())
                 ? commandDTO.getTransactionId()
@@ -303,6 +391,7 @@ public class DefaultPaymentTransactionPreparationService implements PaymentTrans
                 commandDTO.getCurrency(),
                 commandDTO.getAmount());
         PaymentRiskDecisionDTO riskDecisionDTO = paymentRiskInvokeService.checkPreRoute(commandDTO);
+        attempt.riskDecision = riskDecisionDTO;
         PaymentRiskDecisionEnum riskDecisionEnum = PaymentRiskDecisionSupport.resolve(riskDecisionDTO);
         log.info("支付路由前风控结束, event: PAYMENT_RISK_EVALUATE_END, stage: RISK, traceId: {}, merchantId: {}, merchantOrderNo: {}, transactionId: {}, operationId: {}, transactionType: {}, riskDecision: {}, riskPassed: {}, riskRecordNo: {}, hitRuleId: {}, durationMs: {}",
                 TraceContext.getTraceId(),
@@ -339,7 +428,26 @@ public class DefaultPaymentTransactionPreparationService implements PaymentTrans
                     commandDTO.getPaymentMethod(),
                     commandDTO.getCurrency(),
                     commandDTO.getAmount());
-            routeResultDTO = resolveInitialRoute(commandDTO);
+            try {
+                routeResultDTO = resolveInitialRoute(commandDTO);
+            } catch (RuntimeException failure) {
+                if (attempt.lease == null) {
+                    cancelRiskReservationSafely(commandDTO, riskDecisionDTO, "initial payment route unavailable");
+                }
+                boolean missingRoute = failure instanceof DefaultPaymentChannelRouteService.RouteUnavailableException
+                        || failure instanceof ServiceException serviceFailure
+                        && commandDTO.getChannelIdentity() != null
+                        && ApiResultEnum.ORIGINAL_TRANSACTION_REJECTED.getCode().equals(serviceFailure.getCode());
+                if (admissionGuard != null && admissionGuard.isEnabled() && missingRoute) {
+                    String brand = commandDTO.getTransactionInfo() == null ? null
+                            : commandDTO.getTransactionInfo().getCardBrand();
+                    String key = MerchantAdmissionPolicy.itemKey(commandDTO.getPaymentMethod(), brand);
+                    throw new PaymentAdmissionRejectedException(key,
+                            key == null ? PaymentAdmissionRejectedException.Reason.METHOD_UNRESOLVED
+                                    : PaymentAdmissionRejectedException.Reason.ROUTE_UNAVAILABLE, null);
+                }
+                throw failure;
+            }
             log.info("支付渠道路由结束, event: PAYMENT_ROUTE_EVALUATE_END, stage: ROUTE, traceId: {}, merchantId: {}, merchantOrderNo: {}, transactionId: {}, operationId: {}, transactionType: {}, channelCode: {}, channelMidId: {}, midNo: {}, requestedCurrency: {}, routedCurrency: {}, edcRequired: {}, durationMs: {}",
                     TraceContext.getTraceId(),
                     commandDTO.getMerchantId(),
@@ -369,6 +477,12 @@ public class DefaultPaymentTransactionPreparationService implements PaymentTrans
                         commandDTO.getLabelAmount(),
                         resultDTO.getStatus(),
                         resultDTO.getFailReasonCode());
+            } else if (rejectsCheckoutAmount(commandDTO, routeResultDTO)) {
+                resultDTO.setCurrency(commandDTO.getTransactionCurrency());
+                resultDTO.setAmount(toMinorAmount(commandDTO.getTransactionAmount(), commandDTO.getTransactionCurrency()));
+                resultDTO.setStatus(PaymentTransactionStatusEnum.FAILED.getCode());
+                resultDTO.setProcessStage(PaymentProcessStageEnum.FINISHED.getCode());
+                resultDTO.setFailReasonCode(ChannelSingleAmountLimits.FAILURE_CODE);
             } else {
                 resultDTO.setCurrency(commandDTO.getTransactionCurrency());
                 resultDTO.setAmount(toMinorAmount(commandDTO.getTransactionAmount(), commandDTO.getTransactionCurrency()));
@@ -414,9 +528,34 @@ public class DefaultPaymentTransactionPreparationService implements PaymentTrans
         long persistenceStartNanos = System.nanoTime();
         PaymentInitialPreparationResultDTO target;
         AtomicBoolean riskCompensationManaged = new AtomicBoolean(false);
+        boolean guardEnabled = admissionGuard != null && admissionGuard.isEnabled();
+        PreparationCommit commit = guardEnabled || attempt.lease != null ? new PreparationCommit() : null;
         try {
-            target = persistPreparedFacts(plan, riskCompensationManaged);
+            target = guardEnabled
+                    ? admissionGuard.protect(commandDTO, plan.routeResultDTO(), transactionType,
+                            () -> persistPreparedFacts(plan, riskCompensationManaged, commit, attempt.lease))
+                    : persistPreparedFacts(plan, riskCompensationManaged, commit, attempt.lease);
         } catch (RuntimeException exception) {
+            if (commit != null) {
+                if (commit.requiresRecovery()) {
+                    // 本地事务及配置保护均已退出，才能回原主库确认。
+                    try {
+                        PaymentInitialPreparationResultDTO recovered =
+                                recoverPreparedCommit(plan, attempt.lease, commit.prepared);
+                        if (recovered != null) {
+                            return recovered;
+                        }
+                    } catch (RuntimeException recoveryFailure) {
+                        throw new PreparationOutcomeUnknownException(recoveryFailure);
+                    }
+                    throw new PreparationOutcomeUnknownException(exception);
+                }
+                // 释放配置保护后才允许撤销明确未提交的预占。
+                if (attempt.lease == null) {
+                    cancelRiskReservationSafely(commandDTO, riskDecisionDTO, "payment preparation not committed");
+                }
+                throw exception;
+            }
             // 事务同步负责已注册预占的回滚；仅事务尚未启动或注册前失败时由外层直接补偿。
             if (!riskCompensationManaged.get()) {
                 cancelRiskReservationSafely(commandDTO, riskDecisionDTO, "payment preparation persistence failed");
@@ -425,7 +564,12 @@ public class DefaultPaymentTransactionPreparationService implements PaymentTrans
         }
         if (target.isDuplicate()) {
             // Redis 锁失效或并发穿透时数据库唯一约束仍可能判定重复，新生成交易号对应的预占必须释放。
-            cancelRiskReservationSafely(commandDTO, riskDecisionDTO, "duplicate payment preparation");
+            if (attempt.lease != null) {
+                terminateOwnedPreparation(commandDTO, attempt, "duplicate payment preparation");
+            } else if (commit == null || target.getResultDTO() == null
+                    || !Objects.equals(commandDTO.getTransactionId(), target.getResultDTO().getTransactionId())) {
+                cancelRiskReservationSafely(commandDTO, riskDecisionDTO, "duplicate payment preparation");
+            }
             return target;
         }
         log.info("支付首次交易本地准备结束, event: PAYMENT_LOCAL_PREPARE_END, stage: LOCAL_PREPARE, traceId: {}, merchantId: {}, merchantOrderNo: {}, transactionId: {}, operationId: {}, transactionType: {}, paymentMethod: {}, currency: {}, amount: {}, platformStatus: {}, riskDecision: {}, callChannel: {}, channelCode: {}, channelMidId: {}, persistenceDurationMs: {}, durationMs: {}",
@@ -449,16 +593,112 @@ public class DefaultPaymentTransactionPreparationService implements PaymentTrans
     }
 
     /**
+     * 在原主库及分片确认提交事实。恢复渠道提交权仍需使用原 INIT 请求的现有 CAS。
+     */
+    private PaymentInitialPreparationResultDTO recoverPreparedCommit(InitialPreparationPlan plan,
+                                                                      Lease lease,
+                                                                      PaymentInitialPreparationResultDTO prepared) {
+        PaymentCreateCommandDTO command = plan.commandDTO();
+        TransactionIdempotencyDO idempotency = lease == null ? findCommittedInitialAction(plan.idempotencyKey())
+                : preparationOwnership.readCommittedOperation(lease);
+        if (idempotency == null || !StringUtils.hasText(idempotency.getTransactionId())
+                || !StringUtils.hasText(idempotency.getOperationId())
+                || !StringUtils.hasText(idempotency.getRequestFingerprint())
+                || !StringUtils.hasText(idempotency.getResultSnapshot())
+                || idempotency.getTransactionDateTime() == null
+                || !Objects.equals(command.getMerchantId(), idempotency.getMerchantId())
+                || !Objects.equals(command.getMerchantOrderNo(), idempotency.getMerchantOrderNo())
+                || !Objects.equals(command.getMerchantOrderId(), idempotency.getMerchantOrderId())
+                || !Objects.equals(command.getRequestFingerprint(), idempotency.getRequestFingerprint())
+                || !Objects.equals(plan.transactionType(), idempotency.getTransactionType())
+                || !Objects.equals(plan.idempotencyKey(), idempotency.getIdempotencyKey())) {
+            return null;
+        }
+        String transactionId = idempotency.getTransactionId();
+        String operationId = idempotency.getOperationId();
+        LocalDateTime originalTime = idempotency.getTransactionDateTime();
+        TransactionOperationDO operation = transactionRecordService.findSourceOperationByTransactionIdPrimary(
+                transactionId, originalTime);
+        TransactionOrderDO order = transactionRecordService.findOrderPrimary(originalTime, operationId);
+        if (operation == null || order == null
+                || !Objects.equals(transactionId, operation.getTransactionId())
+                || !Objects.equals(transactionId, order.getRootTransactionId())
+                || !Objects.equals(operationId, operation.getOperationId())
+                || !Objects.equals(operationId, order.getOperationId())
+                || !Objects.equals(originalTime, operation.getTransactionDateTime())
+                || !Objects.equals(originalTime, order.getTransactionDateTime())
+                || !Objects.equals(command.getMerchantId(), operation.getMerchantId())
+                || !Objects.equals(command.getMerchantId(), order.getMerchantId())
+                || !Objects.equals(plan.transactionType(), operation.getTransactionType())) {
+            return null;
+        }
+        PaymentInitialPreparationResultDTO recovered =
+                resolveDuplicate(command, plan.idempotencyKey(), plan.transactionType(), idempotency);
+        if (!Objects.equals(transactionId, recovered.getResultDTO().getTransactionId())
+                || !Objects.equals(operationId, recovered.getResultDTO().getOperationId())) {
+            return null;
+        }
+        if (prepared != null && !prepared.isDuplicate() && prepared.isCallChannel()
+                && Objects.equals(transactionId, prepared.getResultDTO().getTransactionId())
+                && Objects.equals(operationId, prepared.getResultDTO().getOperationId())
+                && Objects.equals(originalTime, prepared.getCommittedTransactionDateTime())) {
+            TransactionChannelRequestDO channel = transactionRecordService.findOriginalChannelRequestForQueryPrimary(
+                    operation);
+            if (channel == null || !Objects.equals(transactionId, channel.getTransactionId())
+                    || !Objects.equals(operationId, channel.getOperationId())
+                    || !Objects.equals(originalTime, channel.getTransactionDateTime())) {
+                return null;
+            }
+            if (canResumePreparedChannel(prepared, operation, channel)) {
+                return prepared;
+            }
+        }
+        PaymentPersistedResultSupport.overwriteAuthoritativeFields(recovered.getResultDTO(), operation, order);
+        return recovered;
+    }
+
+    private boolean canResumePreparedChannel(PaymentInitialPreparationResultDTO prepared,
+                                             TransactionOperationDO operation,
+                                             TransactionChannelRequestDO channel) {
+        PaymentPreparedChannelRequestDTO originalRequest = prepared.getPreparedChannelRequestDTO();
+        PaymentRouteResultDTO route = prepared.getRouteResultDTO();
+        return originalRequest != null && route != null
+                && CHANNEL_REQUEST_STATUS_INIT.equals(channel.getRequestStatus())
+                && Objects.equals(prepared.getResultDTO().getStatus(), operation.getTransactionStatus())
+                && Objects.equals(prepared.getResultDTO().getProcessStage(), operation.getProcessStage())
+                && Objects.equals(originalRequest.getRequestId(), channel.getRequestId())
+                && Objects.equals(originalRequest.getChannelOrderNo(), channel.getChannelOrderNo())
+                && Objects.equals(originalRequest.getChannelTransactionId(), channel.getChannelTransactionId())
+                && Objects.equals(route.getChannelCode(), channel.getChannelCode())
+                && Objects.equals(route.getChannelId(), channel.getChannelId())
+                && Objects.equals(route.getMidConfigId(), channel.getChannelMidConfigId());
+    }
+
+    /**
      * 在短事务内原子提交幂等、交易、渠道 INIT、汇率使用和生命周期事件。
      */
     private PaymentInitialPreparationResultDTO persistPreparedFacts(InitialPreparationPlan plan,
-                                                                    AtomicBoolean riskCompensationManaged) {
+                                                                    AtomicBoolean riskCompensationManaged,
+                                                                    PreparationCommit commit,
+                                                                    Lease lease) {
         if (transactionOperations == null) {
             // 仅兼容现有直接构造的单元测试；Spring 生产构造器始终注入真实事务管理器。
-            return persistPreparedFactsInTransaction(plan, riskCompensationManaged);
+            return persistPreparedFactsInTransaction(plan, riskCompensationManaged, null, lease);
         }
-        return transactionOperations.execute(status ->
-                persistPreparedFactsInTransaction(plan, riskCompensationManaged));
+        return transactionOperations.execute(status -> {
+            if (commit != null) {
+                TransactionSynchronizationManager.registerSynchronization(commit);
+                // 注册完成到事务结束之间的异常按未知处理，不提前撤销预占。
+                commit.outcome = TransactionSynchronization.STATUS_UNKNOWN;
+            }
+            PaymentInitialPreparationResultDTO result =
+                    persistPreparedFactsInTransaction(plan, riskCompensationManaged, commit, lease);
+            if (commit != null && !status.isRollbackOnly()) {
+                // JDBC 提交异常可能被 Spring 回报为回滚。回调结束前保留独立的写入完成证据。
+                commit.prepared = result;
+            }
+            return result;
+        });
     }
 
     /**
@@ -466,7 +706,14 @@ public class DefaultPaymentTransactionPreparationService implements PaymentTrans
      */
     private PaymentInitialPreparationResultDTO persistPreparedFactsInTransaction(
             InitialPreparationPlan plan,
-            AtomicBoolean riskCompensationManaged) {
+            AtomicBoolean riskCompensationManaged,
+            PreparationCommit commit,
+            Lease lease) {
+        if (lease != null) {
+            preparationOwnership.requireCurrent(lease);
+        } else if (preparationOwnership != null) {
+            preparationOwnership.requireLegacyPreparationAllowed(plan.idempotencyKey());
+        }
         PaymentCreateCommandDTO commandDTO = plan.commandDTO();
         LocalDateTime now = LocalDateTime.now();
         TransactionIdempotencyDO beginRecord = transactionIdempotencyService.newProcessingRecord(
@@ -493,8 +740,10 @@ public class DefaultPaymentTransactionPreparationService implements PaymentTrans
         }
         // 远程风控已在事务外完成；从此处起，任一写入回滚都同步撤销对应累计限额预占。
         // register 在同步不可用时会先自行撤销再抛错，因此调用前即把预占交给补偿器管理。
-        riskCompensationManaged.set(true);
-        riskReservationCompensation.register(commandDTO, plan.riskDecisionDTO());
+        if (commit == null) {
+            riskCompensationManaged.set(true);
+            riskReservationCompensation.register(commandDTO, plan.riskDecisionDTO());
+        }
         acquireMerchantOrderFlow(commandDTO, plan.transactionType(), plan.merchantOrderFlowKey(), now);
         log.info("支付幂等占位成功, event: PAYMENT_IDEMPOTENCY_BEGIN_OK, stage: IDEMPOTENCY_BEGIN, traceId: {}, merchantId: {}, merchantOrderNo: {}, transactionType: {}, idempotencyKey: {}",
                 TraceContext.getTraceId(),
@@ -541,6 +790,9 @@ public class DefaultPaymentTransactionPreparationService implements PaymentTrans
                 plan.merchantOrderFlowKey(),
                 commandDTO,
                 plan.resultDTO());
+        if (lease != null) {
+            preparationOwnership.attach(lease);
+        }
         return preparationResult(plan);
     }
 
@@ -556,9 +808,50 @@ public class DefaultPaymentTransactionPreparationService implements PaymentTrans
         target.setPreparedChannelRequestDTO(plan.preparedInvokeResultDTO() == null
                 ? null : toPreparedChannelRequest(plan.preparedInvokeResultDTO()));
         target.setResultDTO(plan.resultDTO());
+        target.setCommittedTransactionDateTime(plan.commandDTO().getTransactionDateTime());
         target.setRiskDecisionEnum(plan.riskDecisionEnum());
         target.setCurrencyExponent(plan.currencyExponent());
         return target;
+    }
+
+    private void terminateOwnedPreparation(PaymentCreateCommandDTO command, PreparationAttempt attempt, String reason) {
+        if (attempt.lease == null) {
+            return;
+        }
+        try {
+            if (preparationOwnership.terminateUncommitted(attempt.lease) == CancellationDecision.RELEASE_ALLOWED) {
+                cancelRiskReservationSafely(command, attempt.riskDecision, reason);
+            }
+        } catch (RuntimeException failure) {
+            log.warn("支付准备归属终止未确认, event: PREPARATION_TERMINATION_DEFERRED, transactionId: {}, generation: {}, errorType: {}",
+                    attempt.lease.candidateTransactionId(), attempt.lease.generation(), failure.getClass().getSimpleName());
+        }
+    }
+
+    private static final class PreparationAttempt {
+        private final Lease lease;
+        private PaymentRiskDecisionDTO riskDecision;
+
+        private PreparationAttempt(Lease lease) {
+            this.lease = lease;
+        }
+    }
+
+    private static final class PreparationCommit implements TransactionSynchronization {
+        private int outcome = -1;
+        private PaymentInitialPreparationResultDTO prepared;
+
+        /**
+         * 在事务结束后根据提交结果处理尚未绑定的准备资源。
+         */
+        @Override
+        public void afterCompletion(int outcome) {
+            this.outcome = outcome;
+        }
+
+        private boolean requiresRecovery() {
+            return prepared != null || outcome == STATUS_UNKNOWN || outcome == STATUS_COMMITTED;
+        }
     }
 
     /**
@@ -603,10 +896,21 @@ public class DefaultPaymentTransactionPreparationService implements PaymentTrans
     /**
      * 已有渠道身份表示上游完成过路由，准备阶段必须恢复同一 MID。
      */
+    private boolean rejectsCheckoutAmount(PaymentCreateCommandDTO command, PaymentRouteResultDTO route) {
+        if (singleAmountLimits == null || route == null || route.getChannelId() == null
+                || !"HOSTED_CHECKOUT".equals(command.getRequestSource())) {
+            return false;
+        }
+        String brand = command.getTransactionInfo() == null ? null : command.getTransactionInfo().getCardBrand();
+        return singleAmountLimits.load(java.util.List.of(route.getChannelId()), command.getTransactionCurrency())
+                .rejects(route.getChannelId(), command.getPaymentMethod(), brand, command.getTransactionAmount());
+    }
+
     private PaymentRouteResultDTO resolveInitialRoute(PaymentCreateCommandDTO commandDTO) {
         PaymentCreateCommandDTO.ChannelIdentityDTO identity = commandDTO.getChannelIdentity();
         if (identity == null) {
-            return paymentChannelRouteService.route(commandDTO);
+            return admissionGuard != null && admissionGuard.isEnabled()
+                    ? admissionGuard.planRoute(commandDTO) : paymentChannelRouteService.route(commandDTO);
         }
         if (!StringUtils.hasText(identity.getChannelCode()) || identity.getChannelMidConfigId() == null) {
             throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(), "fixed channel identity is incomplete");
@@ -664,6 +968,16 @@ public class DefaultPaymentTransactionPreparationService implements PaymentTrans
         TransactionIdempotencyDO existing = transactionIdempotencyService.find(TRANSACTION_OPERATION_SCOPE, idempotencyKey)
                 .orElseThrow(() -> new ServiceException(ApiResultEnum.INTERNAL_SERVER_ERROR.getCode(),
                         "transaction idempotency conflict record is missing"));
+        return resolveDuplicate(commandDTO, idempotencyKey, transactionType, existing);
+    }
+
+    /**
+     * 重放同一幂等身份的动作时返回原交易或准备中的结果。
+     */
+    private PaymentInitialPreparationResultDTO resolveDuplicate(PaymentCreateCommandDTO commandDTO,
+                                                                String idempotencyKey,
+                                                                String transactionType,
+                                                                TransactionIdempotencyDO existing) {
         commandDTO.setRequestFingerprint(canonicalRequestFingerprint(commandDTO, transactionType));
         if (StringUtils.hasText(existing.getRequestFingerprint())
                 && !Objects.equals(existing.getRequestFingerprint(), commandDTO.getRequestFingerprint())) {
@@ -678,6 +992,7 @@ public class DefaultPaymentTransactionPreparationService implements PaymentTrans
             throw new ServiceException(ApiResultEnum.IDEMPOTENCY_REQUEST_CONFLICT.getCode(),
                     "merchant order number already has a different payment request");
         }
+        OpenApiAdmissionAttemptRecorder.rethrowIfRejected(existing, commandDTO.getRequestFingerprint());
         if (!StringUtils.hasText(existing.getTransactionId())) {
             log.warn("支付重复请求仍在处理中, event: PAYMENT_IDEMPOTENCY_PROCESSING, stage: IDEMPOTENCY_DUPLICATE, traceId: {}, merchantId: {}, merchantOrderNo: {}, transactionType: {}, idempotencyKey: {}",
                     TraceContext.getTraceId(),
@@ -697,7 +1012,16 @@ public class DefaultPaymentTransactionPreparationService implements PaymentTrans
                 existing.getTransactionType(),
                 existing.getTransactionStatus(),
                 idempotencyKey);
-        return PaymentInitialPreparationResultDTO.duplicate(toDuplicateResult(existing));
+        PaymentInitialPreparationResultDTO duplicate = PaymentInitialPreparationResultDTO.duplicate(toDuplicateResult(existing));
+        duplicate.setCommittedTransactionDateTime(existing.getTransactionDateTime());
+        return duplicate;
+    }
+
+    /** 资金锁未取得时以同一指纹核对既有真实订单及拒绝回执。 */
+    @Override
+    public PaymentInitialPreparationResultDTO recoverExistingInitialTransaction(
+            PaymentCreateCommandDTO command, String transactionType, TransactionIdempotencyDO existing) {
+        return resolveDuplicate(command, existing.getIdempotencyKey(), transactionType, existing);
     }
 
     /**
@@ -817,7 +1141,7 @@ public class DefaultPaymentTransactionPreparationService implements PaymentTrans
         PaymentChannelInvokeResultDTO invokeResultDTO = new PaymentChannelInvokeResultDTO();
         invokeResultDTO.setRequestId(preparedChannelRequestDTO.getRequestId());
         invokeResultDTO.setChannelRequest(channelRequest);
-        invokeResultDTO.setRequestStatus("INIT");
+        invokeResultDTO.setRequestStatus(CHANNEL_REQUEST_STATUS_INIT);
         invokeResultDTO.setHttpMethod("QUERY".equalsIgnoreCase(commandDTO.getTransactionType()) ? "GET" : "PUT");
         invokeResultDTO.setRequestScene("QUERY".equalsIgnoreCase(commandDTO.getTransactionType()) ? "RETRIEVE" : commandDTO.getTransactionType());
         invokeResultDTO.setRequestUrlMasked(resolveRequestUrl(routeResultDTO, channelRequest));

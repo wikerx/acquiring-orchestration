@@ -1,18 +1,26 @@
 package com.scott.payment.payment.service.impl;
 
+import com.baomidou.dynamic.datasource.annotation.DS;
+import com.scott.payment.component.db.constant.DataSourceName;
 import com.scott.payment.component.db.route.model.MerchantRouteProfile;
 import com.scott.payment.component.db.reference.cache.CardBinCacheReader;
 import com.scott.payment.component.db.reference.model.CardBinLookupCacheEntry;
 import com.scott.payment.component.core.exception.ServiceException;
 import com.scott.payment.payment.api.internal.dto.PaymentCreateCommandDTO;
 import com.scott.payment.payment.api.internal.dto.PaymentCheckoutSessionCreateCommandDTO;
+import com.scott.payment.payment.api.internal.dto.PaymentCheckoutSessionQueryResultDTO;
+import com.scott.payment.payment.entity.PaymentCheckoutSessionDO;
 import com.scott.payment.payment.service.MerchantRouteProfileCacheService;
+import com.scott.payment.payment.service.PaymentExchangeRateService;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Propagation;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.StringUtils;
 
 import java.time.LocalDateTime;
+import java.util.HashMap;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
@@ -20,6 +28,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.regex.Pattern;
 
@@ -34,9 +43,6 @@ import java.util.regex.Pattern;
 @Service
 public class PaymentCheckoutCardCapabilityService {
 
-    private static final List<String> ALL_CARD_BRANDS = List.of(
-            "VISA", "MASTERCARD", "AMEX", "JCB", "MAESTRO", "UNIONPAY", "DISCOVER", "DINERS_CLUB",
-            "CARTES_BANCAIRES", "EFTPOS_AUSTRALIA", "INTERAC");
     /**
      * 发卡国家进入交易快照前必须是 ISO 3166-1 Alpha-3 大写代码。
      */
@@ -44,6 +50,9 @@ public class PaymentCheckoutCardCapabilityService {
 
     private final MerchantRouteProfileCacheService routeProfileCacheService;
     private final CardBinCacheReader cardBinCacheReader;
+    private final com.scott.payment.link.service.PaymentLinkMethodScope linkMethodScope;
+    private final DefaultPaymentChannelRouteService channelRoutes;
+    private final PaymentExchangeRateService exchangeRates;
 
     /**
      * 创建收银台银行卡能力服务。
@@ -53,8 +62,20 @@ public class PaymentCheckoutCardCapabilityService {
      */
     public PaymentCheckoutCardCapabilityService(MerchantRouteProfileCacheService routeProfileCacheService,
                                                 CardBinCacheReader cardBinCacheReader) {
+        this(routeProfileCacheService, cardBinCacheReader, null, null, null);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public PaymentCheckoutCardCapabilityService(MerchantRouteProfileCacheService routeProfileCacheService,
+                                                CardBinCacheReader cardBinCacheReader,
+                                                com.scott.payment.link.service.PaymentLinkMethodScope linkMethodScope,
+                                                DefaultPaymentChannelRouteService channelRoutes,
+                                                PaymentExchangeRateService exchangeRates) {
         this.routeProfileCacheService = routeProfileCacheService;
         this.cardBinCacheReader = cardBinCacheReader;
+        this.linkMethodScope = linkMethodScope;
+        this.channelRoutes = channelRoutes;
+        this.exchangeRates = exchangeRates;
     }
 
     /**
@@ -67,68 +88,147 @@ public class PaymentCheckoutCardCapabilityService {
     public List<PaymentCheckoutSessionCreateCommandDTO.AllowedPaymentMethodDTO> resolveAllowedMethods(
             String merchantId,
             List<PaymentCheckoutSessionCreateCommandDTO.AllowedPaymentMethodDTO> requestedMethods) {
-        MerchantRouteProfile profile = routeProfileCacheService.findRouteProfile(merchantId);
-        if (profile == null || profile.getRouteOptions() == null) {
+        return resolveAllowedMethods(merchantId, requestedMethods, null);
+    }
+
+    /** 支付链接创建时按确定币种和 PAYMENT 交易类型缩小能力，旧调用保持原查询语义。 */
+    public List<PaymentCheckoutSessionCreateCommandDTO.AllowedPaymentMethodDTO> resolveAllowedMethods(
+            String merchantId,
+            List<PaymentCheckoutSessionCreateCommandDTO.AllowedPaymentMethodDTO> requestedMethods,
+            String currency) {
+        var resolver = new com.scott.payment.link.service.PaymentLinkCapabilityResolver();
+        List<com.scott.payment.link.model.PaymentLinkManagementModels.AllowedMethod> requested = requestedMethods == null
+                ? null : requestedMethods.stream().map(this::managementMethod).toList();
+        return resolver.resolve(routeProfileCacheService.findRouteProfile(merchantId), requested, currency, LocalDateTime.now())
+                .stream().map(this::checkoutMethod).toList();
+    }
+
+    /** 已核验链接按原方式取交集，配置变更不会扩大或恢复该会话的冻结范围。 */
+    public List<PaymentCheckoutSessionCreateCommandDTO.AllowedPaymentMethodDTO> revalidateLinkScope(
+            String merchantId, String currency,
+            List<PaymentCheckoutSessionCreateCommandDTO.AllowedPaymentMethodDTO> methods) {
+        if (linkMethodScope == null) {
             return List.of();
         }
-        LocalDateTime now = LocalDateTime.now();
-        Map<String, LinkedHashSet<String>> brandsByMethod = new LinkedHashMap<>();
-        Map<String, Boolean> supports3dsByMethod = new LinkedHashMap<>();
-        for (MerchantRouteProfile.RouteOption option : profile.getRouteOptions()) {
-            // 展示能力只来自当前有效的路由候选，过期绑定或停用 MID/渠道不得暴露给付款人。
-            if (!active(option, now)) {
-                continue;
+        List<String> keys = methods.stream().flatMap(method -> "BANK_CARD".equals(method.getPaymentMethod())
+                        ? method.getBrands().stream().map(brand -> "CARD_BRAND:" + brand)
+                        : java.util.stream.Stream.of("METHOD:" + method.getPaymentMethod()))
+                .distinct().toList();
+        return linkMethodScope.resolve(merchantId, currency, keys, false).stream()
+                .map(this::checkoutMethod).toList();
+    }
+
+    /** 在独立主库只读事务内核验非卡展示，避免会话回读沿用交易库连接。 */
+    @DS(DataSourceName.MASTER)
+    @Transactional(readOnly = true, propagation = Propagation.REQUIRES_NEW)
+    public List<PaymentCheckoutSessionCreateCommandDTO.AllowedPaymentMethodDTO> resolveHostedNonCardMethods(
+            String merchantId, String currency, String billingCountry, Set<String> frozenMethods) {
+        if (linkMethodScope == null) {
+            return List.of();
+        }
+        var facts = linkMethodScope.snapshot(merchantId);
+        var command = checkoutRouteCommand(merchantId, currency, "PAYMENT");
+        if (StringUtils.hasText(billingCountry)) {
+            var billing = new PaymentCreateCommandDTO.BillingCardHolderInfoDTO();
+            billing.setCountry(billingCountry);
+            command.setBillingCardHolderInfo(billing);
+        }
+        Map<String, Boolean> usableRates = new HashMap<>();
+        List<PaymentCheckoutSessionCreateCommandDTO.AllowedPaymentMethodDTO> options = new ArrayList<>();
+        for (String method : linkMethodScope.hostedNonCardMethods(facts, frozenMethods)) {
+            command.setPaymentMethod(method);
+            var route = channelRoutes.assessCandidates(facts.profile(), command, facts.evaluatedAt());
+            if (route.status() == DefaultPaymentChannelRouteService.CandidateStatus.UNIQUE_DIRECT
+                    || (route.status() == DefaultPaymentChannelRouteService.CandidateStatus.UNIQUE_EDC
+                    && usableRates.computeIfAbsent(route.routedCurrency(),
+                    target -> hasCheckoutRate(currency, target, facts.evaluatedAt())))) {
+                var option = new PaymentCheckoutSessionCreateCommandDTO.AllowedPaymentMethodDTO();
+                option.setPaymentMethod(method);
+                option.setBrands(List.of());
+                options.add(option);
             }
-            String paymentMethod = normalize(option.getCapabilityPaymentMethod());
-            if (!scopeAllows(option.getPaymentMethodScope(), paymentMethod)
-                    || !requestedMethodAllows(requestedMethods, paymentMethod, option.getChannelCode())) {
-                continue;
+        }
+        return options;
+    }
+
+    /**
+     * 一次读取商户授权、费率和路由快照，计算各冻结钱包在任意付款国家下的可用性。
+     * 读取结果用于建会话和展示。真正发起付款仍按提交国家重新核验。
+     */
+    @DS(DataSourceName.MASTER)
+    @Transactional(readOnly = true, propagation = Propagation.REQUIRES_NEW)
+    public Map<String, Map<String, Boolean>> resolveHostedNonCardCountryScopes(
+            String merchantId, String currency, Set<String> frozenMethods) {
+        if (linkMethodScope == null) {
+            return Map.of();
+        }
+        var facts = linkMethodScope.snapshot(merchantId);
+        var command = checkoutRouteCommand(merchantId, currency, "PAYMENT");
+        Map<String, Boolean> usableRates = new HashMap<>();
+        Map<String, Map<String, Boolean>> scopes = new LinkedHashMap<>();
+        for (String method : linkMethodScope.hostedNonCardMethods(facts, frozenMethods)) {
+            command.setPaymentMethod(method);
+            var coverage = channelRoutes.checkoutCountryCoverage(facts.profile(), command, facts.evaluatedAt(),
+                    target -> usableRates.computeIfAbsent(target,
+                            code -> hasCheckoutRate(currency, code, facts.evaluatedAt())));
+            if (coverage.containsValue(true)) {
+                scopes.put(method, coverage);
             }
-            Set<String> brands = scopeValues(option.getCardBrandScope());
-            if ("BANK_CARD".equals(paymentMethod)) {
-                Set<String> capabilityBrands = new LinkedHashSet<>();
-                if (option.getCapabilitySupportedCardBrands() != null) {
-                    option.getCapabilitySupportedCardBrands().stream()
-                            .map(this::normalize)
-                            .filter(StringUtils::hasText)
-                            .forEach(capabilityBrands::add);
-                }
-                // MID 品牌范围与渠道能力取交集，任一侧不支持都不能展示该卡品牌。
-                brands.retainAll(capabilityBrands);
-                if (brands.isEmpty()) {
+        }
+        return scopes;
+    }
+
+    /** 仅投影本单候选；使用受失效门禁保护的路由快照，复用同一批配置计算全部品牌。 */
+    public Map<String, Map<String, Boolean>> checkoutCountryScopes(
+            String merchantId, String currency, String action,
+            List<PaymentCheckoutSessionQueryResultDTO.PaymentMethodDTO> options,
+            Map<String, Map<String, Boolean>> walletScopes, LocalDateTime now) {
+        MerchantRouteProfile profile = routeProfileCacheService.findRouteProfile(merchantId);
+        var command = checkoutRouteCommand(merchantId, currency, action);
+        var transaction = new PaymentCreateCommandDTO.TransactionInfoDTO();
+        command.setTransactionInfo(transaction);
+        Map<String, Map<String, Boolean>> scopes = new LinkedHashMap<>();
+        for (var option : options) {
+            String method = option.getPaymentMethod();
+            command.setPaymentMethod(method);
+            if ("BANK_CARD".equals(method)) {
+                if (option.getBrands() == null) {
                     continue;
                 }
+                for (String brand : option.getBrands()) {
+                    transaction.setCardBrand(brand);
+                    scopes.computeIfAbsent("CARD_BRAND:" + brand, ignored ->
+                            channelRoutes.checkoutCountryCoverage(profile, command, now, null));
+                }
+            } else {
+                transaction.setCardBrand(null);
+                scopes.computeIfAbsent("METHOD:" + method, ignored -> walletScopes.containsKey(method)
+                        ? walletScopes.get(method) : channelRoutes.checkoutCountryCoverage(profile, command, now, null));
             }
-            String methodKey = paymentMethod + "|" + normalize(option.getChannelCode());
-            brandsByMethod.computeIfAbsent(methodKey, ignored -> new LinkedHashSet<>())
-                    .addAll(intersectRequestedBrands(requestedMethods, paymentMethod, option.getChannelCode(), brands));
-            supports3dsByMethod.merge(
-                    methodKey,
-                    Integer.valueOf(1).equals(option.getCapabilitySupport3ds()),
-                    Boolean::logicalOr
-            );
         }
-        List<PaymentCheckoutSessionCreateCommandDTO.AllowedPaymentMethodDTO> result = new ArrayList<>();
-        brandsByMethod.forEach((key, brands) -> {
-            if (key.startsWith("BANK_CARD|") && brands.isEmpty()) {
-                return;
-            }
-            String[] parts = key.split("\\|", -1);
-            PaymentCheckoutSessionCreateCommandDTO.AllowedPaymentMethodDTO method =
-                    new PaymentCheckoutSessionCreateCommandDTO.AllowedPaymentMethodDTO();
-            method.setPaymentMethod(parts[0]);
-            method.setChannelCode(parts[1]);
-            method.setBrands(new ArrayList<>(brands));
-            method.setThreeDsMode(Boolean.TRUE.equals(supports3dsByMethod.get(key)) ? "AUTO" : "OFF");
-            result.add(method);
-        });
-        return result;
+        return scopes;
+    }
+
+
+    private PaymentCreateCommandDTO checkoutRouteCommand(String merchantId, String currency, String action) {
+        var command = new PaymentCreateCommandDTO();
+        command.setMerchantId(merchantId);
+        command.setCurrency(currency);
+        command.setTransactionType(action);
+        return command;
+    }
+
+    private boolean hasCheckoutRate(String currency, String target, LocalDateTime evaluatedAt) {
+        return exchangeRates.findTransactionRate(currency, target, evaluatedAt)
+                .filter(rate -> rate.getRateId() != null && rate.getRateId() > 0
+                        && rate.getFinalRate() != null && rate.getFinalRate().signum() > 0)
+                .isPresent();
     }
 
     /**
      * 按 BIN 基础数据优先、平台卡组织规则降级的顺序解析卡品牌。
      *
-     * <p>BIN 基础数据未命中或查询异常时均执行平台规则，避免辅助查询故障阻断收银台。</p>
+     * <p>BIN 未命中、品牌缺失或查询异常时执行平台品牌规则。</p>
      *
      * @param cardDigits 6 至 11 位 BIN 或完整卡号；非数字字符会在查询前移除
      * @return 平台标准卡品牌，无法识别时返回 {@code UNKNOWN}
@@ -136,10 +236,7 @@ public class PaymentCheckoutCardCapabilityService {
     public String resolveCardBrand(String cardDigits) {
         String digits = digits(cardDigits);
         CardBinLookupCacheEntry matched = resolveCardBin(digits);
-        if (matched != null && StringUtils.hasText(matched.result().cardBrand())) {
-            return normalizeCardBrand(matched.result().cardBrand());
-        }
-        return PaymentCardBrandRuleMatcher.resolve(digits);
+        return resolveCardBrand(digits, matched);
     }
 
     /**
@@ -158,17 +255,25 @@ public class PaymentCheckoutCardCapabilityService {
         }
         String cardDigits = digits(commandDTO.getCardInfo().getCardNo());
         CardBinLookupCacheEntry matched = resolveCardBin(cardDigits);
-        String cardBrand = matched != null && StringUtils.hasText(matched.result().cardBrand())
-                ? normalizeCardBrand(matched.result().cardBrand())
-                : PaymentCardBrandRuleMatcher.resolve(cardDigits);
         if (commandDTO.getTransactionInfo() == null) {
             commandDTO.setTransactionInfo(new PaymentCreateCommandDTO.TransactionInfoDTO());
         }
-        commandDTO.getTransactionInfo().setCardBrand(cardBrand);
+        commandDTO.getTransactionInfo().setCardBrand(resolveCardBrand(cardDigits, matched));
         if (matched != null) {
             commandDTO.getTransactionInfo().setIssuerCountry(
                     normalizeIssuerCountryAlpha3(matched.result().issuerCountryAlpha3()));
         }
+    }
+
+    /**
+     * 优先采用 BIN 数据提供的已知品牌。记录中的 UNKNOWN 仅表示缺少品牌信息。
+     */
+    private String resolveCardBrand(String digits, CardBinLookupCacheEntry matched) {
+        String databaseBrand = matched == null ? "" : normalizeCardBrand(matched.result().cardBrand());
+        if (!databaseBrand.isEmpty() && !"UNKNOWN".equals(databaseBrand)) {
+            return databaseBrand;
+        }
+        return PaymentCardBrandRuleMatcher.resolve(digits);
     }
 
     /**
@@ -202,91 +307,20 @@ public class PaymentCheckoutCardCapabilityService {
         return ISO_ALPHA_3_PATTERN.matcher(normalized).matches() ? normalized : null;
     }
 
-    /**
-     * 判断配置是否处于有效状态。
-     */
-    private boolean active(MerchantRouteProfile.RouteOption option, LocalDateTime now) {
-        return Integer.valueOf(1).equals(option.getBindingStatus())
-                && Integer.valueOf(1).equals(option.getMidStatus())
-                && Integer.valueOf(1).equals(option.getChannelStatus())
-                && Integer.valueOf(1).equals(option.getSupportAcquiring())
-                && Integer.valueOf(1).equals(option.getCapabilityStatus())
-                && inWindow(now, option.getBindingEffectiveTime(), option.getBindingExpireTime())
-                && inWindow(now, option.getMidEffectiveTime(), option.getMidExpireTime())
-                && "ACQUIRING".equals(normalize(option.getBusinessType()));
+    private com.scott.payment.link.model.PaymentLinkManagementModels.AllowedMethod managementMethod(
+            PaymentCheckoutSessionCreateCommandDTO.AllowedPaymentMethodDTO source) {
+        var target = new com.scott.payment.link.model.PaymentLinkManagementModels.AllowedMethod();
+        target.setPaymentMethod(source.getPaymentMethod()); target.setChannelCode(source.getChannelCode());
+        target.setBrands(source.getBrands()); target.setThreeDsMode(source.getThreeDsMode());
+        return target;
     }
 
-    /**
-     * 判断卡 BIN 是否位于配置区间。
-     */
-    private boolean inWindow(LocalDateTime now, LocalDateTime start, LocalDateTime end) {
-        return (start == null || !now.isBefore(start)) && (end == null || now.isBefore(end));
-    }
-
-    /**
-     * 判断请求支付方式是否允许当前能力。
-     */
-    private boolean requestedMethodAllows(List<PaymentCheckoutSessionCreateCommandDTO.AllowedPaymentMethodDTO> requested,
-                                          String method,
-                                          String channel) {
-        if (requested == null || requested.isEmpty()) {
-            return true;
-        }
-        return requested.stream().anyMatch(item -> method.equals(normalize(item.getPaymentMethod()))
-                && (!StringUtils.hasText(item.getChannelCode()) || normalize(channel).equals(normalize(item.getChannelCode()))));
-    }
-
-    /**
-     * 计算请求卡品牌与渠道卡品牌的交集。
-     */
-    private Set<String> intersectRequestedBrands(List<PaymentCheckoutSessionCreateCommandDTO.AllowedPaymentMethodDTO> requested,
-                                                 String method,
-                                                 String channel,
-                                                 Set<String> supported) {
-        if (requested == null) {
-            return supported;
-        }
-        Set<String> requestedBrands = new LinkedHashSet<>();
-        requested.stream()
-                .filter(item -> method.equals(normalize(item.getPaymentMethod())))
-                .filter(item -> !StringUtils.hasText(item.getChannelCode())
-                        || normalize(channel).equals(normalize(item.getChannelCode())))
-                .filter(item -> item.getBrands() != null)
-                .flatMap(item -> item.getBrands().stream())
-                .map(this::normalize)
-                .filter(StringUtils::hasText)
-                .forEach(requestedBrands::add);
-        if (requestedBrands.isEmpty()) {
-            return supported;
-        }
-        LinkedHashSet<String> intersection = new LinkedHashSet<>(supported);
-        intersection.retainAll(requestedBrands);
-        return intersection;
-    }
-
-    /**
-     * 解析渠道能力范围值集合。
-     */
-    private Set<String> scopeValues(String scope) {
-        if (!StringUtils.hasText(scope) || "ALL".equalsIgnoreCase(scope.trim())) {
-            return new LinkedHashSet<>(ALL_CARD_BRANDS);
-        }
-        if ("NONE".equalsIgnoreCase(scope.trim())) {
-            return Set.of();
-        }
-        LinkedHashSet<String> values = new LinkedHashSet<>();
-        Arrays.stream(scope.split(",")).map(this::normalize).filter(StringUtils::hasText).forEach(values::add);
-        return values;
-    }
-
-    /**
-     * 判断配置范围是否允许当前交易。
-     */
-    private boolean scopeAllows(String scope, String value) {
-        if (!StringUtils.hasText(scope) || "ALL".equalsIgnoreCase(scope.trim())) {
-            return true;
-        }
-        return Arrays.stream(scope.split(",")).map(this::normalize).anyMatch(normalize(value)::equals);
+    private PaymentCheckoutSessionCreateCommandDTO.AllowedPaymentMethodDTO checkoutMethod(
+            com.scott.payment.link.model.PaymentLinkManagementModels.AllowedMethod source) {
+        var target = new PaymentCheckoutSessionCreateCommandDTO.AllowedPaymentMethodDTO();
+        target.setPaymentMethod(source.getPaymentMethod()); target.setChannelCode(source.getChannelCode());
+        target.setBrands(source.getBrands()); target.setThreeDsMode(source.getThreeDsMode());
+        return target;
     }
 
     /**

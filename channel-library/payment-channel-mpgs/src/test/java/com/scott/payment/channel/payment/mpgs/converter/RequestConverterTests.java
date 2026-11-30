@@ -226,11 +226,12 @@ class RequestConverterTests {
     }
 
     /**
-     * 验证 REFUND 退款映射：退款只提交退款金额和币种，不能携带完整卡资料。
+     * 验证历史退款没有来源渠道流水时保留网关订单内匹配，也不提交完整卡资料。
      */
     @Test
     void shouldBuildRefundRequestWithoutCard() {
         ChannelPaymentRequest request = baseRequest(ChannelCapability.REFUND.getCode());
+        request.getExtension().put("targetTransactionId", "CH-CAPTURE");
         logCaseStart("REFUND退款映射", request);
 
         RequestPayload payload = mapper.toRequest(request);
@@ -238,6 +239,7 @@ class RequestConverterTests {
 
         assertThat(payload.getApiOperation()).isEqualTo(ApiOperation.REFUND);
         assertThat(payload.getSourceOfFunds()).isNull();
+        assertThat(payload.getTransaction().getTargetTransactionId()).isEqualTo("CH-CAPTURE");
         assertThat(payload.getTransaction().getAmount()).isEqualTo("10.25");
         assertThat(payload.getTransaction().getCurrency()).isEqualTo("USD");
     }
@@ -248,13 +250,15 @@ class RequestConverterTests {
     @Test
     void shouldBuildIncrementalAuthorizeRequestAsUpdateAuthorization() {
         ChannelPaymentRequest request = baseRequest(ChannelCapability.INCREMENTAL_AUTHORIZATION.getCode());
+        request.getExtension().put("rootTransactionId", "TX-ROOT");
         logCaseStart("INCREMENTAL_AUTHORIZATION增量授权映射", request);
 
         RequestPayload payload = mapper.toRequest(request);
         logPayload("INCREMENTAL_AUTHORIZATION增量授权映射", payload);
 
         assertThat(payload.getApiOperation()).isEqualTo(ApiOperation.UPDATE_AUTHORIZATION);
-        assertThat(payload.getOrder().getReference()).isEqualTo("TX-001");
+        assertThat(payload.getOrder().getReference()).isEqualTo("TX-ROOT");
+        assertThat(payload.getTransaction().getReference()).isEqualTo("TX-001");
         assertThat(payload.getTransaction().getAmount()).isEqualTo("10.25");
     }
 

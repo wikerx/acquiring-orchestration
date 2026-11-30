@@ -41,7 +41,7 @@ import java.util.regex.Pattern;
  */
 @Slf4j
 @Service
-public class MerchantExportSourceRestClient implements MerchantExportSourceClient {
+public class MerchantExportSourceRestClient implements MerchantExportSourceClient, MerchantPaymentLinkExportSourceClient {
     private static final String TRANSACTION_PATH = "/internal/merchant/export-sources/transaction-operations";
     private static final String REFUND_PATH = "/internal/merchant/export-sources/refunds";
     private static final String SETTLEMENT_BATCH_PATH =
@@ -135,8 +135,15 @@ public class MerchantExportSourceRestClient implements MerchantExportSourceClien
     }
 
     /**
-     * 使用独立内部签名调用 Merchant 来源接口并解包强类型响应。
+     * 使用独立内部签名读取 Merchant 支付链接安全投影并解包响应，不新建 Data 到支付核心的信任边。
      */
+    @Override
+    public com.scott.payment.component.core.model.PageResult<com.scott.payment.data.client.paymentlink.PaymentLinkExportDTOs.Row> loadPaymentLinkPage(
+            com.scott.payment.data.client.paymentlink.PaymentLinkExportDTOs.PageRequest request) {
+        return post("/internal/merchant/transactions/payment-links/export-page", request,
+                new TypeReference<CommonResult<com.scott.payment.component.core.model.PageResult<com.scott.payment.data.client.paymentlink.PaymentLinkExportDTOs.Row>>>() { });
+    }
+
     private <T> T post(String path, Object request, TypeReference<CommonResult<T>> responseType) {
         properties.validate();
         URI uri = URI.create(properties.getBaseUrl().trim() + path);

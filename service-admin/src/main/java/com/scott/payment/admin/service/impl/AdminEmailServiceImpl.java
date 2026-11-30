@@ -57,6 +57,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -549,13 +550,56 @@ public class AdminEmailServiceImpl implements AdminEmailService {
     @Override
     @Transactional(propagation = Propagation.REQUIRES_NEW, rollbackFor = Exception.class)
     public EmailSendResult sendByTemplate(EmailSendRequest request) {
+        if (AdminEmailDeliveryService.PAYMENT_CAPABILITY_BIZ_TYPE.equals(trimUpper(request.getBizType()))) {
+            throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(), "payment capability notification requires a business key");
+        }
+        return createTemplateEmail(request, null, null);
+    }
+
+    /** 支付方式通知按业务事件和受众去重，与适用性锁和投递意图同事务。 */
+    @Transactional(rollbackFor = Exception.class)
+    public EmailSendResult sendPaymentCapabilityNotification(EmailSendRequest request, byte[] key, byte[] payloadHash) {
+        if (!AdminEmailDeliveryService.PAYMENT_CAPABILITY_BIZ_TYPE.equals(request.getBizType())
+                || key == null || key.length != 32 || payloadHash == null || payloadHash.length != 32) {
+            throw new ServiceException(ApiResultEnum.PARAM_INVALID);
+        }
+        EmailSendRecordDO existing = recordMapper.findBusinessNotification(key);
+        if (existing != null) {
+            return existingBusinessNotification(existing, payloadHash);
+        }
+        try {
+            return createTemplateEmail(request, key, payloadHash);
+        } catch (org.springframework.dao.DuplicateKeyException exception) {
+            existing = recordMapper.lockBusinessNotification(key);
+            if (existing == null) {
+                throw exception;
+            }
+            return existingBusinessNotification(existing, payloadHash);
+        }
+    }
+
+    private EmailSendResult existingBusinessNotification(EmailSendRecordDO existing, byte[] payloadHash) {
+        if (!java.util.Arrays.equals(existing.getBusinessNotificationPayloadHash(), payloadHash)) {
+            throw new ServiceException(ApiResultEnum.IDEMPOTENCY_REQUEST_CONFLICT);
+        }
+        return toSendResult(existing);
+    }
+
+    private EmailSendResult createTemplateEmail(EmailSendRequest request, byte[] key, byte[] payloadHash) {
         try {
             EmailTemplateDO template = requireEnabledTemplate(request.getTemplateCode(), defaultIfBlank(request.getLocale(), DEFAULT_LOCALE));
             Map<String, Object> variables = enrichSystemVariables(request.getVariables());
             Set<String> missing = missingVariables(template.getSubjectTemplate() + template.getContentTemplate(), variables);
             EmailAccountDO account = selectAccount(request.getAppCode(), request.getMerchantId(), defaultIfBlank(request.getSceneCode(), template.getSceneCode()));
-            EmailSendRecordDO record = buildRecord(request, template, account);
+            // 支付方式边界可能同毫秒产生多个业务事件，展示编号不能随毫秒时间重复。
+            String emailNo = key == null ? generateCode("EMAIL") : "EMAIL_" + UUID.randomUUID();
+            EmailSendRecordDO record = buildRecord(request, template, account, emailNo);
+            record.setBusinessNotificationKey(key);
+            record.setBusinessNotificationPayloadHash(payloadHash);
             if (!missing.isEmpty()) {
+                if (key != null) {
+                    throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(), "payment capability notification template is incomplete");
+                }
                 record.setSubject(template.getSubjectTemplate());
                 record.setContentSnapshot("模板变量缺失：" + String.join(",", missing));
                 record.setSendStatus(SEND_FAILED);
@@ -564,9 +608,17 @@ public class AdminEmailServiceImpl implements AdminEmailService {
                 recordMapper.insert(record);
                 return toSendResult(record);
             }
-            String content = render(template.getContentTemplate(), variables);
+            Map<String, Object> bodyVariables = variables;
+            if (request.isHtmlEscapeVariables() && CONTENT_HTML.equalsIgnoreCase(template.getContentType())) {
+                bodyVariables = new LinkedHashMap<>();
+                for (Map.Entry<String, Object> entry : variables.entrySet()) {
+                    bodyVariables.put(entry.getKey(), entry.getValue() == null ? "" :
+                            org.springframework.web.util.HtmlUtils.htmlEscape(String.valueOf(entry.getValue())));
+                }
+            }
+            String content = render(template.getContentTemplate(), bodyVariables);
             record.setSubject(render(template.getSubjectTemplate(), variables));
-            record.setContentSnapshot(maskSensitiveContent(template.getContentTemplate(), variables, parseStringList(template.getSensitiveVariableNames())));
+            record.setContentSnapshot(maskSensitiveContent(template.getContentTemplate(), bodyVariables, parseStringList(template.getSensitiveVariableNames())));
             record.setVariablesSnapshot(JSON.toJSONString(maskVariables(variables, parseStringList(template.getSensitiveVariableNames()))));
             record.setDeliveryContentCipher(encryptSecret(content));
             record.setContentType(defaultIfBlank(trimUpper(template.getContentType()), CONTENT_HTML));
@@ -574,7 +626,9 @@ public class AdminEmailServiceImpl implements AdminEmailService {
             deliveryService.enqueue(record);
             return toSendResult(record);
         } catch (RuntimeException exception) {
-            preparationFailureRecorder.record(request, preparationErrorCode(exception));
+            if (key == null) {
+                preparationFailureRecorder.record(request, preparationErrorCode(exception));
+            }
             throw exception;
         }
     }
@@ -598,6 +652,10 @@ public class AdminEmailServiceImpl implements AdminEmailService {
     @Transactional(propagation = Propagation.REQUIRES_NEW, rollbackFor = Exception.class)
     public EmailSendResult resend(Long id) {
         EmailSendRecordDO source = requireRecord(id);
+        if (source.getBusinessNotificationKey() != null) {
+            throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(),
+                    "payment capability notification must be recovered using its original business key");
+        }
         EmailDeliveryStatus sourceStatus = EmailDeliveryStatus.fromCode(source.getSendStatus());
         if (sourceStatus != EmailDeliveryStatus.CLOSED && sourceStatus != EmailDeliveryStatus.CANCELLED) {
             throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(), "仅关闭或取消的邮件允许重新创建发送任务");
@@ -795,10 +853,11 @@ public class AdminEmailServiceImpl implements AdminEmailService {
     /**
      * 构建记录。
      */
-    private EmailSendRecordDO buildRecord(EmailSendRequest request, EmailTemplateDO template, EmailAccountDO account) {
+    private EmailSendRecordDO buildRecord(EmailSendRequest request, EmailTemplateDO template, EmailAccountDO account,
+                                          String emailNo) {
         LocalDateTime now = LocalDateTime.now();
         EmailSendRecordDO record = new EmailSendRecordDO();
-        record.setEmailNo(generateCode("EMAIL"));
+        record.setEmailNo(emailNo);
         record.setAppCode(trimUpper(request.getAppCode()));
         record.setMerchantId(trim(request.getMerchantId()));
         record.setMerchantNo(defaultIfBlank(trim(request.getMerchantNo()), record.getMerchantId()));

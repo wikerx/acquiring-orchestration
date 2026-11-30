@@ -23,6 +23,7 @@ import com.scott.payment.component.core.exception.ApiException;
 import com.scott.payment.component.core.openapi.result.OpenApiResultCode;
 import com.scott.payment.admin.service.AdminRiskTimelineQueryService;
 import com.scott.payment.admin.service.AdminMerchantDataScope;
+import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.OpenApiAdmissionAttemptQuery;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -35,6 +36,7 @@ import org.springframework.test.util.ReflectionTestUtils;
 import java.math.BigDecimal;
 import java.sql.ResultSet;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -49,12 +51,155 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /**
  * 管理后台交易 JDBC 查询服务单元测试，验证交易详情聚合日志查询按表结构生成 SQL，避免无软删字段日志表拼接 deleted 条件。
  */
 class JdbcAdminTransactionQueryServiceTest {
+
+    @Test
+    void hostedWalletShowsProviderOrderNumberAndAllowsExactSearch() throws Exception {
+        var service = buildService(mock(NamedParameterJdbcTemplate.class));
+        var row = mock(ResultSet.class);
+        String providerOrderNo = "CMT20261122190612115010008WPLF";
+        when(row.getString("transaction_id")).thenReturn("2611221906121070000020");
+        when(row.getString("transaction_type")).thenReturn("PAYMENT");
+        when(row.getString("channel_code")).thenReturn("SCOTT_CHANNEL_A");
+        when(row.getString("channel_order_no")).thenReturn("DEV-IW-2611221906121070000011");
+        when(row.getString("channel_transaction_id")).thenReturn(providerOrderNo);
+
+        var mapper = (RowMapper<?>) org.springframework.test.util.ReflectionTestUtils
+                .invokeMethod(service, "operationMapper", false);
+        assertThat(org.springframework.test.util.ReflectionTestUtils.invokeGetterMethod(
+                mapper.mapRow(row, 0), "channelOrderNo")).isEqualTo(providerOrderNo);
+
+        var query = new TransactionPageQuery();
+        query.setChannelOrderNo(providerOrderNo);
+        String where = org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                service, "operationWhereSql", query, "transaction_payment_method_info_202604");
+        assertThat(where).contains("o.channel_order_no LIKE 'DEV-IW-%'", "o.channel_transaction_id = :channelOrderNo");
+    }
+
+    @Test
+    void channelCallbackDetailBindsAuditLogToTheCallbackAndRequiresMerchantScope() throws Exception {
+        var jdbc = mock(NamedParameterJdbcTemplate.class);
+        var time = LocalDateTime.parse("2026-11-21T17:28:57.549");
+        var callback = mock(ResultSet.class);
+        var operation = mock(ResultSet.class);
+        var log = mock(ResultSet.class);
+        when(callback.getString("callback_id")).thenReturn("CCB1");
+        when(callback.getString("transaction_id")).thenReturn("TX1");
+        when(callback.getString("channel_code")).thenReturn("SCOTT_CHANNEL_A");
+        when(callback.getString("callback_log_id")).thenReturn("CCL1");
+        when(operation.getString("merchant_id")).thenReturn("M1001");
+        when(log.getString("platform_response_body")).thenReturn("SUCCESS");
+        when(jdbc.query(anyString(), any(MapSqlParameterSource.class), any(RowMapper.class)))
+                .thenAnswer(invocation -> {
+                    String sql = invocation.getArgument(0);
+                    MapSqlParameterSource params = invocation.getArgument(1);
+                    RowMapper<?> mapper = invocation.getArgument(2);
+                    if (sql.contains("FROM transaction_channel_callback_log")) {
+                        assertThat(sql).contains("transaction_date_time = :transactionDateTime",
+                                "channel_code = :channelCode", "transaction_id = :transactionId");
+                        assertThat(params.getValue("callbackLogId")).isEqualTo("CCL1");
+                        assertThat(params.getValue("transactionDateTime")).isEqualTo(time);
+                        return List.of(mapper.mapRow(log, 0));
+                    }
+                    if (sql.contains("FROM transaction_channel_callback")) {
+                        assertThat(params.getValue("callbackId")).isEqualTo("CCB1");
+                        return List.of(mapper.mapRow(callback, 0));
+                    }
+                    return List.of(mapper.mapRow(operation, 0));
+                });
+        var service = buildService(jdbc);
+        assertThatThrownBy(() -> service.channelCallbackDetail("CCB1", time, 1,
+                AdminMerchantDataScope.limited(Set.of("M2002")))).isInstanceOf(ApiException.class);
+        verify(jdbc, never()).query(org.mockito.ArgumentMatchers.contains("FROM transaction_channel_callback_log"),
+                any(MapSqlParameterSource.class), any(RowMapper.class));
+        var detail = service.channelCallbackDetail("CCB1", time, 1, AdminMerchantDataScope.limited(Set.of("M1001")));
+        assertThat(detail.log().getPlatformResponseBody()).isEqualTo("SUCCESS");
+    }
+
+    @Test
+    void readsNewScottRefundOrderNumberFromBothActionAndCallbackInItsOwnRight() throws Exception {
+        var service = buildService(mock(NamedParameterJdbcTemplate.class));
+        var row = mock(ResultSet.class);
+        when(row.getString("transaction_id")).thenReturn("202611211849178300230");
+        when(row.getString("source_transaction_id")).thenReturn("202611211847086000198");
+        when(row.getString("transaction_type")).thenReturn("REFUND");
+        when(row.getString("channel_code")).thenReturn("SCOTT_CHANNEL_A");
+        when(row.getString("channel_order_no")).thenReturn("CMR-NEW-REFUND");
+        when(row.getString("channel_transaction_id")).thenReturn("CMR-NEW-REFUND");
+        var operationMapper = (RowMapper<?>) org.springframework.test.util.ReflectionTestUtils
+                .invokeMethod(service, "operationMapper", false);
+        var callbackMapper = (RowMapper<?>) org.springframework.test.util.ReflectionTestUtils
+                .invokeMethod(service, "channelCallbackMapper");
+
+        assertThat(org.springframework.test.util.ReflectionTestUtils.invokeGetterMethod(
+                operationMapper.mapRow(row, 0), "channelOrderNo")).isEqualTo("CMR-NEW-REFUND");
+        assertThat(org.springframework.test.util.ReflectionTestUtils.invokeGetterMethod(
+                callbackMapper.mapRow(row, 0), "channelOrderNo")).isEqualTo("CMR-NEW-REFUND");
+    }
+
+    @Test
+    void openApiAdmissionInquiryShouldRejectRestrictedMerchantBeforeReading() {
+        NamedParameterJdbcTemplate jdbcTemplate = mock(NamedParameterJdbcTemplate.class);
+        var query = new OpenApiAdmissionAttemptQuery("M1001", "ACTION-1", "PAYMENT");
+
+        assertThatThrownBy(() -> buildService(jdbcTemplate)
+                .findOpenApiAdmissionAttempt(query, AdminMerchantDataScope.limited(Set.of("M1002"))))
+                .isInstanceOf(com.scott.payment.component.core.exception.ApiException.class);
+        verifyNoInteractions(jdbcTemplate);
+    }
+
+    @Test
+    void openApiAdmissionInquiryUsesOriginalShardAndReturnsNoSystemOrder() throws Exception {
+        NamedParameterJdbcTemplate jdbcTemplate = mock(NamedParameterJdbcTemplate.class);
+        var frozen = LocalDateTime.parse("2026-09-30T23:59:59.987");
+        var idempotencyRow = mock(ResultSet.class);
+        when(idempotencyRow.getObject("transaction_date_time", LocalDateTime.class)).thenReturn(frozen);
+        when(idempotencyRow.getString("result_snapshot")).thenReturn("""
+                {"schemaVersion":1,"entry":"OPENAPI","itemKey":"CARD_BRAND:VISA","attemptKey":"MALR1",
+                 "admissionStage":"ADMISSION","outcome":"REJECTED","reasonCode":"AUTHORIZATION_UNAVAILABLE",
+                 "authorizationRevision":42}
+                """);
+        var interactionRow = mock(ResultSet.class);
+        when(interactionRow.getString("api_log_id")).thenReturn("MALR1");
+        when(interactionRow.getString("merchant_id")).thenReturn("M1001");
+        when(interactionRow.getString("merchant_order_no")).thenReturn("ORDER1");
+        when(interactionRow.getString("merchant_order_id")).thenReturn("ACTION-1");
+        when(interactionRow.getString("api_operation")).thenReturn("PAYMENT");
+        when(interactionRow.getString("merchant_response_code")).thenReturn("F409001");
+        when(interactionRow.getObject("request_time", LocalDateTime.class)).thenReturn(frozen);
+        when(jdbcTemplate.query(anyString(), any(MapSqlParameterSource.class), any(RowMapper.class)))
+                .thenAnswer(invocation -> {
+                    String sql = invocation.getArgument(0);
+                    MapSqlParameterSource params = invocation.getArgument(1);
+                    RowMapper<?> mapper = invocation.getArgument(2);
+                    if (sql.contains("FROM transaction_idempotency")) {
+                        assertThat(sql).contains("merchant_id = :merchantId", "merchant_order_id = :merchantOrderId",
+                                "transaction_type = :transactionType", "transaction_id IS NULL");
+                        assertThat(params.getValue("merchantId")).isEqualTo("M1001");
+                        return List.of(mapper.mapRow(idempotencyRow, 0));
+                    }
+                    assertThat(sql).contains("FROM transaction_merchant_api_interaction_log",
+                            "transaction_date_time = :transactionDateTime", "transaction_id IS NULL");
+                    assertThat(params.getValue("transactionDateTime")).isEqualTo(frozen);
+                    assertThat(params.getValue("attemptId")).isEqualTo("MALR1");
+                    return List.of(mapper.mapRow(interactionRow, 0));
+                });
+
+        var attempt = buildService(jdbcTemplate).findOpenApiAdmissionAttempt(
+                new OpenApiAdmissionAttemptQuery("M1001", "ACTION-1", "PAYMENT"),
+                AdminMerchantDataScope.limited(Set.of("M1001")));
+
+        assertThat(attempt.attemptId()).isEqualTo("MALR1");
+        assertThat(attempt.transactionId()).isNull();
+        assertThat(attempt.responseCode()).isEqualTo("F409001");
+        assertThat(attempt.occurredAt()).isEqualTo(frozen);
+    }
 
     /**
      * 异步交易主单导出必须把有限商户集合落实为 SQL IN 条件。
@@ -292,9 +437,10 @@ class JdbcAdminTransactionQueryServiceTest {
         query.setBeginTime(LocalDateTime.of(2026, 4, 1, 0, 0));
         query.setEndTime(LocalDateTime.of(2099, 12, 31, 23, 59, 59));
 
-        LocalDateTime beforeQuery = LocalDateTime.now();
+        ZoneId storageZone = ZoneId.of("Asia/Shanghai");
+        LocalDateTime beforeQuery = LocalDateTime.now(storageZone);
         service.pageOrders(query);
-        LocalDateTime afterQuery = LocalDateTime.now();
+        LocalDateTime afterQuery = LocalDateTime.now(storageZone);
 
         assertThat(query.getBeginTime()).isEqualTo(LocalDateTime.of(2026, 7, 1, 0, 0));
         assertThat(query.getEndTime()).isBetween(beforeQuery, afterQuery);
@@ -433,6 +579,37 @@ class JdbcAdminTransactionQueryServiceTest {
         when(resultSet.getLong("count")).thenReturn(count);
         when(resultSet.getBigDecimal("amount")).thenReturn(new BigDecimal(amount));
         return resultSet;
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void splitSummaryQueriesShouldRunOnlyExistingAggregates() {
+        NamedParameterJdbcTemplate jdbcTemplate = mock(NamedParameterJdbcTemplate.class);
+        JdbcAdminTransactionQueryService service = buildService(jdbcTemplate);
+        LocalDateTime beginTime = LocalDateTime.of(2026, 10, 17, 0, 0);
+        TransactionPageQuery orderQuery = new TransactionPageQuery();
+        orderQuery.setBeginTime(beginTime);
+        orderQuery.setEndTime(beginTime.plusDays(1));
+        orderQuery.setMerchantId("merchant-a");
+        orderQuery.setPageNo(3);
+        TransactionPageQuery operationQuery = new TransactionPageQuery();
+        operationQuery.setBeginTime(beginTime);
+        operationQuery.setEndTime(beginTime.plusDays(1));
+        operationQuery.setMerchantId("merchant-a");
+        operationQuery.setPageNo(3);
+
+        service.summarizeOrders(orderQuery);
+        service.summarizeOperations(operationQuery);
+
+        ArgumentCaptor<String> sql = ArgumentCaptor.forClass(String.class);
+        ArgumentCaptor<MapSqlParameterSource> params = ArgumentCaptor.forClass(MapSqlParameterSource.class);
+        verify(jdbcTemplate, org.mockito.Mockito.times(3)).query(
+                sql.capture(), params.capture(), any(RowMapper.class));
+        assertThat(sql.getAllValues()).allSatisfy(statement ->
+                assertThat(statement).contains("merchant_id = :merchantId", "GROUP BY").doesNotContain("LIMIT"));
+        assertThat(params.getAllValues()).allSatisfy(values ->
+                assertThat(values.getValue("merchantId")).isEqualTo("merchant-a"));
+        verify(jdbcTemplate, never()).queryForObject(anyString(), any(MapSqlParameterSource.class), eq(Long.class));
     }
 
     @Test

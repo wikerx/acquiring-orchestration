@@ -1,5 +1,7 @@
 package com.scott.payment.admin.service.impl;
 
+import com.scott.payment.capability.governance.MerchantPaymentCapabilityReadinessService;
+
 import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
 import com.scott.payment.admin.dto.merchant.AdminMerchantInfoDTO;
@@ -24,10 +26,12 @@ import org.apache.ibatis.builder.MapperBuilderAssistant;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
+import java.time.LocalDateTime;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -154,6 +158,37 @@ class MerchantOnboardingServiceTest {
                 primaryAccountProvisioningService,
                 fundAccountProvisioningService,
                 settlementInternalClient);
+    }
+
+    /**
+     * 只更改人员的居住国家时，保留同一商户该人员的其他历史目录值和证件密文。
+     */
+    @Test
+    void shouldPreserveUnchangedDirectoryValuesWhenApprovingRelatedPersonUpdate() {
+        MerchantRelatedPersonDO previous = new MerchantRelatedPersonDO();
+        previous.setId(41L);
+        previous.setNationality("uSa");
+        previous.setResidenceCountry("CAN");
+        previous.setIdType("legacyType");
+        previous.setIdNumberCipher("synthetic-cipher");
+        previous.setIdNumberMasked("X***1");
+        MerchantOnboardingDTOs.RelatedPerson proposed = new MerchantOnboardingDTOs.RelatedPerson();
+        proposed.setId(previous.getId());
+        proposed.setFullName("Fixture Person");
+        proposed.setNationality("uSa");
+        proposed.setResidenceCountry("gbr");
+        proposed.setIdType("legacyType");
+        when(relatedPersonMapper.selectList(any())).thenReturn(List.of(previous));
+
+        service.replaceApprovedRelatedPersons("M-TEST", List.of(proposed), LocalDateTime.of(2026, 1, 1, 0, 0));
+
+        ArgumentCaptor<MerchantRelatedPersonDO> inserted = ArgumentCaptor.forClass(MerchantRelatedPersonDO.class);
+        verify(relatedPersonMapper).insert(inserted.capture());
+        assertThat(inserted.getValue().getNationality()).isEqualTo("uSa");
+        assertThat(inserted.getValue().getResidenceCountry()).isEqualTo("GBR");
+        assertThat(inserted.getValue().getIdType()).isEqualTo("legacyType");
+        assertThat(inserted.getValue().getIdNumberCipher()).isEqualTo("synthetic-cipher");
+        assertThat(inserted.getValue().getIdNumberMasked()).isEqualTo("X***1");
     }
 
     /**
@@ -330,6 +365,31 @@ class MerchantOnboardingServiceTest {
         verify(feePlanMapper, never()).selectOne(any());
         verify(channelMidBindingMapper, never()).selectCount(any());
         log.info("已激活商户详情就绪状态完成，结果: 不再重复执行激活门禁或展示阻塞项");
+    }
+
+    @Test
+    void currentCapabilityProjectionKeepsActiveStatusAndDoesNotCoerceUnknownCount() {
+        BaseMerchantInfoDO merchant = pendingMerchant();
+        merchant.setActivationStatus(MerchantOnboardingService.ACTIVATION_ACTIVE);
+        AdminMerchantInfoDTO dto = new AdminMerchantInfoDTO();
+        var payout = new MerchantPaymentCapabilityReadinessService.ReadinessResult(
+                1, 0, List.of(), List.of(), List.of(), List.of(), List.of(), List.of());
+        when(paymentCapabilityReadinessService.evaluateCurrent(any(), any(), any()))
+                .thenReturn(new MerchantPaymentCapabilityReadinessService.CurrentReadinessResult(null, payout));
+
+        service.enrich(merchant, dto);
+        service.enrichCurrentPaymentCapabilities(merchant.getMerchantId(), dto);
+
+        assertThat(dto.getActivationReady()).isTrue();
+        assertThat(dto.getReadinessIssues()).isEmpty();
+        assertThat(dto.getPaymentCapabilityReadiness()).isNull();
+        var current = dto.getCurrentPaymentCapabilities();
+        assertThat(current.acquiring().getEvaluationStatus().name()).isEqualTo("UNAVAILABLE");
+        assertThat(current.acquiring().getActiveBindingCount()).isNull();
+        assertThat(current.payout().getEvaluationStatus().name()).isEqualTo("EVALUATED");
+        assertThat(current.payout().getActiveBindingCount()).isEqualTo(1);
+        assertThat(current.payout().getExecutionStatus().name()).isEqualTo("NOT_CONNECTED");
+        verify(paymentCapabilityReadinessService, never()).evaluate(any(), any(), any());
     }
 
     /**

@@ -12,6 +12,7 @@ import java.math.BigDecimal;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.LocalDateTime;
+import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
 
@@ -121,10 +122,25 @@ public class DefaultTransactionIdempotencyService implements TransactionIdempote
     public Optional<TransactionIdempotencyDO> findInitialTransaction(String transactionId) {
         return Optional.ofNullable(idempotencyMapper.selectOne(Wrappers.<TransactionIdempotencyDO>lambdaQuery()
                 .eq(TransactionIdempotencyDO::getTransactionId, transactionId)
+                .in(TransactionIdempotencyDO::getIdempotencyScope, TRANSACTION_OPERATION_SCOPE, MERCHANT_ORDER_FLOW_SCOPE)
                 .in(TransactionIdempotencyDO::getTransactionType, PAYMENT, AUTHORIZATION, PRE_AUTHORIZATION)
                 .eq(TransactionIdempotencyDO::getDeleted, NOT_DELETED)
                 .orderByAsc(TransactionIdempotencyDO::getCreateTime)
                 .last("limit 1")));
+    }
+
+    /**
+     * 按收银尝试查找已绑定交易的准备记录，供回读恢复原动作。
+     */
+    @Override
+    public List<TransactionIdempotencyDO> findAttachedCheckoutPreparations(String checkoutAnchor) {
+        return idempotencyMapper.selectList(Wrappers.<TransactionIdempotencyDO>lambdaQuery()
+                .eq(TransactionIdempotencyDO::getOperationId, checkoutAnchor)
+                .eq(TransactionIdempotencyDO::getIdempotencyScope, "PAYMENT_PREPARATION")
+                .eq(TransactionIdempotencyDO::getTransactionStatus, "ATTACHED")
+                .in(TransactionIdempotencyDO::getTransactionType, PAYMENT, AUTHORIZATION, PRE_AUTHORIZATION)
+                .eq(TransactionIdempotencyDO::getDeleted, NOT_DELETED)
+                .last("limit 2"));
     }
 
     /**

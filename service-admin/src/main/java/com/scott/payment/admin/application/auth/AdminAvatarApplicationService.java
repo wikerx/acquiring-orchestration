@@ -19,7 +19,6 @@ import java.time.LocalDateTime;
 
 /** 头像只属于可信会话中的用户主体，不接受客户端 userId 或文件地址。 */
 @Service
-@DS(DataSourceName.MASTER)
 public class AdminAvatarApplicationService {
     private final SysUserMapper users;
     private final SafeImageProcessor images;
@@ -27,7 +26,9 @@ public class AdminAvatarApplicationService {
     public AdminAvatarApplicationService(SysUserMapper users, SafeImageProcessor images, ManagedImageStore storage) {
         this.users = users; this.images = images; this.storage = storage;
     }
+    /** 校验会话用户后安全处理图片，以条件更新替换引用；回滚清理新图，提交后清理旧图。 */
     @Transactional(rollbackFor = Exception.class)
+    @DS(DataSourceName.MASTER)
     public String replace(MultipartFile file) {
         InternalAuthAccount account = account();
         SysUserDO before = user(account);
@@ -37,7 +38,9 @@ public class AdminAvatarApplicationService {
         storage.deleteAfterCommit(before.getAvatarUrl());
         return ManagedImageReference.version(key);
     }
+    /** 按当前会话用户条件清空头像引用，并在事务提交后删除旧图。 */
     @Transactional(rollbackFor = Exception.class)
+    @DS(DataSourceName.MASTER)
     public void remove() {
         InternalAuthAccount account = account();
         SysUserDO before = user(account);
@@ -45,6 +48,8 @@ public class AdminAvatarApplicationService {
         change(account, before, null);
         storage.deleteAfterCommit(before.getAvatarUrl());
     }
+    /** 只读取当前会话用户的头像，并以用户范围校验存储键和正文完整性。 */
+    @DS(DataSourceName.MASTER)
     public byte[] read() {
         InternalAuthAccount account = account();
         return storage.read(user(account).getAvatarUrl(), "avatar/" + account.getUserId());

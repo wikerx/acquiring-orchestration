@@ -78,6 +78,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -498,38 +499,38 @@ class PaymentTransactionConsistencyBaselineTests {
      * T-P0-02：同一 merchantOrderNo 并发请求必须由持久幂等兜底，不能因 Redis 锁缺失而产生第二次渠道 Payment。
      */
     @Test
-    void shouldCreateOnlyOnePaymentForConcurrentDuplicateSameOrder() throws InterruptedException {
+    void shouldCreateOnlyOnePaymentForConcurrentDuplicateSameOrder() throws Exception {
         InMemoryTransactionIdempotencyService idempotencyService = new InMemoryTransactionIdempotencyService();
         CapturingTransactionRecordService recordService = new CapturingTransactionRecordService();
         CapturingTransactionEventOutboxService outboxService = new CapturingTransactionEventOutboxService();
+        CountDownLatch channelEntered = new CountDownLatch(1);
+        CountDownLatch releaseChannel = new CountDownLatch(1);
         InspectingPaymentChannelInvokeService channelService = new InspectingPaymentChannelInvokeService(
-                channelResponse(ChannelTradeStatus.PROCESSING));
-        channelService.blockFirstPayment = true;
+                channelResponse(ChannelTradeStatus.PROCESSING), () -> {
+                    channelEntered.countDown();
+                    try {
+                        assertThat(releaseChannel.await(10, TimeUnit.SECONDS)).isTrue();
+                    } catch (InterruptedException exception) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError(exception);
+                    }
+                });
         PaymentTransactionServiceImpl service = newService(idempotencyService, recordService, outboxService, channelService);
-        CountDownLatch ready = new CountDownLatch(2);
-        CountDownLatch start = new CountDownLatch(1);
-        AtomicReference<PaymentCreateResultDTO> first = new AtomicReference<>();
-        AtomicReference<PaymentCreateResultDTO> second = new AtomicReference<>();
-        AtomicReference<Throwable> firstError = new AtomicReference<>();
-        AtomicReference<Throwable> secondError = new AtomicReference<>();
-
-        Thread firstThread = new Thread(() -> runAfterStart(ready, start, () -> first.set(service.createPayment(baseCommand())), firstError),
-                "baseline-payment-first");
-        Thread secondThread = new Thread(() -> runAfterStart(ready, start, () -> {
-            second.set(service.createPayment(baseCommand()));
-        }, secondError), "baseline-payment-second");
-        firstThread.start();
-        secondThread.start();
-        assertThat(ready.await(2, TimeUnit.SECONDS)).isTrue();
-        start.countDown();
-        firstThread.join(3000);
-        secondThread.join(3000);
-
-        assertThat(firstError.get()).as("T-P0-02 first request must not fail").isNull();
-        assertThat(secondError.get()).as("T-P0-02 duplicate request should return original/current transaction instead of failing").isNull();
-        assertThat(second.get().getTransactionId())
-                .as("T-P0-02 concurrent duplicate merchantOrderNo must return original transaction")
-                .isEqualTo(first.get().getTransactionId());
+        var workers = Executors.newFixedThreadPool(2);
+        try {
+            var first = workers.submit(() -> service.createPayment(baseCommand()));
+            assertThat(channelEntered.await(5, TimeUnit.SECONDS))
+                    .as("T-P0-02 first request has prepared the payment and started the channel call").isTrue();
+            var duplicate = workers.submit(() -> service.createPayment(baseCommand()));
+            PaymentCreateResultDTO replay = duplicate.get(5, TimeUnit.SECONDS);
+            releaseChannel.countDown();
+            assertThat(replay.getTransactionId())
+                    .as("T-P0-02 concurrent duplicate merchantOrderNo must return original transaction")
+                    .isEqualTo(first.get(5, TimeUnit.SECONDS).getTransactionId());
+        } finally {
+            releaseChannel.countDown();
+            workers.shutdownNow();
+        }
         assertThat(channelService.paymentInvokeCount())
                 .as("T-P0-02 concurrent duplicate merchantOrderNo must not call MPGS Payment twice")
                 .isEqualTo(1);
@@ -2062,7 +2063,7 @@ class PaymentTransactionConsistencyBaselineTests {
     void shouldCommitIncrementalAuthorizationFactsBeforeCallingChannel() {
         InMemoryTransactionIdempotencyService idempotencyService = new InMemoryTransactionIdempotencyService();
         CapturingTransactionRecordService recordService = new CapturingTransactionRecordService();
-        recordService.sourceTransactionType = PaymentTransactionTypeEnum.AUTHORIZATION.getCode();
+        recordService.sourceTransactionType = PaymentTransactionTypeEnum.PRE_AUTHORIZATION.getCode();
         recordService.sourceStatus = PaymentTransactionStatusEnum.SUCCESS.getCode();
         recordService.sourceAvailableCaptureAmount = new BigDecimal("12.34");
         CapturingTransactionEventOutboxService outboxService = new CapturingTransactionEventOutboxService();
@@ -2106,6 +2107,23 @@ class PaymentTransactionConsistencyBaselineTests {
         assertThat(recordService.lastFollowUpOperation.getChannelTransactionId()).startsWith("CH");
     }
 
+    /** 普通授权增量在公共支付编排入口即被拒绝，不创建资金动作或调用渠道。 */
+    @Test
+    void shouldRejectOrdinaryAuthorizationIncrementBeforeAnyChannelAction() {
+        CapturingTransactionRecordService records = new CapturingTransactionRecordService();
+        records.sourceTransactionType = PaymentTransactionTypeEnum.AUTHORIZATION.getCode();
+        records.sourceStatus = PaymentTransactionStatusEnum.SUCCESS.getCode();
+        InspectingPaymentChannelInvokeService channel = new InspectingPaymentChannelInvokeService(
+                channelResponse(ChannelTradeStatus.SUCCESS));
+        PaymentTransactionServiceImpl service = newService(new InMemoryTransactionIdempotencyService(), records,
+                new CapturingTransactionEventOutboxService(), channel);
+        assertThatThrownBy(() -> service.createIncrementalAuthorization(
+                followUpCommand("ORDINARY-INCREMENT-NOT-ALLOWED", new BigDecimal("3.00"))))
+                .isInstanceOf(ServiceException.class).extracting("code").isEqualTo(ApiResultEnum.PARAM_INVALID.getCode());
+        assertThat(channel.paymentInvokeCount()).isZero();
+        assertThat(records.followUpRecordCount).isZero();
+    }
+
     /**
      * 跨币种增量授权应继续使用首笔冻结汇率，并记录真实动作类型的汇率使用事件。
      */
@@ -2113,6 +2131,7 @@ class PaymentTransactionConsistencyBaselineTests {
     void shouldRecordFrozenRateUsageForIncrementalAuthorization() {
         InMemoryTransactionIdempotencyService idempotencyService = new InMemoryTransactionIdempotencyService();
         CapturingTransactionRecordService recordService = frozenRateSourceRecordService();
+        recordService.sourceTransactionType = PaymentTransactionTypeEnum.PRE_AUTHORIZATION.getCode();
         CapturingTransactionEventOutboxService outboxService = new CapturingTransactionEventOutboxService();
         InspectingPaymentChannelInvokeService channelService = new InspectingPaymentChannelInvokeService(
                 channelResponse(ChannelTradeStatus.SUCCESS));
@@ -2140,7 +2159,7 @@ class PaymentTransactionConsistencyBaselineTests {
     void shouldKeepIncrementalAuthorizationRecoverableFactsWhenResultTransactionFailsAfterChannelSuccess() {
         InMemoryTransactionIdempotencyService idempotencyService = new InMemoryTransactionIdempotencyService();
         CapturingTransactionRecordService recordService = new CapturingTransactionRecordService();
-        recordService.sourceTransactionType = PaymentTransactionTypeEnum.AUTHORIZATION.getCode();
+        recordService.sourceTransactionType = PaymentTransactionTypeEnum.PRE_AUTHORIZATION.getCode();
         recordService.sourceStatus = PaymentTransactionStatusEnum.SUCCESS.getCode();
         recordService.sourceAvailableCaptureAmount = new BigDecimal("12.34");
         CapturingTransactionEventOutboxService outboxService = new CapturingTransactionEventOutboxService();
@@ -2251,7 +2270,7 @@ class PaymentTransactionConsistencyBaselineTests {
     void shouldReturnOriginalIncrementalAuthorizationForDuplicateSameMerchantActionNo() {
         InMemoryTransactionIdempotencyService idempotencyService = new InMemoryTransactionIdempotencyService();
         CapturingTransactionRecordService recordService = new CapturingTransactionRecordService();
-        recordService.sourceTransactionType = PaymentTransactionTypeEnum.AUTHORIZATION.getCode();
+        recordService.sourceTransactionType = PaymentTransactionTypeEnum.PRE_AUTHORIZATION.getCode();
         recordService.sourceStatus = PaymentTransactionStatusEnum.SUCCESS.getCode();
         recordService.sourceAvailableCaptureAmount = new BigDecimal("12.34");
         InspectingPaymentChannelInvokeService channelService = new InspectingPaymentChannelInvokeService(
@@ -2279,7 +2298,7 @@ class PaymentTransactionConsistencyBaselineTests {
     void shouldRejectSameIncrementalAuthorizationActionNoWithDifferentAmountBeforeChannelInvocation() {
         InMemoryTransactionIdempotencyService idempotencyService = new InMemoryTransactionIdempotencyService();
         CapturingTransactionRecordService recordService = new CapturingTransactionRecordService();
-        recordService.sourceTransactionType = PaymentTransactionTypeEnum.AUTHORIZATION.getCode();
+        recordService.sourceTransactionType = PaymentTransactionTypeEnum.PRE_AUTHORIZATION.getCode();
         recordService.sourceStatus = PaymentTransactionStatusEnum.SUCCESS.getCode();
         recordService.sourceAvailableCaptureAmount = new BigDecimal("12.34");
         InspectingPaymentChannelInvokeService channelService = new InspectingPaymentChannelInvokeService(
@@ -2306,7 +2325,7 @@ class PaymentTransactionConsistencyBaselineTests {
     void shouldReturnPersistedIncrementalAuthorizationTerminalStateWhenCallbackWinsSyncResultCas() {
         InMemoryTransactionIdempotencyService idempotencyService = new InMemoryTransactionIdempotencyService();
         CapturingTransactionRecordService recordService = new CapturingTransactionRecordService();
-        recordService.sourceTransactionType = PaymentTransactionTypeEnum.AUTHORIZATION.getCode();
+        recordService.sourceTransactionType = PaymentTransactionTypeEnum.PRE_AUTHORIZATION.getCode();
         recordService.sourceStatus = PaymentTransactionStatusEnum.SUCCESS.getCode();
         recordService.sourceAvailableCaptureAmount = new BigDecimal("12.34");
         recordService.enableCurrentOperationLookup = true;
@@ -2419,7 +2438,7 @@ class PaymentTransactionConsistencyBaselineTests {
     @Test
     void shouldBlockIncrementalAuthorizationCaptureAndCancelWhenIncrementalAuthorizationIsPending() {
         CapturingTransactionRecordService recordService = new CapturingTransactionRecordService();
-        recordService.sourceTransactionType = PaymentTransactionTypeEnum.AUTHORIZATION.getCode();
+        recordService.sourceTransactionType = PaymentTransactionTypeEnum.PRE_AUTHORIZATION.getCode();
         recordService.sourceStatus = PaymentTransactionStatusEnum.SUCCESS.getCode();
         recordService.sourceAvailableCaptureAmount = new BigDecimal("12.34");
         recordService.pendingIncrementalAuthorizationExists = true;
@@ -2457,7 +2476,7 @@ class PaymentTransactionConsistencyBaselineTests {
     @Test
     void shouldBlockIncrementalAuthorizationWhenCaptureOrCancelIsPending() {
         CapturingTransactionRecordService capturePendingRecordService = new CapturingTransactionRecordService();
-        capturePendingRecordService.sourceTransactionType = PaymentTransactionTypeEnum.AUTHORIZATION.getCode();
+        capturePendingRecordService.sourceTransactionType = PaymentTransactionTypeEnum.PRE_AUTHORIZATION.getCode();
         capturePendingRecordService.sourceStatus = PaymentTransactionStatusEnum.SUCCESS.getCode();
         capturePendingRecordService.sourceAvailableCaptureAmount = new BigDecimal("12.34");
         capturePendingRecordService.pendingCaptureExists = true;
@@ -2476,7 +2495,7 @@ class PaymentTransactionConsistencyBaselineTests {
         assertThat(captureChannelService.paymentInvokeCount()).isZero();
 
         CapturingTransactionRecordService cancelPendingRecordService = new CapturingTransactionRecordService();
-        cancelPendingRecordService.sourceTransactionType = PaymentTransactionTypeEnum.AUTHORIZATION.getCode();
+        cancelPendingRecordService.sourceTransactionType = PaymentTransactionTypeEnum.PRE_AUTHORIZATION.getCode();
         cancelPendingRecordService.sourceStatus = PaymentTransactionStatusEnum.SUCCESS.getCode();
         cancelPendingRecordService.sourceAvailableCaptureAmount = new BigDecimal("12.34");
         cancelPendingRecordService.pendingVoidExists = true;
@@ -2625,6 +2644,7 @@ class PaymentTransactionConsistencyBaselineTests {
                 "void-short-transaction");
 
         TransactionBoundaryRecordService incrementalRecordService = new TransactionBoundaryRecordService();
+        ((CapturingTransactionRecordService) incrementalRecordService).sourceTransactionType = PaymentTransactionTypeEnum.PRE_AUTHORIZATION.getCode();
         IncrementalAuthorizationPreparationResultDTO incrementalResult =
                 new DefaultIncrementalAuthorizationTransactionPreparationService(
                         isoDictionaryService(),

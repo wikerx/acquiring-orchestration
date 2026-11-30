@@ -29,6 +29,26 @@ public interface PaymentCheckoutSessionMapper extends BaseMapper<PaymentCheckout
             """)
     PaymentCheckoutSessionDO selectByCheckoutSessionId(@Param("checkoutSessionId") String checkoutSessionId);
 
+    /** 锁定收银台会话，串行化同一会话的模拟尝试登记及终态收敛。 */
+    @Select("""
+            SELECT * FROM payment_checkout_session
+            WHERE checkout_session_id = #{checkoutSessionId} AND deleted = 0
+            FOR UPDATE
+            """)
+    PaymentCheckoutSessionDO selectByCheckoutSessionIdForUpdate(@Param("checkoutSessionId") String checkoutSessionId);
+
+    /** 结果投影只引用已持久化且属于同一商户订单的系统订单，排除准备事务回滚后的预分配号。 */
+    @Select("""
+            SELECT transaction_id FROM transaction_locator
+            WHERE transaction_id = #{transactionId}
+              AND merchant_id = #{merchantId}
+              AND merchant_order_no = #{merchantOrderNo}
+            LIMIT 1
+            """)
+    String selectPersistedTransactionId(@Param("merchantId") String merchantId,
+                                       @Param("merchantOrderNo") String merchantOrderNo,
+                                       @Param("transactionId") String transactionId);
+
     /**
      * 按商户号和商户请求号查询会话幂等记录。
      *
@@ -46,6 +66,18 @@ public interface PaymentCheckoutSessionMapper extends BaseMapper<PaymentCheckout
             """)
     PaymentCheckoutSessionDO selectByMerchantRequest(@Param("merchantId") String merchantId,
                                                      @Param("merchantRequestId") String merchantRequestId);
+
+    /** 并发插入冲突后使用当前读，避免从事务的旧快照继续读到空记录。 */
+    @Select("""
+            SELECT *
+            FROM payment_checkout_session
+            WHERE merchant_id = #{merchantId}
+              AND merchant_request_id = #{merchantRequestId}
+              AND deleted = 0
+            LIMIT 1 FOR SHARE
+            """)
+    PaymentCheckoutSessionDO selectByMerchantRequestForShare(@Param("merchantId") String merchantId,
+                                                             @Param("merchantRequestId") String merchantRequestId);
 
     /**
      * 记录付款人最近打开会话的时间。
@@ -131,6 +163,19 @@ public interface PaymentCheckoutSessionMapper extends BaseMapper<PaymentCheckout
                          @Param("lastAttemptId") String lastAttemptId,
                          @Param("version") Integer version,
                          @Param("now") LocalDateTime now);
+
+    /** 钱包 OPEN 在会话行锁内保存当次账单，与交易准备和状态 CAS 同事务提交。 */
+    @Update("""
+            UPDATE payment_checkout_session
+            SET billing_info_json = #{billingJson}, update_time = #{now}
+            WHERE checkout_session_id = #{checkoutSessionId}
+              AND version = #{version}
+              AND deleted = 0
+            """)
+    int saveWalletBilling(@Param("checkoutSessionId") String checkoutSessionId,
+                          @Param("billingJson") String billingJson,
+                          @Param("version") Integer version,
+                          @Param("now") LocalDateTime now);
 
     /**
      * 核心准备完成后，用当前尝试绑定的预生成标识 CAS 替换为核心权威标识。

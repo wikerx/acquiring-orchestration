@@ -4,9 +4,11 @@ import com.scott.payment.admin.entity.email.EmailEntities.EmailAccountDO;
 import com.scott.payment.admin.entity.email.EmailEntities.EmailSendRecordDO;
 import com.scott.payment.admin.mapper.EmailAccountMapper;
 import com.scott.payment.admin.mapper.EmailSendRecordMapper;
+import com.scott.payment.admin.service.impl.JdbcAdminOperationalWorkItemService.ConfigurationBlockNotice;
 import com.scott.payment.component.mq.email.EmailDeliveryFailureSummary;
 import com.scott.payment.component.mq.email.EmailPayloadCrypto;
 import com.scott.payment.component.mq.constant.MqTag;
+import com.scott.payment.component.db.outbox.mapper.ReliableMqOutboxMapper;
 import com.scott.payment.component.mq.constant.MqTopic;
 import com.scott.payment.component.mq.enums.EmailDeliveryStatus;
 import com.scott.payment.component.mq.message.EmailDeliveryMessage;
@@ -25,6 +27,11 @@ import java.util.List;
  */
 @Service
 public class AdminEmailDeliveryService {
+
+    /**
+     * 支付能力通知在邮件投递记录中的业务分类。
+     */
+    public static final String PAYMENT_CAPABILITY_BIZ_TYPE = "MERCHANT_PAYMENT_CAPABILITY";
 
     /**
      * Admin 邮件记录固定应用边界。
@@ -59,6 +66,7 @@ public class AdminEmailDeliveryService {
      * 与邮件记录同事务写入的可靠 Outbox 发布器。
      */
     private final ReliableMqPublisher reliableMqPublisher;
+    private final JdbcAdminOperationalWorkItemService workItems;
 
     /**
      * 创建 Admin 邮件投递状态机服务。
@@ -68,20 +76,24 @@ public class AdminEmailDeliveryService {
                                      AdminSmtpEmailSender smtpEmailSender,
                                      EmailPayloadCrypto payloadCrypto,
                                      EmailDeliveryProperties properties,
-                                     ReliableMqPublisher reliableMqPublisher) {
+                                     ReliableMqPublisher reliableMqPublisher,
+                                     JdbcAdminOperationalWorkItemService workItems) {
         this.recordMapper = recordMapper;
         this.accountMapper = accountMapper;
         this.smtpEmailSender = smtpEmailSender;
         this.payloadCrypto = payloadCrypto;
         this.properties = properties;
         this.reliableMqPublisher = reliableMqPublisher;
+        this.workItems = workItems;
     }
 
     /**
      * 在当前业务事务中写入不含敏感内容的邮件投递 Outbox。
      */
     public void enqueue(EmailSendRecordDO record) {
-        reliableMqPublisher.publish(MqTopic.EMAIL_DELIVERY, MqTag.ADMIN_EMAIL_DELIVERY, toMessage(record));
+        String tag = PAYMENT_CAPABILITY_BIZ_TYPE.equals(record.getBizType())
+                ? ReliableMqOutboxMapper.CAPABILITY_MAIL_TAG : MqTag.ADMIN_EMAIL_DELIVERY;
+        reliableMqPublisher.publish(MqTopic.EMAIL_DELIVERY, tag, toMessage(record));
     }
 
     /**
@@ -95,8 +107,32 @@ public class AdminEmailDeliveryService {
                 now.minusSeconds(Math.max(properties.getProcessingTimeoutSeconds(), 1L)), nextRetryTime, now);
         List<EmailSendRecordDO> dueRecords = recordMapper.selectDueForRetry(
                 APP_CODE, now, Math.max(properties.getBatchSize(), 1));
+        return requeue(dueRecords, now, Long.MAX_VALUE);
+    }
+
+    /** 专用 Job 按同一邮件状态条件恢复支付方式通知。 */
+    @Transactional(rollbackFor = Exception.class)
+    public int recoverPaymentCapabilityDelivery(int requestedLimit, long deadlineEpochMillis) {
+        if (System.currentTimeMillis() >= deadlineEpochMillis) {
+            return 0;
+        }
+        int limit = Math.max(1, Math.min(100, requestedLimit));
+        LocalDateTime now = LocalDateTime.now();
+        LocalDateTime staleBefore = now.minusSeconds(Math.max(properties.getProcessingTimeoutSeconds(), 1L));
+        LocalDateTime nextRetryTime = now.plusSeconds(Math.max(properties.getRetryDelaySeconds(), 1L));
+        recordMapper.recoverCapabilityStaleDelivery(staleBefore, nextRetryTime, now, limit);
+        if (System.currentTimeMillis() >= deadlineEpochMillis) {
+            return 0;
+        }
+        return requeue(recordMapper.selectCapabilityDue(now, limit), now, deadlineEpochMillis);
+    }
+
+    private int requeue(List<EmailSendRecordDO> dueRecords, LocalDateTime now, long deadlineEpochMillis) {
         int requeued = 0;
         for (EmailSendRecordDO record : dueRecords) {
+            if (System.currentTimeMillis() >= deadlineEpochMillis) {
+                break;
+            }
             if (recordMapper.requeueForDelivery(record.getId(), record.getEmailNo(), record.getAppCode(), now) == 1) {
                 enqueue(record);
                 requeued++;
@@ -127,6 +163,13 @@ public class AdminEmailDeliveryService {
             return true;
         }
         try {
+            ConfigurationBlockNotice notice = PAYMENT_CAPABILITY_BIZ_TYPE.equals(record.getBizType())
+                    ? ConfigurationBlockNotice.fromEmailBusinessNumber(record.getBizNo()) : null;
+            if (notice != null && !workItems.isCurrentConfigurationBlock(record.getMerchantId(), notice.workItemNo(),
+                    notice.generation(), false)) {
+                recordMapper.cancelSupersededPaymentCapability(record.getId(), record.getEmailNo(), LocalDateTime.now());
+                return true;
+            }
             EmailAccountDO account = accountMapper.selectById(record.getAccountId());
             if (account == null) {
                 throw new IllegalStateException("email account not found");

@@ -50,6 +50,7 @@ public interface ClearingCompensationMapper {
               AND o.transaction_date_time &lt; #{endTime}
               AND o.transaction_status IN ('SUCCESS', 'FAILED')
               AND o.deleted = 0
+            """ + ClearingTransactionOperationMapper.WALLET_FEE_SNAPSHOT_GUARD + """
               AND (
                    f.id IS NULL
                    OR f.clearing_status = 'NOT_CLEARED'

@@ -1,25 +1,34 @@
 package com.scott.payment.payment.service.impl;
 
+import com.scott.payment.payment.api.internal.dto.TransactionChannelCallbackCommandDTO;
+import com.scott.payment.channel.payment.api.HostedWalletSimulator.State;
 import com.scott.payment.channel.payment.dto.response.ChannelPaymentResponse;
 import com.scott.payment.channel.payment.dto.request.ChannelPaymentRequest;
+import com.scott.payment.component.core.id.LuhnMod10Utils;
+import com.scott.payment.component.core.id.GlobalIdGenerator;
+import com.scott.payment.component.core.json.JsonUtils;
 import com.scott.payment.component.core.openapi.result.OpenApiResultCode;
 import com.scott.payment.component.db.sharding.TransactionShardingKeyParser;
 import com.scott.payment.component.db.sharding.TransactionShardingProperties;
 import com.scott.payment.payment.api.internal.dto.PaymentCreateCommandDTO;
 import com.scott.payment.payment.api.internal.dto.PaymentCreateResultDTO;
 import com.scott.payment.payment.api.internal.dto.TransactionMerchantApiResponseLogUpdateCommandDTO;
+import com.scott.payment.payment.config.MerchantNotificationProperties;
 import com.scott.payment.payment.domain.state.PaymentFailureReasonEnum;
 import com.scott.payment.payment.domain.state.PaymentProcessStageEnum;
 import com.scott.payment.payment.domain.state.PaymentRiskDecisionEnum;
 import com.scott.payment.payment.domain.state.PaymentTransactionStatusEnum;
 import com.scott.payment.payment.domain.state.PaymentTransactionTypeEnum;
 import com.scott.payment.payment.entity.TransactionOperationDO;
+import com.scott.payment.payment.entity.PaymentCheckoutAttemptDO;
+import com.scott.payment.payment.entity.PaymentCheckoutSessionDO;
 import com.scott.payment.payment.entity.TransactionOrderDO;
 import com.scott.payment.payment.entity.TransactionAmountChangeLogDO;
 import com.scott.payment.payment.entity.TransactionChannelRequestDO;
 import com.scott.payment.payment.entity.TransactionChannelInteractionLogDO;
 import com.scott.payment.payment.entity.TransactionMerchantApiInteractionLogDO;
 import com.scott.payment.payment.entity.TransactionMerchantNotificationDO;
+import com.scott.payment.payment.entity.TransactionIdempotencyDO;
 import com.scott.payment.payment.entity.TransactionLocatorDO;
 import com.scott.payment.payment.entity.TransactionPaymentMethodInfoDO;
 import com.scott.payment.payment.entity.TransactionStatusHistoryDO;
@@ -36,11 +45,16 @@ import com.scott.payment.payment.mapper.TransactionMerchantNotificationMapper;
 import com.scott.payment.payment.mapper.TransactionLocatorMapper;
 import com.scott.payment.payment.mapper.TransactionPaymentMethodInfoMapper;
 import com.scott.payment.payment.service.MerchantTransactionSnapshotService;
+import com.scott.payment.payment.service.PaymentChannelRouteService;
 import com.scott.payment.payment.service.TransactionIdempotencyService;
+import com.scott.payment.payment.service.TransactionLifecycleEventService;
+import com.scott.payment.payment.service.dto.PaymentRouteResultDTO;
 import com.scott.payment.payment.service.dto.TransactionFollowUpRecordDTO;
 import com.scott.payment.payment.service.dto.PaymentChannelInvokeResultDTO;
 import org.mockito.ArgumentCaptor;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.math.BigDecimal;
@@ -53,6 +67,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
@@ -66,6 +81,348 @@ import static org.mockito.Mockito.when;
  * 交易事实记录服务单元测试，验证逻辑表写入携带 transaction_date_time，并保护金额、状态和通知语义。
  */
 class DefaultTransactionRecordServiceTests {
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void walletLedgerWritesStandardFactsAndActivatesOneMerchantNotificationWithThePlatformNumber(boolean legacy) {
+        var orderMapper = mock(TransactionOrderMapper.class);
+        var operations = mock(TransactionOperationMapper.class);
+        var requests = mock(TransactionChannelRequestMapper.class);
+        var interactions = mock(TransactionChannelInteractionLogMapper.class);
+        var notifications = mock(TransactionMerchantNotificationMapper.class);
+        var locators = mock(TransactionLocatorMapper.class);
+        var flowEvents = mock(TransactionFlowEventMapper.class);
+        var delivery = mock(MerchantNotificationInitialDeliveryService.class);
+        var records = new DefaultTransactionRecordService(orderMapper, operations,
+                mock(TransactionStatusHistoryMapper.class), requests, interactions,
+                flowEvents, mock(TransactionAmountChangeLogMapper.class), notifications,
+                mock(TransactionMerchantApiInteractionLogMapper.class), mock(TransactionPaymentMethodInfoMapper.class),
+                locators, new TransactionShardingKeyParser(), logicalShardingProperties());
+        ReflectionTestUtils.setField(records, "merchantNotificationInitialDeliveryService", delivery);
+        var snapshots = mock(MerchantTransactionSnapshotService.class);
+        ReflectionTestUtils.setField(records, "merchantTransactionSnapshotService", snapshots);
+        var ids = mock(GlobalIdGenerator.class);
+        String attemptId = fixtureGlobalId("261124110123345000001");
+        String legacyPlatformId = fixtureGlobalId("261124110123346000001");
+        String operationId = fixtureGlobalId("261124110123346000002");
+        String platformId = legacy ? legacyPlatformId : attemptId;
+        when(ids.nextId()).thenReturn(legacy ? legacyPlatformId : operationId, operationId);
+        var idempotency = mock(TransactionIdempotencyService.class);
+        when(idempotency.tryBegin(any())).thenReturn(true);
+        var lifecycleEvents = mock(TransactionLifecycleEventService.class);
+        var ledger = new CheckoutWalletTransactionLedger(ids, records, idempotency, interactions, lifecycleEvents);
+        var time = LocalDateTime.of(2026, 11, 24, 11, 1, 23, 346_000_000);
+        var checkout = new PaymentCheckoutSessionDO();
+        checkout.setMerchantRequestId("MERCHANT-REQUEST");
+        checkout.setMerchantNotifyUrl("https://example.test/notify");
+        var attempt = new PaymentCheckoutAttemptDO();
+        attempt.setCheckoutAttemptId(attemptId);
+        attempt.setMerchantId("200099");
+        attempt.setMerchantOrderNo("SDKHC-WALLET-TEST");
+        attempt.setPaymentMethod("APPLE_PAY");
+        attempt.setLabelAmount(new BigDecimal("92.28"));
+        attempt.setLabelCurrency("CAD");
+        attempt.setChannelRequestAmount(new BigDecimal("65.730000"));
+        attempt.setChannelRequestCurrency("USD");
+        attempt.setChannelCode("SCOTT_CHANNEL_A");
+        String simulationMarker = "DEV-IW-" + attemptId;
+        attempt.setChannelOrderNo(legacy ? simulationMarker : platformId);
+        attempt.setChannelTransactionId("CMT-WALLET-TEST");
+        attempt.setTransactionDateTime(time);
+        var endpoints = new CheckoutWalletTransactionLedger.WalletEndpoints(
+                "http://127.0.0.1:58090", "http://127.0.0.1:8000", "http://127.0.0.1:8000");
+        var quote = new CheckoutWalletTransactionLedger.Quote(2, 2, new BigDecimal("0.71231"), "TEST_RATE", time, endpoints);
+        attempt.setResultSnapshot(JsonUtils.toJsonString(quote));
+        var route = PaymentRouteResultDTO.routed("SCOTT_CHANNEL_A");
+        route.setChannelId(5L);
+        route.setMidConfigId(10L);
+        route.setMetadataValues(Map.of("apiKey", "test-key-must-not-be-stored"));
+
+        var identity = ledger.open(checkout, attempt, route, quote, false);
+
+        verify(snapshots).recordInitialSnapshots(argThat(command -> "APPLE_PAY".equals(command.getPaymentMethod())),
+                argThat(result -> platformId.equals(result.getTransactionId())), any());
+        var order = ArgumentCaptor.forClass(TransactionOrderDO.class);
+        var operation = ArgumentCaptor.forClass(TransactionOperationDO.class);
+        var locator = ArgumentCaptor.forClass(TransactionLocatorDO.class);
+        var notification = ArgumentCaptor.forClass(TransactionMerchantNotificationDO.class);
+        var request = ArgumentCaptor.forClass(TransactionChannelRequestDO.class);
+        var interaction = ArgumentCaptor.forClass(TransactionChannelInteractionLogDO.class);
+        verify(orderMapper).insert(order.capture());
+        verify(operations).insert(operation.capture());
+        verify(locators).insert(locator.capture());
+        verify(notifications).insertLogical(notification.capture());
+        verify(requests).insertLogical(request.capture());
+        verify(interactions).insertLogical(interaction.capture());
+        assertThat(interaction.getValue().getInteractionType()).isEqualTo("REQUEST");
+        assertThat(interaction.getValue().getResponseBodyJsonMasked()).isNull();
+        assertThat(order.getValue().getRootTransactionId()).isEqualTo(platformId);
+        assertThat(order.getValue().getChannelOrderNo()).isEqualTo(simulationMarker);
+        assertThat(order.getValue().getTransactionRate()).isEqualByComparingTo("0.71231");
+        assertThat(operation.getValue().getChannelTransactionId()).isEqualTo(attempt.getChannelTransactionId());
+        assertThat(operation.getValue().getChannelMatchStatus()).isEqualTo("NOT_REQUIRED");
+        assertThat(operation.getValue().getChannelRouteSnapshotJson()).doesNotContain("test-key-must-not-be-stored");
+        assertThat(locator.getValue().getTransactionId()).isEqualTo(platformId);
+        assertThat(locator.getValue().getMerchantOrderNo()).isEqualTo(attempt.getMerchantOrderNo());
+        assertThat(notification.getValue().getTransactionId()).isEqualTo(platformId);
+        assertThat(notification.getValue().getNextRetryTime()).isNull();
+        assertThat(request.getValue().getChannelMerchantReference()).isEqualTo(attempt.getChannelOrderNo());
+        assertThat(request.getValue().getChannelNotifyUrl())
+                .isEqualTo("http://127.0.0.1:8000/channel/v1/callbacks/SCOTT_CHANNEL_A");
+        assertThat(request.getValue().getChannelTransactionId()).isEqualTo(attempt.getChannelTransactionId());
+        verify(delivery, never()).schedule(any(), any(Integer.class), any());
+        var routes = mock(PaymentChannelRouteService.class);
+        assertThatThrownBy(() -> OriginalTransactionRouteResolver.plan(routes, order.getValue(), operation.getValue()))
+                .isInstanceOf(com.scott.payment.component.core.exception.ServiceException.class);
+        verify(routes, never()).restore(any(), any(), any(), any());
+
+        attempt.setTransactionId(identity.transactionId());
+        attempt.setOperationId(identity.operationId());
+        attempt.setChannelRequestId(identity.requestId());
+        operation.getValue().setId(11L);
+        notification.getValue().setId(51L);
+        when(operations.selectByTransactionId(platformId, time)).thenReturn(operation.getValue());
+        when(orderMapper.selectByOperationId(identity.operationId(), time)).thenReturn(order.getValue());
+        when(requests.selectByRequestId(identity.requestId(), time)).thenReturn(channelRequestFact("SENT", 0));
+        when(requests.updateStatusLogical(any(), any(), any(), any(), any(), any(), any(), any(), any(),
+                any(), any(), any(), any(), any(), any())).thenReturn(1);
+        when(interactions.updateByRequestIdLogical(any(), any(), any(), any(), any(), any(), any(), any(),
+                any(), any(), any(), any(), any(), any())).thenReturn(1);
+        when(operations.completeStatus(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(),
+                any(), any(), any(), any())).thenReturn(1);
+        when(orderMapper.markInitialSuccess(any(), any(), any(), any(), any(), any(), any())).thenReturn(1);
+        when(notifications.selectPendingActivation(platformId, time, 0)).thenReturn(notification.getValue());
+        when(notifications.activateByTransactionId(eq(51L), eq(platformId), eq(time), eq(0),
+                any(), any(), any(), any())).thenReturn(1);
+
+        ledger.complete(checkout, attempt, route, State.SUCCESS, null, null, false);
+
+        verify(lifecycleEvents).saveStatusChanged(platformId, identity.operationId(), "200099", "SDKHC-WALLET-TEST",
+                "PAYMENT", "SUCCESS", time);
+        var auditOrder = org.mockito.Mockito.inOrder(interactions);
+        auditOrder.verify(interactions, times(legacy ? 1 : 0)).resetWalletPreparationPlaceholder(
+                identity.requestId(), time, platformId, attempt.getChannelOrderNo(), attempt.getChannelTransactionId());
+        auditOrder.verify(interactions).updateByRequestIdLogical(eq(identity.requestId()), eq(time), eq("REQUEST_RESPONSE"),
+                any(), any(), any(), any(), any(), any(), contains("SUCCESS"), any(), any(), any(), any());
+
+        var payload = ArgumentCaptor.forClass(String.class);
+        verify(notifications).activateByTransactionId(eq(51L), eq(platformId), eq(time), eq(0),
+                payload.capture(), any(), any(), any());
+        assertThat(payload.getValue()).contains("\"transactionId\":\"" + platformId + "\"",
+                "\"transactionStatus\":\"SUCCESS\"", "\"paymentMethod\":\"APPLE_PAY\"",
+                "\"currency\":\"CAD\"", "\"amount\":92.28")
+                .doesNotContain(simulationMarker, attempt.getChannelTransactionId());
+        verify(delivery).schedule(eq(notification.getValue()), eq(1), any());
+    }
+
+    @Test
+    void globalTransactionNumberUsesLocatorTimeEvenWhenIssuedInTheNextQuarter() {
+        var operationMapper = mock(TransactionOperationMapper.class);
+        var locatorMapper = mock(TransactionLocatorMapper.class);
+        var recordService = lookupService(operationMapper, locatorMapper);
+        String nextQuarterIdBody = "261001000000000000001";
+        String id = nextQuarterIdBody + LuhnMod10Utils.calculateCheckDigit(nextQuarterIdBody);
+        var originalTime = LocalDateTime.of(2026, 9, 30, 23, 59, 59, 999_000_000);
+        var locator = new TransactionLocatorDO();
+        locator.setTransactionDateTime(originalTime);
+        var operation = new TransactionOperationDO();
+        when(locatorMapper.selectByTransactionIdForTrustedService(id)).thenReturn(locator);
+        when(operationMapper.selectByTransactionId(id, originalTime)).thenReturn(operation);
+        when(operationMapper.selectByChannelTransaction(eq(id), eq("CHANNEL-ACTION"), eq(originalTime), any()))
+                .thenReturn(operation);
+
+        assertThat(recordService.findSourceOperationByTransactionId(id)).isSameAs(operation);
+        assertThat(recordService.findOperationByChannelTransaction(id, "CHANNEL-ACTION")).isSameAs(operation);
+    }
+
+    @Test
+    void legacyTransactionNumberWithoutLocatorRetainsEncodedTimeFallback() {
+        var operationMapper = mock(TransactionOperationMapper.class);
+        var locatorMapper = mock(TransactionLocatorMapper.class);
+        var recordService = lookupService(operationMapper, locatorMapper);
+        String legacyId = "202609302359599990001";
+        var originalTime = LocalDateTime.of(2026, 9, 30, 23, 59, 59, 999_000_000);
+        var operation = new TransactionOperationDO();
+        when(operationMapper.selectByTransactionId(legacyId, originalTime)).thenReturn(operation);
+
+        assertThat(recordService.findSourceOperationByTransactionId(legacyId)).isSameAs(operation);
+        verify(locatorMapper).selectByTransactionIdForTrustedService(legacyId);
+    }
+
+    @Test
+    void trustedMpgsCheckoutAliasUsesItsOriginalQuarterAndKeepsTheExactActionIdentity() {
+        var operationMapper = mock(TransactionOperationMapper.class);
+        var locatorMapper = mock(TransactionLocatorMapper.class);
+        var idempotency = mock(TransactionIdempotencyService.class);
+        var recordService = lookupService(operationMapper, locatorMapper, idempotency);
+        String checkoutAnchor = fixtureGlobalId("261001000000000000001");
+        String fundsOrder = fixtureGlobalId("261001000100000000002");
+        var originalTime = LocalDateTime.of(2026, 9, 30, 23, 59, 59, 999_000_000);
+        var lifecycleId = "OP202609302359599990001";
+        var head = checkoutHead(fundsOrder, originalTime);
+        var locator = new TransactionLocatorDO();
+        locator.setTransactionId(fundsOrder);
+        locator.setTransactionDateTime(originalTime);
+        locator.setOperationId(lifecycleId);
+        locator.setMerchantId(head.getMerchantId());
+        locator.setMerchantOrderNo(head.getMerchantOrderNo());
+
+        var payment = new TransactionOperationDO();
+        payment.setTransactionId(fundsOrder);
+        payment.setTransactionDateTime(originalTime);
+        var capture = new TransactionOperationDO();
+        capture.setTransactionId("202610010005000000001");
+        capture.setTransactionDateTime(LocalDateTime.of(2026, 10, 1, 0, 5));
+        when(idempotency.findAttachedCheckoutPreparations(checkoutAnchor)).thenReturn(List.of(head));
+        when(locatorMapper.selectByTransactionIdForTrustedService(fundsOrder)).thenReturn(locator);
+        when(operationMapper.selectByChannelTransactionInLifecycle(eq("MPGS"), eq(checkoutAnchor), eq("FUNDS"),
+                eq(lifecycleId), eq(originalTime), any())).thenReturn(List.of(payment));
+        when(operationMapper.selectByChannelTransactionInLifecycle(eq("MPGS"), eq(checkoutAnchor), eq("CAPTURE"),
+                eq(lifecycleId), eq(originalTime), any())).thenReturn(List.of(capture));
+
+        assertThat(recordService.findOperationByTrustedMpgsCallback(checkoutAnchor, "FUNDS")).isSameAs(payment);
+        assertThat(recordService.findOperationByTrustedMpgsCallback(checkoutAnchor, "CAPTURE")).isSameAs(capture);
+        assertThatThrownBy(() -> recordService.findOperationByTrustedMpgsCallback(checkoutAnchor, "UNKNOWN"))
+                .isInstanceOf(DefaultTransactionRecordService.CheckoutChannelTupleUnresolvedException.class);
+        verify(operationMapper, never()).selectByTransactionId(anyString(), any());
+    }
+
+    @Test
+    void trustedMpgsCheckoutAliasRequiresOneAttachedHeadAndTheAuthoritativeFundsLocator() {
+        var operationMapper = mock(TransactionOperationMapper.class);
+        var locatorMapper = mock(TransactionLocatorMapper.class);
+        var idempotency = mock(TransactionIdempotencyService.class);
+        var recordService = lookupService(operationMapper, locatorMapper, idempotency);
+        String checkoutAnchor = fixtureGlobalId("261001000000000000001");
+        String fundsOrder = fixtureGlobalId("261001000100000000002");
+        var originalTime = LocalDateTime.of(2026, 9, 30, 23, 59, 59, 999_000_000);
+        var head = checkoutHead(fundsOrder, originalTime);
+        when(idempotency.findAttachedCheckoutPreparations(checkoutAnchor))
+                .thenReturn(List.of(), List.of(head, head), List.of(head));
+
+        for (int scenario = 0; scenario < 3; scenario++) {
+            assertThatThrownBy(() -> recordService.findOperationByTrustedMpgsCallback(checkoutAnchor, "FUNDS"))
+                    .isInstanceOf(DefaultTransactionRecordService.CheckoutChannelTupleUnresolvedException.class);
+        }
+        org.mockito.Mockito.verifyNoInteractions(operationMapper);
+    }
+
+    @Test
+    void resolvesScottPreparedPaymentReferenceWithinItsVerifiedMid() {
+        var requestMapper = mock(TransactionChannelRequestMapper.class);
+        var operationMapper = mock(TransactionOperationMapper.class);
+        var service = lookupService(operationMapper, mock(TransactionLocatorMapper.class), null, requestMapper);
+        var time = LocalDateTime.parse("2026-11-21T18:16:57.354");
+        String reference = "CR202611211816573540077";
+        var request = new TransactionChannelRequestDO();
+        request.setChannelCode("SCOTT_CHANNEL_A");
+        request.setTransactionType("PAYMENT");
+        request.setTransactionId("202611211816573540075");
+        request.setOperationId("OP202611211816573540074");
+        request.setTransactionDateTime(time);
+        when(requestMapper.selectByRequestId(reference, time)).thenReturn(request);
+        var payment = new TransactionOperationDO();
+        payment.setChannelCode(request.getChannelCode());
+        payment.setOperationId(request.getOperationId());
+        payment.setChannelOrderNo(reference);
+        payment.setChannelRouteSnapshotJson("{\"midNo\":\"TEST-MID-A\"}");
+        when(operationMapper.selectByTransactionId(request.getTransactionId(), time)).thenReturn(payment);
+
+        assertThat(service.findOperationByScottPayinReference(reference, "CMT-1", "CMT-1", "TEST-MID-A", false))
+                .isSameAs(payment);
+        assertThat(service.findOperationByScottPayinReference(reference, "CMT-1", "CMT-1", "TEST-MID-B", false))
+                .isNull();
+        payment.setChannelOrderNo("CMT-1");
+        assertThat(service.findOperationByScottPayinReference(reference, "CMT-2", "CMT-2", "TEST-MID-A", false))
+                .isNull();
+    }
+
+    @Test
+    void resolvesScottRefundBeforeSynchronousResponseOnlyForItsFrozenReferenceAndFundingAction() {
+        var requestMapper = mock(TransactionChannelRequestMapper.class);
+        var operationMapper = mock(TransactionOperationMapper.class);
+        var service = lookupService(operationMapper, mock(TransactionLocatorMapper.class), null, requestMapper);
+        var funding = new TransactionOperationDO();
+        funding.setTransactionId("202611211847086000198");
+        funding.setTransactionDateTime(LocalDateTime.parse("2026-11-21T18:47:08.600"));
+        funding.setTransactionType("PAYMENT");
+        funding.setChannelCode("SCOTT_CHANNEL_A");
+        funding.setChannelRouteSnapshotJson("{\"midNo\":\"TEST-MID-A\"}");
+        funding.setChannelTransactionId("CMT-ORIGINAL");
+        var refund = new TransactionOperationDO();
+        refund.setTransactionId("202611211849178300230");
+        refund.setTransactionDateTime(LocalDateTime.parse("2026-11-21T18:49:17.830"));
+        refund.setSourceTransactionId(funding.getTransactionId());
+        refund.setChannelCode("SCOTT_CHANNEL_A");
+        refund.setChannelRouteSnapshotJson(funding.getChannelRouteSnapshotJson());
+        refund.setTransactionType("REFUND");
+        var request = new TransactionChannelRequestDO();
+        request.setChannelMerchantReference(refund.getTransactionId());
+        when(operationMapper.selectByTransactionId(eq(refund.getTransactionId()), any())).thenReturn(refund);
+        when(operationMapper.selectByTransactionId(eq(funding.getTransactionId()), any())).thenReturn(funding);
+        when(requestMapper.selectOriginalByTransaction(refund.getTransactionId(), "SCOTT_CHANNEL_A",
+                refund.getTransactionDateTime())).thenReturn(request);
+        var fundingRequest = new TransactionChannelRequestDO();
+        fundingRequest.setChannelMerchantReference(funding.getTransactionId());
+        when(requestMapper.selectOriginalByTransaction(funding.getTransactionId(), "SCOTT_CHANNEL_A",
+                funding.getTransactionDateTime())).thenReturn(fundingRequest);
+        var command = new TransactionChannelCallbackCommandDTO();
+        command.setPathTransactionId(refund.getTransactionId());
+        command.setChannelCredentialHint("TEST-MID-A");
+        command.setExtension(new java.util.HashMap<>(java.util.Map.of(
+                "merchantRefundNo", refund.getTransactionId(), "refundId", "CMR-REFUND",
+                "merchantOrderNo", funding.getTransactionId(), "originalChannelTransactionId", "CMT-ORIGINAL")));
+
+        assertThat(service.findScottCallbackOperation(command)).isSameAs(refund);
+        command.setPathTransactionId(funding.getTransactionId());
+        assertThat(service.findScottCallbackOperation(command)).isNull();
+        command.setPathTransactionId(refund.getTransactionId());
+        command.getExtension().put("originalChannelTransactionId", "CMT-OTHER");
+        assertThat(service.findScottCallbackOperation(command)).isNull();
+        command.getExtension().put("originalChannelTransactionId", "CMT-ORIGINAL");
+        command.setChannelCredentialHint("TEST-MID-B");
+        assertThat(service.findScottCallbackOperation(command)).isNull();
+        command.setChannelCredentialHint("TEST-MID-A");
+        refund.setChannelTransactionId("CMR-DIFFERENT");
+        assertThat(service.findScottCallbackOperation(command)).isNull();
+    }
+
+    private static String fixtureGlobalId(String body) {
+        return body + LuhnMod10Utils.calculateCheckDigit(body);
+    }
+
+    private static TransactionIdempotencyDO checkoutHead(String fundsOrder, LocalDateTime originalTime) {
+        var head = new TransactionIdempotencyDO();
+        head.setTransactionId(fundsOrder);
+        head.setTransactionDateTime(originalTime);
+        head.setMerchantId("FIXTURE-CHECKOUT");
+        head.setMerchantOrderNo("checkout-order");
+        return head;
+    }
+
+    private DefaultTransactionRecordService lookupService(TransactionOperationMapper operationMapper,
+                                                            TransactionLocatorMapper locatorMapper) {
+        return lookupService(operationMapper, locatorMapper, null);
+    }
+
+    private DefaultTransactionRecordService lookupService(TransactionOperationMapper operationMapper,
+                                                            TransactionLocatorMapper locatorMapper,
+                                                            TransactionIdempotencyService idempotency) {
+        return lookupService(operationMapper, locatorMapper, idempotency, mock(TransactionChannelRequestMapper.class));
+    }
+
+    private DefaultTransactionRecordService lookupService(TransactionOperationMapper operationMapper,
+                                                          TransactionLocatorMapper locatorMapper,
+                                                          TransactionIdempotencyService idempotency,
+                                                          TransactionChannelRequestMapper requestMapper) {
+        return new DefaultTransactionRecordService(mock(TransactionOrderMapper.class), operationMapper,
+                mock(TransactionStatusHistoryMapper.class), requestMapper,
+                mock(TransactionChannelInteractionLogMapper.class), mock(TransactionFlowEventMapper.class),
+                mock(TransactionAmountChangeLogMapper.class), mock(TransactionMerchantNotificationMapper.class),
+                mock(TransactionMerchantApiInteractionLogMapper.class), mock(TransactionPaymentMethodInfoMapper.class),
+                locatorMapper, null, new TransactionShardingKeyParser(), logicalShardingProperties(),
+                new MerchantNotificationProperties(), idempotency, null);
+    }
 
     @Test
     void merchantApiResponseLogShouldUseExplicitTransactionDateTime() {

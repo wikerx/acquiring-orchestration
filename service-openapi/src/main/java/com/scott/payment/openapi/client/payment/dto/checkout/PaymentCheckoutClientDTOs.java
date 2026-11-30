@@ -9,6 +9,7 @@ import java.io.Serializable;
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Map;
 
 /**
  * service-openapi 调用 service-payment Hosted Checkout 内部接口 DTO。
@@ -88,6 +89,9 @@ public final class PaymentCheckoutClientDTOs {
          * 商户允许的支付方式和 3DS 模式。
          */
         private List<AllowedPaymentMethod> allowedPaymentMethods;
+
+        /** 由 Hosted Checkout 创建入口请求 Payment 计算该订单可展示的非卡方式。 */
+        private boolean includeConfiguredNonCardOptions;
 
         /**
          * 收银台前端域名；已在 OpenAPI 层完成协议和长度校验。
@@ -320,6 +324,7 @@ public final class PaymentCheckoutClientDTOs {
          * 付款页状态。
          */
         private String pageState;
+        private Boolean paymentLink;
 
         /**
          * 可公开展示的商户资料。
@@ -335,6 +340,10 @@ public final class PaymentCheckoutClientDTOs {
          * 当前会话允许的支付方式。
          */
         private List<PaymentMethod> paymentMethods;
+        private List<PaymentMethod> paymentOptions;
+
+        /** 本单各方式或卡品牌的国家可用范围，包含 ALL 默认值与具体国家例外。 */
+        private Map<String, Map<String, Boolean>> paymentCountryScopes;
 
         /**
          * 有效期、重试次数和轮询配置。
@@ -743,6 +752,10 @@ public final class PaymentCheckoutClientDTOs {
          * 商户 Logo 地址，当前为空时由前端展示平台默认标识。
          */
         private String logoUrl;
+        /** 当前币种下商户有效收单能力，仅用于品牌展示，不改变本会话的付款授权。 */
+        private List<String> supportedPaymentMethods = List.of();
+        /** 商户银行卡能力的实际品牌交集，不包含 MID 或渠道配置。 */
+        private List<String> supportedCardBrands = List.of();
     }
 
     /**
@@ -816,7 +829,10 @@ public final class PaymentCheckoutClientDTOs {
          * 3DS 模式，例如 REQUIRED、OPTIONAL 或通道默认值。
          */
         private String threeDsMode;
+        private Boolean serverSubmitAllowed;
+        private String executionStatus;
     }
+
 
     /**
      * 收银台会话展示和轮询配置。
@@ -1144,5 +1160,15 @@ public final class PaymentCheckoutClientDTOs {
         private String code;
 
         private String message;
+    }
+
+    /** 本机钱包模拟的签名内部请求，浏览器令牌转为摘要后才允许转发。 */
+    public record WalletSimulationRequest(String tokenHash, String checkoutSessionId, String paymentMethod,
+                                          String action, BillingCardHolderInfo billingCardHolderInfo, String payerCountry,
+                                          String attemptRequestId) {
+        @Override
+        public String toString() {
+            return "WalletSimulationRequest";
+        }
     }
 }

@@ -15,6 +15,22 @@ import java.time.LocalDateTime;
 public interface EmailSendRecordMapper extends BaseMapper<EmailSendRecordDO> {
 
     /**
+     * 按业务类型与通知编号查找投递记录，供重复事件复用已有邮件任务。
+     */
+    @Select("""
+            SELECT * FROM msg_email_send_record WHERE business_notification_key = #{key} LIMIT 1
+            """)
+    EmailSendRecordDO findBusinessNotification(@Param("key") byte[] key);
+
+    /**
+     * 锁定对应业务通知记录，防止并发处理者各自创建投递任务。
+     */
+    @Select("""
+            SELECT * FROM msg_email_send_record WHERE business_notification_key = #{key} LIMIT 1 FOR UPDATE
+            """)
+    EmailSendRecordDO lockBusinessNotification(@Param("key") byte[] key);
+
+    /**
      * 按消息携带的完整投递键读取未删除记录。
      */
     @Select("""
@@ -77,6 +93,19 @@ public interface EmailSendRecordMapper extends BaseMapper<EmailSendRecordDO> {
                             @Param("appCode") String appCode,
                             @Param("now") LocalDateTime now,
                             @Param("costMs") Long costMs);
+
+    /** 取消权威配置已恢复的退化邮件，清理密文并结束重试。 */
+    @Update("""
+            UPDATE msg_email_send_record
+            SET send_status = 5, send_end_time = #{now}, next_retry_time = NULL,
+                error_code = 'PAYMENT_CAPABILITY_SUPERSEDED',
+                error_message = 'Payment capability notification is superseded', delivery_content_cipher = NULL,
+                update_time = #{now}
+            WHERE id = #{id} AND email_no = #{emailNo} AND app_code = 'ADMIN'
+              AND biz_type = 'MERCHANT_PAYMENT_CAPABILITY' AND send_status = 1 AND deleted = 0
+            """)
+    int cancelSupersededPaymentCapability(@Param("id") Long id, @Param("emailNo") String emailNo,
+                                          @Param("now") LocalDateTime now);
 
     /**
      * SMTP 失败后按最大重试次数进入等待或关闭，且不得覆盖其它状态。
@@ -176,4 +205,35 @@ public interface EmailSendRecordMapper extends BaseMapper<EmailSendRecordDO> {
                              @Param("staleBefore") LocalDateTime staleBefore,
                              @Param("nextRetryTime") LocalDateTime nextRetryTime,
                              @Param("now") LocalDateTime now);
+
+    /**
+     * 有界筛选到达下次投递时间的支付能力邮件，避免扫描其他邮件场景。
+     */
+    @Select("""
+            SELECT * FROM msg_email_send_record
+            WHERE app_code = 'ADMIN' AND biz_type = 'MERCHANT_PAYMENT_CAPABILITY'
+              AND send_status = 4 AND next_retry_time <= #{now} AND deleted = 0
+            ORDER BY next_retry_time, id
+            LIMIT #{limit}
+            """)
+    java.util.List<EmailSendRecordDO> selectCapabilityDue(@Param("now") LocalDateTime now, @Param("limit") int limit);
+
+    /**
+     * 将支付能力通知中租约过期的发送任务恢复到可重试状态。
+     */
+    @Update("""
+            UPDATE msg_email_send_record
+            SET send_status = CASE WHEN retry_count >= max_retry_count THEN 3 ELSE 4 END,
+                next_retry_time = CASE WHEN retry_count >= max_retry_count THEN NULL ELSE #{nextRetryTime} END,
+                retry_count = retry_count + 1, send_end_time = #{now}, update_time = #{now},
+                error_code = 'EMAIL_SEND_TIMEOUT', error_message = 'email delivery processing timeout'
+            WHERE app_code = 'ADMIN' AND biz_type = 'MERCHANT_PAYMENT_CAPABILITY'
+              AND send_status = 1 AND send_start_time < #{staleBefore} AND deleted = 0
+            ORDER BY send_start_time, id
+            LIMIT #{limit}
+            """)
+    int recoverCapabilityStaleDelivery(@Param("staleBefore") LocalDateTime staleBefore,
+                                       @Param("nextRetryTime") LocalDateTime nextRetryTime,
+                                       @Param("now") LocalDateTime now,
+                                       @Param("limit") int limit);
 }

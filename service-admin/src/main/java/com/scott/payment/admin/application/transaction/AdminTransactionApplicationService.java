@@ -5,6 +5,7 @@ import com.scott.payment.admin.client.payment.dto.PaymentTransactionActionClient
 import com.scott.payment.admin.dto.export.TransactionMerchantNotificationExportRow;
 import com.scott.payment.admin.dto.export.TransactionOperationExportRow;
 import com.scott.payment.admin.dto.export.TransactionOrderExportRow;
+import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.ChannelCallbackDetailResponse;
 import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.ChannelCallbackQuery;
 import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.ChannelCallbackResponse;
 import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.ChannelInteractionLogResponse;
@@ -15,18 +16,24 @@ import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.MerchantNoti
 import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.MerchantNotificationDeliveryLogResponse;
 import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.MerchantNotificationQuery;
 import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.MerchantNotificationResponse;
+import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.OpenApiAdmissionAttemptQuery;
+import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.OpenApiAdmissionAttemptResponse;
 import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.TransactionActionRequest;
 import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.TransactionActionResponse;
 import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.TransactionDetailResponse;
 import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.TransactionDetailRecordResponse;
+import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.TransactionOperationSummaryResponse;
 import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.TransactionOperationSearchResponse;
+import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.TransactionOrderSummaryResponse;
 import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.TransactionOrderSearchResponse;
 import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.TransactionOperationResponse;
 import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.TransactionOrderResponse;
 import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.TransactionPageQuery;
 import com.scott.payment.admin.service.AdminTransactionQueryService;
+import com.scott.payment.admin.service.AdminMerchantDataScopeResolver;
 import com.scott.payment.component.core.enums.ApiResultEnum;
 import com.scott.payment.component.core.enums.RefundReasonEnum;
+import com.scott.payment.component.core.enums.ConsoleTransactionReason;
 import com.scott.payment.component.core.model.RefundContext;
 import com.scott.payment.component.core.iso.IsoCurrencyResolver;
 import org.springframework.context.i18n.LocaleContextHolder;
@@ -104,7 +111,7 @@ public class AdminTransactionApplicationService {
     /**
      * 可作为退款源的交易动作类型。
      */
-    private static final Set<String> REFUND_SOURCE_TYPES = Set.of("PAYMENT", "CAPTURE");
+    private static final Set<String> REFUND_SOURCE_TYPES = Set.of("PAYMENT", "CAPTURE", "PRE_AUTH_COMPLETION");
 
     /**
      * 可作为请款源的授权类动作类型。
@@ -154,6 +161,8 @@ public class AdminTransactionApplicationService {
      */
     private final RedisConcurrencyLimiter exportConcurrencyLimiter;
 
+    private final AdminMerchantDataScopeResolver merchantDataScopeResolver;
+
     /**
      * 创建管理后台交易查询应用服务。
      *
@@ -171,7 +180,8 @@ public class AdminTransactionApplicationService {
                                               ExcelI18nMessageResolver excelI18nMessageResolver,
                                               ExcelLocaleResolver excelLocaleResolver,
                                               TransactionShardingProperties shardingProperties,
-                                              RedisConcurrencyLimiter exportConcurrencyLimiter) {
+                                              RedisConcurrencyLimiter exportConcurrencyLimiter,
+                                              AdminMerchantDataScopeResolver merchantDataScopeResolver) {
         this.paymentInternalClient = paymentInternalClient;
         this.transactionQueryService = transactionQueryService;
         this.excelExportService = excelExportService;
@@ -179,6 +189,17 @@ public class AdminTransactionApplicationService {
         this.excelLocaleResolver = excelLocaleResolver;
         this.shardingProperties = shardingProperties;
         this.exportConcurrencyLimiter = exportConcurrencyLimiter;
+        this.merchantDataScopeResolver = merchantDataScopeResolver;
+    }
+
+    /** 查询当前 Admin 账号范围内的无系统订单 OpenAPI 准入尝试。 */
+    public OpenApiAdmissionAttemptResponse findOpenApiAdmissionAttempt(OpenApiAdmissionAttemptQuery query) {
+        InternalAuthAccount account = InternalAuthContextHolder.get();
+        if (account == null || account.getAppId() == null || account.getAccountId() == null
+                || !"ADMIN".equalsIgnoreCase(account.getAppCode())) {
+            throw new ApiException(ApiResultEnum.UNAUTHORIZED);
+        }
+        return transactionQueryService.findOpenApiAdmissionAttempt(query, merchantDataScopeResolver.resolve(account));
     }
 
     /**
@@ -199,6 +220,11 @@ public class AdminTransactionApplicationService {
      */
     public TransactionOrderSearchResponse searchOrders(TransactionPageQuery query) {
         return transactionQueryService.searchOrders(query);
+    }
+
+    /** 查询交易主单全量统计。 */
+    public TransactionOrderSummaryResponse summarizeOrders(TransactionPageQuery query) {
+        return transactionQueryService.summarizeOrders(query);
     }
 
     /**
@@ -257,8 +283,13 @@ public class AdminTransactionApplicationService {
         return transactionQueryService.searchOperations(query);
     }
 
+    /** 查询交易动作全量统计。 */
+    public TransactionOperationSummaryResponse summarizeOperations(TransactionPageQuery query) {
+        return transactionQueryService.summarizeOperations(query);
+    }
+
     /**
-     * 管理后台发起全额请款动作。
+     * 管理后台发起请款动作。
      * <p>
      * 后台只允许授权类成功交易做全额请款；传入支付核心的金额保持标签口径，渠道金额由支付核心按冻结汇率计算。
      *
@@ -276,7 +307,18 @@ public class AdminTransactionApplicationService {
         if (!CAPTURE_SOURCE_TYPES.contains(sourceOperation.getTransactionType())) {
             throw new ApiException(ApiResultEnum.TRANSACTION_TYPE_NOT_SUPPORTED);
         }
-        BigDecimal labelAmount = fullLabelAmount(sourceOperation, sourceOperation.getAvailableCaptureAmount());
+        BigDecimal labelAmount = request == null ? null : request.getAmount();
+        if (labelAmount == null || labelAmount.signum() <= 0) {
+            throw new ApiException(ApiResultEnum.PARAM_INVALID, "action amount must be greater than 0");
+        }
+        String actionCurrency = resolveLabelCurrency(sourceOperation, request);
+        int exponent = IsoCurrencyResolver.resolve(actionCurrency).map(info -> info.defaultFractionDigits())
+                .filter(value -> value >= 0).orElseThrow(() -> new ApiException(ApiResultEnum.PARAM_INVALID));
+        if (labelAmount.stripTrailingZeros().scale() > exponent) {
+            throw new ApiException(ApiResultEnum.PARAM_INVALID, "action amount has invalid currency precision");
+        }
+        request.setReason(ConsoleTransactionReason.resolve("CAPTURE", request.getReasonCode(),
+                request.getOperationDescription(), request.getReason(), LocaleContextHolder.getLocale()));
         PaymentTransactionActionClientRequestDTO requestDTO = buildActionRequest(
                 sourceOperation,
                 request,
@@ -286,7 +328,7 @@ public class AdminTransactionApplicationService {
     }
 
     /**
-     * 管理后台发起全额预授权完成动作。
+     * 管理后台发起预授权完成动作。
      * <p>
      * 预授权完成与请款共享渠道 Capture 能力，但平台动作类型、幂等记录和操作审计必须保持独立。
      *
@@ -305,7 +347,18 @@ public class AdminTransactionApplicationService {
         if (!PRE_AUTH_COMPLETION_SOURCE_TYPES.contains(sourceOperation.getTransactionType())) {
             throw new ApiException(ApiResultEnum.TRANSACTION_TYPE_NOT_SUPPORTED);
         }
-        BigDecimal labelAmount = fullLabelAmount(sourceOperation, sourceOperation.getAvailableCaptureAmount());
+        BigDecimal labelAmount = request == null ? null : request.getAmount();
+        if (labelAmount == null || labelAmount.signum() <= 0) {
+            throw new ApiException(ApiResultEnum.PARAM_INVALID, "action amount must be greater than 0");
+        }
+        String actionCurrency = resolveLabelCurrency(sourceOperation, request);
+        int exponent = IsoCurrencyResolver.resolve(actionCurrency).map(info -> info.defaultFractionDigits())
+                .filter(value -> value >= 0).orElseThrow(() -> new ApiException(ApiResultEnum.PARAM_INVALID));
+        if (labelAmount.stripTrailingZeros().scale() > exponent) {
+            throw new ApiException(ApiResultEnum.PARAM_INVALID, "action amount has invalid currency precision");
+        }
+        request.setReason(ConsoleTransactionReason.resolve("CAPTURE", request.getReasonCode(),
+                request.getOperationDescription(), request.getReason(), LocaleContextHolder.getLocale()));
         PaymentTransactionActionClientRequestDTO requestDTO = buildActionRequest(
                 sourceOperation,
                 request,
@@ -367,10 +420,13 @@ public class AdminTransactionApplicationService {
         if (!VOID_SOURCE_TYPES.contains(sourceOperation.getTransactionType())) {
             throw new ApiException(ApiResultEnum.TRANSACTION_TYPE_NOT_SUPPORTED);
         }
+        request.setReason(ConsoleTransactionReason.resolve("VOID", request.getReasonCode(),
+                request.getOperationDescription(), request.getReason(), LocaleContextHolder.getLocale()));
         PaymentTransactionActionClientRequestDTO requestDTO = buildActionRequest(
                 sourceOperation,
                 request,
-                fullLabelAmount(sourceOperation, sourceOperation.getTransactionAmount()),
+                sourceOperation.getLabelAvailableCaptureAmount() != null ? sourceOperation.getLabelAvailableCaptureAmount()
+                        : fullLabelAmount(sourceOperation, sourceOperation.getAvailableCaptureAmount()),
                 ADMIN_VOID_ORDER_ID_PREFIX);
         return paymentInternalClient.voidPayment(requestDTO);
     }
@@ -483,6 +539,13 @@ public class AdminTransactionApplicationService {
      */
     public PageResult<ChannelCallbackResponse> pageChannelCallbacks(ChannelCallbackQuery query) {
         return transactionQueryService.pageChannelCallbacks(query);
+    }
+
+    /** 使用当前操作员的商户权限读取渠道回调详情。 */
+    public ChannelCallbackDetailResponse channelCallbackDetail(String callbackId, LocalDateTime transactionDateTime,
+                                                               int deliveryPage) {
+        return transactionQueryService.channelCallbackDetail(callbackId, transactionDateTime, deliveryPage,
+                merchantDataScopeResolver.resolve(InternalAuthContextHolder.get()));
     }
 
     /**
@@ -941,39 +1004,7 @@ public class AdminTransactionApplicationService {
         if (!SUCCESS_STATUS.equals(source.getTransactionStatus()) || !REFUND_SOURCE_TYPES.contains(source.getTransactionType())) {
             throw new ApiException(ApiResultEnum.TRANSACTION_TYPE_NOT_SUPPORTED);
         }
-        String currency = resolveLabelCurrency(source, null);
-        int digits = IsoCurrencyResolver.resolve(currency)
-                .map(info -> info.defaultFractionDigits()).filter(value -> value >= 0)
-                .orElseThrow(() -> new ApiException(ApiResultEnum.PARAM_INVALID));
-        if (currency.equalsIgnoreCase(source.getTransactionCurrency())
-                && source.getCurrencyExponent() != null && source.getCurrencyExponent() >= 0) {
-            digits = source.getCurrencyExponent();
-        }
-        BigDecimal available = labelLifecycleAmount(
-                source,
-                source.getLabelAvailableRefundAmount(),
-                source.getAvailableRefundAmount(),
-                "label refund balance is missing");
-        if (available == null) {
-            throw new ApiException(ApiResultEnum.PARAM_INVALID);
-        }
-        BigDecimal pending = detailResponse.getOperations().stream()
-                .filter(operation -> REFUND_OPERATION_TYPE.equals(operation.getTransactionType()))
-                .filter(operation -> operation.getTransactionStatus() != null
-                        && REFUND_IN_PROGRESS_STATUSES.contains(operation.getTransactionStatus()))
-                .map(operation -> operationLabelAmount(operation, source))
-                .reduce(BigDecimal.ZERO, BigDecimal::add);
-        BigDecimal refunded = source.getLabelRefundedAmount() == null && source.getRefundedAmount() == null
-                ? BigDecimal.ZERO
-                : labelLifecycleAmount(
-                        source,
-                        source.getLabelRefundedAmount(),
-                        source.getRefundedAmount(),
-                        "label refunded amount is missing");
-        return new RefundContext(currency, digits,
-                normalizeLabelAmount(refunded, digits, RoundingMode.HALF_UP),
-                normalizeLabelAmount(pending, digits, RoundingMode.HALF_UP),
-                normalizeLabelAmount(available.subtract(pending).max(BigDecimal.ZERO), digits, RoundingMode.DOWN));
+        return ConsoleTransactionPolicy.refundContext(source, detailResponse.getOperations());
     }
 
     /**

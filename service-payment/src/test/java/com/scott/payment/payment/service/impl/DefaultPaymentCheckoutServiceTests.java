@@ -7,6 +7,9 @@ import com.scott.payment.component.core.exception.ServiceException;
 import com.scott.payment.component.core.openapi.result.OpenApiResultCode;
 import com.scott.payment.component.core.id.GlobalIdGenerator;
 import com.scott.payment.component.core.json.JsonUtils;
+import com.scott.payment.component.db.systemconfig.service.SystemConfigReadService;
+import com.scott.payment.payment.api.internal.dto.CheckoutWalletSimulationCommand;
+import com.scott.payment.payment.api.internal.dto.WalletSimulationReturnCommand;
 import com.scott.payment.payment.api.internal.dto.PaymentCheckoutPaymentResultDTO;
 import com.scott.payment.payment.api.internal.dto.PaymentCheckoutPaymentStatusCommandDTO;
 import com.scott.payment.payment.api.internal.dto.PaymentCheckoutCardBinCommandDTO;
@@ -32,6 +35,7 @@ import com.scott.payment.payment.entity.PaymentCheckoutEventDO;
 import com.scott.payment.payment.entity.PaymentCheckoutSecurityEventDO;
 import com.scott.payment.payment.entity.PaymentCheckoutSessionDO;
 import com.scott.payment.payment.entity.PaymentCheckoutTokenDO;
+import com.scott.payment.payment.entity.TransactionIdempotencyDO;
 import com.scott.payment.payment.mapper.PaymentCheckoutAttemptMapper;
 import com.scott.payment.payment.mapper.PaymentCheckoutEventMapper;
 import com.scott.payment.payment.mapper.PaymentCheckoutSecurityEventMapper;
@@ -40,6 +44,10 @@ import com.scott.payment.payment.mapper.PaymentCheckoutTokenMapper;
 import com.scott.payment.payment.mapper.TransactionMerchantNotificationMapper;
 import com.scott.payment.payment.service.PaymentCheckoutThreeDsService;
 import com.scott.payment.payment.service.PaymentTransactionService;
+import com.scott.payment.payment.service.capability.PaymentPreparationOwnershipService;
+import com.scott.payment.payment.service.link.PaymentLinkCheckoutGuard;
+import com.scott.payment.payment.service.capability.PaymentPreparationOwnershipService.CheckoutRecovery;
+import com.scott.payment.payment.service.capability.PaymentPreparationOwnershipService.CheckoutRecoveryState;
 import com.scott.payment.payment.service.PaymentAuthenticationRecordService;
 import com.scott.payment.payment.security.PaymentCheckoutCardEnvelopeService;
 import com.scott.payment.payment.service.dto.PaymentInitialPreparationResultDTO;
@@ -50,20 +58,25 @@ import com.scott.payment.payment.support.PaymentCheckoutTokenSupport;
 import lombok.extern.slf4j.Slf4j;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.ArgumentCaptor;
+import org.springframework.dao.DuplicateKeyException;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.transaction.support.TransactionCallback;
 import org.springframework.transaction.support.TransactionOperations;
-import org.springframework.test.util.ReflectionTestUtils;
 
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
@@ -261,6 +274,86 @@ class DefaultPaymentCheckoutServiceTests {
     }
 
     @Test
+    void shouldFreezeConfiguredNonCardMethodsAndRevalidateBeforeDisplayingWithoutEnablingSubmission() {
+        var command = createCommand();
+        command.setCurrency("HKD");
+        command.setIncludeConfiguredNonCardOptions(true);
+        var capabilities = mock(PaymentCheckoutCardCapabilityService.class);
+        ReflectionTestUtils.setField(service, "cardCapabilityService", capabilities);
+        var card = new PaymentCheckoutSessionCreateCommandDTO.AllowedPaymentMethodDTO();
+        card.setPaymentMethod("BANK_CARD");
+        card.setBrands(List.of("VISA"));
+        card.setChannelCode("MOCK_CARD_CHANNEL");
+        var payPal = new PaymentCheckoutSessionCreateCommandDTO.AllowedPaymentMethodDTO();
+        payPal.setPaymentMethod("PAYPAL");
+        var applePay = new PaymentCheckoutSessionCreateCommandDTO.AllowedPaymentMethodDTO();
+        applePay.setPaymentMethod("APPLE_PAY");
+        // 商户路由画像可以包含所有已开通方式；直接收银台必须先保留银行卡基础快照，
+        // 再由独立的 Hosted 非卡核验结果写入钱包，避免未核验方式或重复项混入页面。
+        when(capabilities.resolveAllowedMethods(command.getMerchantId(), command.getAllowedPaymentMethods()))
+                .thenReturn(List.of(card, applePay, payPal));
+        command.setBillingInfoJson("{\"country\":\"USA\"}");
+        when(capabilities.resolveHostedNonCardCountryScopes(command.getMerchantId(), "HKD", null))
+                .thenReturn(Map.of("APPLE_PAY", Map.of("ALL", false, "DEU", true),
+                        "PAYPAL", Map.of("ALL", true)));
+        var sessionCaptor = ArgumentCaptor.forClass(PaymentCheckoutSessionDO.class);
+
+        service.createSession(command);
+
+        verify(sessionMapper).insert(sessionCaptor.capture());
+        var session = sessionCaptor.getValue();
+        assertThat(session.getChannelCode()).isEqualTo("MOCK_CARD_CHANNEL");
+        assertThat(session.getSelectedPaymentMethod()).isEqualTo("BANK_CARD");
+        assertThat(card.isHostedNonCardVerified()).isFalse();
+        assertThat(session.getAllowedPaymentMethodsJson()).contains("APPLE_PAY", "PAYPAL", "\"hostedNonCardVerified\":true");
+        assertThat(org.apache.commons.lang3.StringUtils.countMatches(
+                session.getAllowedPaymentMethodsJson(), "APPLE_PAY")).isEqualTo(1);
+        assertThat(org.apache.commons.lang3.StringUtils.countMatches(
+                session.getAllowedPaymentMethodsJson(), "PAYPAL")).isEqualTo(1);
+
+        when(capabilities.resolveHostedNonCardCountryScopes(command.getMerchantId(), "HKD", Set.of("APPLE_PAY", "PAYPAL")))
+                .thenReturn(Map.of("PAYPAL", Map.of("ALL", true)));
+        when(tokenMapper.selectByTokenHash("token-hash")).thenReturn(activeToken(session));
+        when(sessionMapper.selectByCheckoutSessionId(session.getCheckoutSessionId())).thenReturn(session);
+        var query = new PaymentCheckoutSessionQueryCommandDTO();
+        query.setTokenHash("token-hash");
+
+        var result = service.querySession(query);
+
+        assertThat(result.getPaymentOptions()).extracting(PaymentCheckoutSessionQueryResultDTO.PaymentMethodDTO::getPaymentMethod)
+                .containsExactly("BANK_CARD", "PAYPAL");
+        assertThat(result.getPaymentMethods()).singleElement()
+                .satisfies(option -> assertThat(option.isServerSubmitAllowed()).isTrue());
+        assertThat(result.getPaymentOptions().get(1)).satisfies(option -> {
+            assertThat(option.isServerSubmitAllowed()).isFalse();
+            assertThat(option.getExecutionStatus()).isEqualTo("COMPONENT_UNAVAILABLE");
+        });
+        assertThat(result.getMerchant().getSupportedPaymentMethods()).containsExactly("BANK_CARD", "PAYPAL");
+        when(sessionMapper.selectByMerchantRequest(command.getMerchantId(), command.getMerchantRequestId())).thenReturn(session);
+        assertThat(service.createSession(command).getIdempotentHit()).isTrue();
+        verify(capabilities).resolveHostedNonCardCountryScopes(command.getMerchantId(), "HKD", null);
+        verify(capabilities).resolveHostedNonCardCountryScopes(command.getMerchantId(), "HKD", Set.of("APPLE_PAY", "PAYPAL"));
+    }
+
+    @Test
+    void shouldKeepUnverifiedWalletOutOfLegacySession() {
+        var session = payableSession();
+        session.setAllowedPaymentMethodsJson("""
+                [{"paymentMethod":"BANK_CARD","brands":["VISA"]},{"paymentMethod":"PAYPAL"}]
+                """);
+        var capabilities = mock(PaymentCheckoutCardCapabilityService.class);
+        ReflectionTestUtils.setField(service, "cardCapabilityService", capabilities);
+        when(tokenMapper.selectByTokenHash("token-hash")).thenReturn(activeToken(session));
+        when(sessionMapper.selectByCheckoutSessionId(session.getCheckoutSessionId())).thenReturn(session);
+        var query = new PaymentCheckoutSessionQueryCommandDTO();
+        query.setTokenHash("token-hash");
+
+        assertThat(service.querySession(query).getPaymentOptions()).singleElement()
+                .satisfies(option -> assertThat(option.getPaymentMethod()).isEqualTo("BANK_CARD"));
+        verify(capabilities, never()).resolveHostedNonCardCountryScopes(anyString(), anyString(), any());
+    }
+
+    @Test
     void shouldReissueTokenWhenIdempotentCreateMatchesFingerprint() {
         PaymentCheckoutSessionDO existed = payableSession();
         existed.setRequestFingerprint("fp-001");
@@ -271,6 +364,105 @@ class DefaultPaymentCheckoutServiceTests {
         assertThat(resultDTO.getIdempotentHit()).isTrue();
         assertThat(resultDTO.getCheckoutSessionId()).isEqualTo(existed.getCheckoutSessionId());
         verify(sessionMapper, never()).insert(any(PaymentCheckoutSessionDO.class));
+        verify(tokenMapper).insert(any(PaymentCheckoutTokenDO.class));
+    }
+
+    @Test
+    void shouldReuseOriginalSessionWhenSameBusinessRequestIsReencrypted() {
+        PaymentCheckoutSessionDO existed = payableSession();
+        existed.setPaymentAction("PAYMENT");
+        existed.setLocale("en-US");
+        existed.setLabelAmount(new BigDecimal("49.970000"));
+        existed.setMerchantNotifyUrl("https://merchant.example/notify");
+        existed.setOrderItemsJson("""
+                [{"amount":49.970,"quantity":1,"name":"Demo Order"}]
+                """);
+        existed.setPayerInfoJson("""
+                {"ipAddress":"203.0.113.10","browserInfo":{"screenWidth":1440}}
+                """);
+        when(sessionMapper.selectByMerchantRequest("200001", "REQ-001")).thenReturn(existed);
+
+        PaymentCheckoutSessionCreateCommandDTO retry = createCommand();
+        retry.setPaymentAction("PAYMENT");
+        retry.setRequestFingerprint("different-encrypted-request");
+        retry.setExpireTime(existed.getExpireTime().plusHours(1));
+        retry.setCheckoutDomain("https://new-pay.example.com");
+        retry.setMerchantNotifyUrl("https://merchant.example/notify");
+        retry.setOrderItemsJson("""
+                [{"name":"Demo Order","quantity":1,"amount":49.97}]
+                """);
+        retry.setPayerInfoJson("""
+                {"browserInfo":{"screenWidth":1440.0},"ipAddress":"203.0.113.10"}
+                """);
+
+        PaymentCheckoutSessionCreateResultDTO result = service.createSession(retry);
+
+        assertThat(result.getIdempotentHit()).isTrue();
+        assertThat(result.getCheckoutSessionId()).isEqualTo(existed.getCheckoutSessionId());
+        assertThat(result.getExpireTime()).isEqualTo(existed.getExpireTime());
+        assertThat(result.getCheckoutUrl()).startsWith("https://pay.example.com/checkout/");
+        verify(sessionMapper, never()).insert(any(PaymentCheckoutSessionDO.class));
+        verify(tokenMapper).insert(any(PaymentCheckoutTokenDO.class));
+    }
+
+    @Test
+    void shouldRejectDifferentCallbackAndAmountForReencryptedCheckout() {
+        PaymentCheckoutSessionDO existed = payableSession();
+        existed.setPaymentAction("PAYMENT");
+        existed.setLocale("en-US");
+        existed.setMerchantNotifyUrl("https://merchant.example/notify");
+        when(sessionMapper.selectByMerchantRequest("200001", "REQ-001")).thenReturn(existed);
+        PaymentCheckoutSessionCreateCommandDTO retry = createCommand();
+        retry.setPaymentAction("PAYMENT");
+        retry.setRequestFingerprint("different-encrypted-request");
+        retry.setMerchantNotifyUrl("https://merchant.example/other");
+
+        assertThatThrownBy(() -> service.createSession(retry))
+                .isInstanceOf(ServiceException.class)
+                .extracting("code").isEqualTo(ApiResultEnum.IDEMPOTENCY_REQUEST_CONFLICT.getCode());
+        retry.setMerchantNotifyUrl(existed.getMerchantNotifyUrl());
+        retry.setAmount(existed.getLabelAmount().add(BigDecimal.ONE));
+        assertThatThrownBy(() -> service.createSession(retry))
+                .isInstanceOf(ServiceException.class)
+                .extracting("code").isEqualTo(ApiResultEnum.IDEMPOTENCY_REQUEST_CONFLICT.getCode());
+        verify(tokenMapper, never()).insert(any(PaymentCheckoutTokenDO.class));
+    }
+
+    @Test
+    void shouldNotUseSnapshotMatchForAPaymentLinkSession() {
+        String requestId = "PAYMENT_LINK:L001";
+        PaymentCheckoutSessionDO existed = payableSession();
+        existed.setMerchantRequestId(requestId);
+        existed.setPaymentAction("PAYMENT");
+        existed.setLocale("en-US");
+        when(sessionMapper.selectByMerchantRequest("200001", requestId)).thenReturn(existed);
+        PaymentCheckoutSessionCreateCommandDTO directCheckout = createCommand();
+        directCheckout.setMerchantRequestId(requestId);
+        directCheckout.setPaymentAction("PAYMENT");
+        directCheckout.setRequestFingerprint("different-encrypted-request");
+
+        assertThatThrownBy(() -> service.createSession(directCheckout))
+                .isInstanceOf(ServiceException.class)
+                .extracting("code").isEqualTo(ApiResultEnum.IDEMPOTENCY_REQUEST_CONFLICT.getCode());
+        verify(tokenMapper, never()).insert(any(PaymentCheckoutTokenDO.class));
+    }
+
+    @Test
+    void shouldRecoverCommittedSessionWhenConcurrentInsertLosesUniqueKey() {
+        PaymentCheckoutSessionDO winner = payableSession();
+        winner.setPaymentAction("PAYMENT");
+        winner.setLocale("en-US");
+        PaymentCheckoutSessionCreateCommandDTO retry = createCommand();
+        retry.setPaymentAction("PAYMENT");
+        retry.setRequestFingerprint("different-encrypted-request");
+        when(sessionMapper.insert(any(PaymentCheckoutSessionDO.class)))
+                .thenThrow(new DuplicateKeyException("uk_merchant_request"));
+        when(sessionMapper.selectByMerchantRequestForShare("200001", "REQ-001")).thenReturn(winner);
+
+        PaymentCheckoutSessionCreateResultDTO result = service.createSession(retry);
+
+        assertThat(result.getIdempotentHit()).isTrue();
+        assertThat(result.getCheckoutSessionId()).isEqualTo(winner.getCheckoutSessionId());
         verify(tokenMapper).insert(any(PaymentCheckoutTokenDO.class));
     }
 
@@ -286,19 +478,20 @@ class DefaultPaymentCheckoutServiceTests {
                 .isEqualTo(ApiResultEnum.IDEMPOTENCY_REQUEST_CONFLICT.getCode());
     }
 
-    @Test
-    void shouldReportRecognizedButUnsupportedCardBin() {
+    @ParameterizedTest
+    @CsvSource({"378282,AMEX", "500000,MAESTRO", "135492,UATP"})
+    void shouldReportRecognizedButUnsupportedCardBin(String prefix, String brand) {
         PaymentCheckoutSessionDO sessionDO = payableSession();
         when(tokenMapper.selectByTokenHash("token-hash")).thenReturn(activeToken(sessionDO));
         when(sessionMapper.selectByCheckoutSessionId(sessionDO.getCheckoutSessionId())).thenReturn(sessionDO);
         PaymentCheckoutCardBinCommandDTO commandDTO = new PaymentCheckoutCardBinCommandDTO();
         commandDTO.setTokenHash("token-hash");
         commandDTO.setCheckoutSessionId(sessionDO.getCheckoutSessionId());
-        commandDTO.setCardBin("378282");
+        commandDTO.setCardBin(prefix);
 
         PaymentCheckoutCardBinResultDTO resultDTO = service.resolveCardBin(commandDTO);
 
-        assertThat(resultDTO.getCardBrand()).isEqualTo("AMEX");
+        assertThat(resultDTO.getCardBrand()).isEqualTo(brand);
         assertThat(resultDTO.getRecognized()).isTrue();
         assertThat(resultDTO.getSupported()).isFalse();
     }
@@ -337,6 +530,23 @@ class DefaultPaymentCheckoutServiceTests {
                 .isInstanceOf(ServiceException.class)
                 .extracting("code")
                 .isEqualTo(ApiResultEnum.MERCHANT_PAYMENT_CONFIG_UNAVAILABLE.getCode());
+        verify(attemptMapper, never()).insert(any(PaymentCheckoutAttemptDO.class));
+        verify(paymentTransactionService, never()).createPayment(any());
+    }
+
+    @Test
+    void shouldRejectSubmissionOfDisplayOnlyWalletBeforeCreatingAttempt() {
+        var session = payableSession();
+        session.setAllowedPaymentMethodsJson("""
+                [{"paymentMethod":"BANK_CARD","brands":["VISA"]},{"paymentMethod":"PAYPAL","hostedNonCardVerified":true}]
+                """);
+        when(tokenMapper.selectByTokenHash("token-hash")).thenReturn(activeToken(session));
+        when(sessionMapper.selectByCheckoutSessionId(session.getCheckoutSessionId())).thenReturn(session);
+        var command = submitCommand();
+        command.setPaymentMethod("PAYPAL");
+
+        assertThatThrownBy(() -> service.submitPayment(command)).isInstanceOfSatisfying(ServiceException.class,
+                error -> assertThat(error.getCode()).isEqualTo(ApiResultEnum.TRANSACTION_TYPE_NOT_SUPPORTED.getCode()));
         verify(attemptMapper, never()).insert(any(PaymentCheckoutAttemptDO.class));
         verify(paymentTransactionService, never()).createPayment(any());
     }
@@ -568,6 +778,245 @@ class DefaultPaymentCheckoutServiceTests {
     }
 
     @Test
+    void shouldExposeMerchantBrandCapabilitiesWithoutExpandingSessionPaymentAuthorization() {
+        var session = payableSession();
+        var capabilities = mock(PaymentCheckoutCardCapabilityService.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "cardCapabilityService", capabilities);
+        var configured = new java.util.ArrayList<PaymentCheckoutSessionCreateCommandDTO.AllowedPaymentMethodDTO>();
+        for (String method : List.of("BANK_CARD", "PAYPAL", "APPLE_PAY", "GOOGLE_PAY", "CASH_APP_PAY", "UPI", "BTC_ON_CHAIN", "PYUSD")) {
+            var value = new PaymentCheckoutSessionCreateCommandDTO.AllowedPaymentMethodDTO();
+            value.setPaymentMethod(method); value.setChannelCode("INTERNAL_CHANNEL");
+            value.setBrands(method.equals("BANK_CARD") ? List.of("VISA", "MASTERCARD") : List.of());
+            configured.add(value);
+        }
+        when(capabilities.resolveAllowedMethods(eq(session.getMerchantId()), eq(List.of()), eq(session.getLabelCurrency())))
+                .thenReturn(configured);
+        when(tokenMapper.selectByTokenHash("token-hash")).thenReturn(activeToken(session));
+        when(sessionMapper.selectByCheckoutSessionId(session.getCheckoutSessionId())).thenReturn(session);
+        var query = new PaymentCheckoutSessionQueryCommandDTO(); query.setTokenHash("token-hash");
+        var result = service.querySession(query);
+        assertThat(result.getMerchant().getSupportedPaymentMethods()).containsExactly(
+                "BANK_CARD", "PAYPAL", "APPLE_PAY", "GOOGLE_PAY", "CASH_APP_PAY", "UPI", "BTC_ON_CHAIN", "PYUSD");
+        assertThat(result.getMerchant().getSupportedCardBrands()).containsExactly("VISA", "MASTERCARD");
+        assertThat(result.getPaymentMethods()).singleElement().satisfies(method -> assertThat(method.getPaymentMethod()).isEqualTo("BANK_CARD"));
+        assertThat(JsonUtils.toJsonString(result.getMerchant())).doesNotContain("INTERNAL_CHANNEL", "midConfigId");
+        when(capabilities.resolveAllowedMethods(eq(session.getMerchantId()), eq(List.of()), eq(session.getLabelCurrency())))
+                .thenThrow(new IllegalStateException("fixture unavailable"));
+        var fallback = service.querySession(query);
+        assertThat(fallback.getPageState()).isEqualTo("PAYABLE");
+        assertThat(fallback.getMerchant().getSupportedPaymentMethods()).isEmpty();
+    }
+
+    @Test
+    void shouldShowOnlyRevalidatedLinkOptionsAndKeepWalletReadOnly() {
+        var session = payableSession();
+        session.setAllowedPaymentMethodsJson("""
+                [{"paymentMethod":"APPLE_PAY","linkScopeVerified":true},
+                {"paymentMethod":"BANK_CARD","brands":["VISA"],"linkScopeVerified":true}]
+                """);
+        var wallet = new PaymentCheckoutSessionCreateCommandDTO.AllowedPaymentMethodDTO();
+        wallet.setPaymentMethod("APPLE_PAY");
+        wallet.setLinkScopeVerified(true);
+        var capabilities = mock(PaymentCheckoutCardCapabilityService.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "cardCapabilityService", capabilities);
+        when(capabilities.revalidateLinkScope(eq(session.getMerchantId()), eq(session.getLabelCurrency()), anyList()))
+                .thenReturn(List.of(wallet));
+        when(tokenMapper.selectByTokenHash("token-hash")).thenReturn(activeToken(session));
+        when(sessionMapper.selectByCheckoutSessionId(session.getCheckoutSessionId())).thenReturn(session);
+        var query = new PaymentCheckoutSessionQueryCommandDTO();
+        query.setTokenHash("token-hash");
+
+        var result = service.querySession(query);
+
+        assertThat(result.getPageState()).isEqualTo("PAYABLE");
+        assertThat(result.getPaymentMethods()).isEmpty();
+        assertThat(result.getPaymentOptions()).singleElement().satisfies(option -> {
+            assertThat(option.getPaymentMethod()).isEqualTo("APPLE_PAY");
+            assertThat(option.isServerSubmitAllowed()).isFalse();
+            assertThat(option.getExecutionStatus()).isEqualTo("COMPONENT_UNAVAILABLE");
+        });
+        assertThat(result.getMerchant().getSupportedPaymentMethods()).containsExactly("APPLE_PAY");
+        assertThat(result.getCardEncryption()).isNull();
+        verify(capabilities, never()).resolveAllowedMethods(anyString(), anyList(), anyString());
+    }
+
+    @Test
+    void linkDisplaysOnlyFrozenMethodsAndBlocksUnavailablePayment() {
+        var session = payableSession();
+        session.setAllowedPaymentMethodsJson("""
+                [{"paymentMethod":"BANK_CARD","brands":["VISA"],"linkScopeVerified":true},
+                 {"paymentMethod":"PAYPAL","linkScopeVerified":true}]
+                """);
+        session.setBillingInfoJson("{\"email\":\"previous-payer@example.test\"}");
+        var guard = mock(PaymentLinkCheckoutGuard.class);
+        var capabilities = mock(PaymentCheckoutCardCapabilityService.class);
+        ReflectionTestUtils.setField(service, "paymentLinkGuard", guard);
+        ReflectionTestUtils.setField(service, "cardCapabilityService", capabilities);
+        when(guard.isLinkedSession(session.getCheckoutSessionId())).thenReturn(true);
+        when(guard.allowsNewSubmissionRead(eq(session.getCheckoutSessionId()), any())).thenReturn(true);
+        when(capabilities.revalidateLinkScope(eq(session.getMerchantId()), eq(session.getLabelCurrency()), anyList()))
+                .thenAnswer(invocation -> invocation.<List<PaymentCheckoutSessionCreateCommandDTO.AllowedPaymentMethodDTO>>
+                        getArgument(2).stream().filter(method -> "BANK_CARD".equals(method.getPaymentMethod())).toList());
+        when(tokenMapper.selectByTokenHash("token-hash")).thenReturn(activeToken(session));
+        when(sessionMapper.selectByCheckoutSessionId(session.getCheckoutSessionId())).thenReturn(session);
+        var query = new PaymentCheckoutSessionQueryCommandDTO();
+        query.setTokenHash("token-hash");
+
+        var result = service.querySession(query);
+
+        assertThat(result.getPaymentLink()).isTrue();
+        assertThat(result.getBillingInfo()).isNull();
+        assertThat(result.getPaymentMethods()).singleElement().satisfies(card -> {
+            assertThat(card.getBrands()).containsExactly("VISA");
+            assertThat(card.isServerSubmitAllowed()).isTrue();
+        });
+        assertThat(result.getPaymentOptions()).hasSize(2);
+        var display = result.getPaymentOptions().get(1);
+        assertThat(display.getPaymentMethod()).isEqualTo("PAYPAL");
+        assertThat(display.getExecutionStatus()).isEqualTo("COMPONENT_UNAVAILABLE");
+        assertThat(display.isServerSubmitAllowed()).isFalse();
+        assertThat(result.getMerchant().getSupportedPaymentMethods()).containsExactly("BANK_CARD", "PAYPAL");
+
+        when(capabilities.revalidateLinkScope(eq(session.getMerchantId()), eq(session.getLabelCurrency()), anyList()))
+                .thenReturn(List.of());
+        var unavailable = service.querySession(query);
+        assertThat(unavailable.getPageState()).isEqualTo("PAYABLE");
+        assertThat(unavailable.getCheckout().getRetryAllowed()).isFalse();
+        assertThat(unavailable.getPaymentOptions()).extracting(PaymentCheckoutSessionQueryResultDTO.PaymentMethodDTO::getPaymentMethod)
+                .containsExactly("BANK_CARD", "PAYPAL");
+        assertThat(unavailable.getPaymentOptions()).noneMatch(PaymentCheckoutSessionQueryResultDTO.PaymentMethodDTO::isServerSubmitAllowed);
+    }
+
+    @Test
+    void linkWalletRequiresBillingForNewAuthorizationAndAllowsStatusWithoutIt() {
+        var session = payableSession();
+        session.setAllowedPaymentMethodsJson("""
+                [{"paymentMethod":"APPLE_PAY","linkScopeVerified":true,"developmentLinkScope":true}]
+                """);
+        var guard = mock(PaymentLinkCheckoutGuard.class);
+        var wallet = mock(CheckoutWalletSimulationService.class);
+        var capabilities = mock(PaymentCheckoutCardCapabilityService.class);
+        ReflectionTestUtils.setField(service, "paymentLinkGuard", guard);
+        ReflectionTestUtils.setField(service, "walletSimulation", wallet);
+        ReflectionTestUtils.setField(service, "cardCapabilityService", capabilities);
+        when(guard.isLinkedSession(session.getCheckoutSessionId())).thenReturn(true);
+        when(wallet.supports(session, "APPLE_PAY")).thenReturn(true);
+        var option = new PaymentCheckoutSessionCreateCommandDTO.AllowedPaymentMethodDTO();
+        option.setPaymentMethod("APPLE_PAY");
+        when(capabilities.resolveHostedNonCardMethods(eq(session.getMerchantId()), eq(session.getLabelCurrency()),
+                any(), eq(Set.of("APPLE_PAY")))).thenReturn(List.of(option));
+        when(tokenMapper.selectByTokenHash("token-hash")).thenReturn(activeToken(session));
+        when(sessionMapper.selectByCheckoutSessionId(session.getCheckoutSessionId())).thenReturn(session);
+
+        for (String action : List.of("PREPARE", "OPEN")) {
+            assertThatThrownBy(() -> service.simulateWallet(new CheckoutWalletSimulationCommand(
+                    "token-hash", session.getCheckoutSessionId(), "APPLE_PAY", action, null, null)))
+                    .isInstanceOfSatisfying(ServiceException.class,
+                            error -> assertThat(error.getCode()).isEqualTo(ApiResultEnum.PARAM_INVALID.getCode()));
+        }
+        verify(wallet, never()).execute(any(), anyString(), anyString(), eq(true), any());
+
+        service.simulateWallet(new CheckoutWalletSimulationCommand(
+                "token-hash", session.getCheckoutSessionId(), "APPLE_PAY", "STATUS", null, null));
+        verify(wallet).execute(session, "APPLE_PAY", "STATUS", true, null);
+
+        session.setBillingInfoJson("{\"country\":\"USA\"}");
+        var billing = new PaymentCheckoutPaymentSubmitCommandDTO.BillingCardHolderInfoDTO();
+        billing.setFirstName("QA");
+        billing.setLastName("Payer");
+        billing.setEmail("payer@example.test");
+        billing.setCountry("CAN");
+        service.simulateWallet(new CheckoutWalletSimulationCommand(
+                "token-hash", session.getCheckoutSessionId(), "APPLE_PAY", "PREPARE", billing, null));
+        verify(capabilities).resolveHostedNonCardMethods(
+                session.getMerchantId(), session.getLabelCurrency(), "CAN", Set.of("APPLE_PAY"));
+    }
+
+    @Test
+    void hostedWalletRoutesWithTheCurrentPayerCountryAndRejectsUnsupportedCountry() {
+        var session = payableSession();
+        session.setBillingInfoJson("{\"country\":\"USA\"}");
+        session.setAllowedPaymentMethodsJson("""
+                [{"paymentMethod":"APPLE_PAY","hostedNonCardVerified":true}]
+                """);
+        var wallet = mock(CheckoutWalletSimulationService.class);
+        var capabilities = mock(PaymentCheckoutCardCapabilityService.class);
+        ReflectionTestUtils.setField(service, "walletSimulation", wallet);
+        ReflectionTestUtils.setField(service, "cardCapabilityService", capabilities);
+        when(tokenMapper.selectByTokenHash("token-hash")).thenReturn(activeToken(session));
+        when(sessionMapper.selectByCheckoutSessionId(session.getCheckoutSessionId())).thenReturn(session);
+        when(wallet.supports(session, "APPLE_PAY")).thenReturn(true);
+        var option = new PaymentCheckoutSessionCreateCommandDTO.AllowedPaymentMethodDTO();
+        option.setPaymentMethod("APPLE_PAY");
+        when(capabilities.resolveHostedNonCardMethods(session.getMerchantId(), session.getLabelCurrency(),
+                "DEU", Set.of("APPLE_PAY"))).thenReturn(List.of(option));
+
+        assertThatThrownBy(() -> service.simulateWallet(new CheckoutWalletSimulationCommand(
+                "token-hash", session.getCheckoutSessionId(), "APPLE_PAY", "PREPARE", null, "CAN")))
+                .isInstanceOfSatisfying(ServiceException.class,
+                        error -> assertThat(error.getCode()).isEqualTo(ApiResultEnum.MERCHANT_PAYMENT_CONFIG_UNAVAILABLE.getCode()));
+        verify(wallet, never()).execute(eq(session), anyString(), anyString(), eq(false), any());
+
+        service.simulateWallet(new CheckoutWalletSimulationCommand(
+                "token-hash", session.getCheckoutSessionId(), "APPLE_PAY", "PREPARE", null, "DEU"));
+        var billing = ArgumentCaptor.forClass(PaymentCreateCommandDTO.BillingCardHolderInfoDTO.class);
+        verify(wallet).execute(eq(session), eq("APPLE_PAY"), eq("PREPARE"), eq(false), billing.capture());
+        assertThat(billing.getValue().getCountry()).isEqualTo("DEU");
+        assertThat(session.getBillingInfoJson()).contains("USA");
+    }
+
+    @Test
+    void oldLinkWalletReturnUsesPlatformResultOriginAfterCheckingChannel() {
+        var session = sessionWithStatus(PaymentCheckoutSessionStatusEnum.SUCCESS);
+        session.setCheckoutDomain("http://localhost:5175");
+        var guard = mock(PaymentLinkCheckoutGuard.class);
+        var wallet = mock(CheckoutWalletSimulationService.class);
+        var configs = mock(SystemConfigReadService.class);
+        ReflectionTestUtils.setField(service, "paymentLinkGuard", guard);
+        ReflectionTestUtils.setField(service, "walletSimulation", wallet);
+        service.setSystemConfigReadService(configs);
+        when(wallet.returned("return-token", "CHANNEL_TX_001")).thenReturn(session.getCheckoutSessionId());
+        when(guard.isLinkedSession(session.getCheckoutSessionId())).thenReturn(true);
+        when(sessionMapper.selectByCheckoutSessionIdForUpdate(session.getCheckoutSessionId())).thenReturn(session);
+        when(configs.findEnabledValue("platform.checkout.frontend-base-url"))
+                .thenReturn(java.util.Optional.of("http://127.0.0.1:5175/"));
+
+        var result = service.handleWalletReturn(new WalletSimulationReturnCommand("return-token", "CHANNEL_TX_001"));
+
+        assertThat(result.getCheckoutStatus()).isEqualTo("SUCCESS");
+        assertThat(result.getCheckoutUrl()).startsWith("http://127.0.0.1:5175/checkout/");
+        assertThat(session.getCheckoutDomain()).isEqualTo("http://localhost:5175");
+        verify(wallet).returned("return-token", "CHANNEL_TX_001");
+    }
+
+    @Test
+    void shouldRevalidateGovernedDirectCheckoutAndHideTheUnavailableCard() {
+        var session = payableSession();
+        session.setPaymentAction("PAYMENT");
+        session.setAllowedPaymentMethodsJson("""
+                [{"paymentMethod":"BANK_CARD","brands":["VISA"],"linkScopeVerified":false}]
+                """);
+        var capabilities = mock(PaymentCheckoutCardCapabilityService.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "cardCapabilityService", capabilities);
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "admissionEnforcementEnabled", true);
+        when(tokenMapper.selectByTokenHash("token-hash")).thenReturn(activeToken(session));
+        when(sessionMapper.selectByCheckoutSessionId(session.getCheckoutSessionId())).thenReturn(session);
+        when(capabilities.revalidateLinkScope(eq(session.getMerchantId()), eq(session.getLabelCurrency()), anyList()))
+                .thenReturn(List.of());
+        var query = new PaymentCheckoutSessionQueryCommandDTO();
+        query.setTokenHash("token-hash");
+
+        var result = service.querySession(query);
+
+        assertThat(result.getPageState()).isEqualTo("BLOCKED");
+        assertThat(result.getCheckout().getRetryAllowed()).isFalse();
+        assertThat(result.getPaymentOptions()).isEmpty();
+        assertThat(result.getMerchant().getSupportedCardBrands()).isEmpty();
+        assertThat(result.getCardEncryption()).isNull();
+        verify(capabilities, never()).resolveAllowedMethods(anyString(), anyList(), anyString());
+    }
+
+    @Test
     void shouldQueryPayableSessionAndMarkTokenUsed() {
         PaymentCheckoutSessionDO sessionDO = payableSession();
         sessionDO.setLabelAmount(new BigDecimal("49.970000"));
@@ -758,6 +1207,134 @@ class DefaultPaymentCheckoutServiceTests {
     }
 
     @Test
+    void statusRecoversTheOriginalAttemptAfterHardInterruptionWithoutDispatchingAChannelRequest() {
+        PaymentPreparationOwnershipService preparationOwnership = mock(PaymentPreparationOwnershipService.class);
+        service.setPreparationOwnership(preparationOwnership);
+        PaymentCheckoutSessionDO session = sessionWithStatus(PaymentCheckoutSessionStatusEnum.PROCESSING);
+        session.setPaymentAction("PAYMENT");
+        PaymentCheckoutAttemptDO original = attemptWithStatus(session, PaymentCheckoutAttemptStatusEnum.CARD_SUBMITTED,
+                PaymentCheckoutProcessStageEnum.CARD_SUBMITTED);
+        original.setAttemptRequestId("original-request");
+        original.setOperationId("OP-PROVISIONAL");
+        LocalDateTime originalTime = LocalDateTime.of(2026, 9, 30, 23, 59, 59, 999_000_000);
+        original.setTransactionDateTime(originalTime);
+
+        PaymentCreateResultDTO committed = processingPaymentResult();
+        committed.setTransactionId("TX-AUTHORITATIVE");
+        committed.setOperationId("OP-AUTHORITATIVE");
+        TransactionIdempotencyDO operation = new TransactionIdempotencyDO();
+        operation.setTransactionId(committed.getTransactionId());
+        operation.setOperationId(committed.getOperationId());
+        operation.setTransactionDateTime(originalTime);
+        operation.setTransactionStatus(committed.getStatus());
+        operation.setResultSnapshot(JsonUtils.toJsonString(committed));
+
+        PaymentCheckoutAttemptDO associated = processingAttempt(session);
+        associated.setTransactionId(committed.getTransactionId());
+        associated.setOperationId(committed.getOperationId());
+        associated.setTransactionDateTime(originalTime);
+        when(tokenMapper.selectByTokenHash("token-hash")).thenReturn(activeToken(session));
+        when(sessionMapper.selectByCheckoutSessionId(session.getCheckoutSessionId())).thenReturn(session);
+        when(attemptMapper.selectByCheckoutAttemptId(original.getCheckoutAttemptId()))
+                .thenReturn(original, associated, associated);
+        when(preparationOwnership.recoverCheckoutPreparation(
+                session.getMerchantId(), session.getMerchantOrderNo(), original.getAttemptRequestId(),
+                "PAYMENT", original.getTransactionId(), original.getOperationId(), originalTime, true))
+                .thenReturn(new CheckoutRecovery(CheckoutRecoveryState.ATTACHED, operation));
+        when(attemptMapper.markCorePreparedCas(eq(original.getCheckoutAttemptId()), eq(committed.getOperationId()),
+                eq(committed.getTransactionId()), eq(originalTime), any(), any(), any(), any(), any(), any(),
+                any(), any(), any())).thenAnswer(invocation -> {
+                    assertThat(transactionOperations.isActive()).isTrue();
+                    return 1;
+                });
+        when(sessionMapper.syncPreparedIdentityCas(eq(session.getCheckoutSessionId()), eq(original.getCheckoutAttemptId()),
+                eq(original.getTransactionId()), eq(original.getOperationId()), eq(committed.getTransactionId()),
+                eq(committed.getOperationId()), eq(originalTime), any(), any(), any())).thenAnswer(invocation -> {
+                    assertThat(transactionOperations.isActive()).isTrue();
+                    return 1;
+                });
+        when(sessionMapper.selectPersistedTransactionId(
+                session.getMerchantId(), session.getMerchantOrderNo(), committed.getTransactionId()))
+                .thenReturn(committed.getTransactionId());
+
+        var result = service.queryPaymentStatus(paymentStatusCommand(session, original));
+
+        assertThat(result.getResult().getTransactionId()).isEqualTo(committed.getTransactionId());
+        assertThat(result.getResult().getTransactionDateTime()).isEqualTo(originalTime);
+        verify(attemptMapper).markCorePreparedCas(eq(original.getCheckoutAttemptId()), eq(committed.getOperationId()),
+                eq(committed.getTransactionId()), eq(originalTime), any(), any(), any(), any(), any(), any(),
+                any(), any(), any());
+        verifyNoInteractions(threeDsService, paymentTransactionService);
+    }
+
+    @Test
+    void checkoutStatusHidesTheCandidateWhenNoCommittedReceiptExists() {
+        PaymentPreparationOwnershipService preparationOwnership = mock(PaymentPreparationOwnershipService.class);
+        service.setPreparationOwnership(preparationOwnership);
+        PaymentCheckoutSessionDO session = sessionWithStatus(PaymentCheckoutSessionStatusEnum.PROCESSING);
+        PaymentCheckoutAttemptDO attempt = attemptWithStatus(session, PaymentCheckoutAttemptStatusEnum.CARD_SUBMITTED,
+                PaymentCheckoutProcessStageEnum.WAITING_CORE_PREPARATION);
+        when(tokenMapper.selectByTokenHash("token-hash")).thenReturn(activeToken(session));
+        when(sessionMapper.selectByCheckoutSessionId(session.getCheckoutSessionId())).thenReturn(session);
+        when(attemptMapper.selectByCheckoutAttemptId(attempt.getCheckoutAttemptId())).thenReturn(attempt);
+        when(preparationOwnership.recoverCheckoutPreparation(any(), any(), any(), any(), any(), any(), any(), eq(false)))
+                .thenReturn(new CheckoutRecovery(CheckoutRecoveryState.ACTIVE, null));
+
+        var result = service.queryPaymentStatus(paymentStatusCommand(session, attempt));
+
+        assertThat(result.getPageState()).isEqualTo(PaymentCheckoutPageStateEnum.PROCESSING.getCode());
+        assertThat(result.getResult().getTransactionId()).isNull();
+        assertThat(result.getResult().getTransactionDateTime()).isNull();
+        verifyNoInteractions(threeDsService, paymentTransactionService);
+    }
+
+    @Test
+    void checkoutOnlyOffersRetryAfterAuthorityConfirmsPreparationTerminated() {
+        PaymentPreparationOwnershipService preparationOwnership = mock(PaymentPreparationOwnershipService.class);
+        service.setPreparationOwnership(preparationOwnership);
+        PaymentCheckoutSessionDO session = sessionWithStatus(PaymentCheckoutSessionStatusEnum.PROCESSING);
+        PaymentCheckoutSessionDO failedSession = sessionWithStatus(PaymentCheckoutSessionStatusEnum.FAILED);
+        PaymentCheckoutAttemptDO attempt = attemptWithStatus(session, PaymentCheckoutAttemptStatusEnum.CARD_SUBMITTED,
+                PaymentCheckoutProcessStageEnum.WAITING_CORE_PREPARATION);
+        PaymentCheckoutAttemptDO failedAttempt = attemptWithStatus(failedSession, PaymentCheckoutAttemptStatusEnum.FAILED,
+                PaymentCheckoutProcessStageEnum.RESULT_RENDERED);
+        when(tokenMapper.selectByTokenHash("token-hash")).thenReturn(activeToken(session));
+        when(sessionMapper.selectByCheckoutSessionId(session.getCheckoutSessionId())).thenReturn(session, failedSession);
+        when(attemptMapper.selectByCheckoutAttemptId(attempt.getCheckoutAttemptId())).thenReturn(attempt, failedAttempt);
+        when(preparationOwnership.recoverCheckoutPreparation(any(), any(), any(), any(), any(), any(), any(), eq(false)))
+                .thenReturn(new CheckoutRecovery(CheckoutRecoveryState.TERMINATED, null));
+        when(attemptMapper.markResultCas(eq(attempt.getCheckoutAttemptId()), eq("FAILED"), eq("RESULT_RENDERED"),
+                isNull(), isNull(), isNull(), eq("CHANNEL_REQUEST_NOT_SENT"), isNull(), anyString(),
+                anyString(), eq(attempt.getVersion()), any())).thenReturn(1);
+        when(sessionMapper.markFailedCas(eq(session.getCheckoutSessionId()), eq("FAILED"), eq("RESULT_RENDERED"),
+                eq(session.getVersion()), any())).thenReturn(1);
+
+        var result = service.queryPaymentStatus(paymentStatusCommand(session, attempt));
+
+        assertThat(result.getPageState()).isEqualTo(PaymentCheckoutPageStateEnum.FAILED_RETRYABLE.getCode());
+        assertThat(result.getResult().getTransactionId()).isNull();
+        verifyNoInteractions(threeDsService, paymentTransactionService);
+    }
+
+    @Test
+    void statusNeverTakesAStoredChannelContextFromItsForegroundOwner() {
+        PaymentPreparationOwnershipService preparationOwnership = mock(PaymentPreparationOwnershipService.class);
+        service.setPreparationOwnership(preparationOwnership);
+        PaymentCheckoutSessionDO session = sessionWithStatus(PaymentCheckoutSessionStatusEnum.PROCESSING);
+        PaymentCheckoutAttemptDO attempt = attemptWithStatus(session, PaymentCheckoutAttemptStatusEnum.CARD_SUBMITTED,
+                PaymentCheckoutProcessStageEnum.CARD_SUBMITTED);
+        attempt.setChannelRequestId("CR-FOREGROUND");
+        when(tokenMapper.selectByTokenHash("token-hash")).thenReturn(activeToken(session));
+        when(sessionMapper.selectByCheckoutSessionId(session.getCheckoutSessionId())).thenReturn(session);
+        when(attemptMapper.selectByCheckoutAttemptId(attempt.getCheckoutAttemptId())).thenReturn(attempt);
+
+        var result = service.queryPaymentStatus(paymentStatusCommand(session, attempt));
+
+        assertThat(result.getPageState()).isEqualTo(PaymentCheckoutPageStateEnum.PROCESSING.getCode());
+        verifyNoInteractions(preparationOwnership, threeDsService, paymentTransactionService);
+    }
+
+    @Test
     void shouldReturnNineFieldPostActionOnlyForTerminalTransactionWithRedirectUrl() {
         PaymentCheckoutSessionDO succeededSession = sessionWithStatus(PaymentCheckoutSessionStatusEnum.SUCCESS);
         succeededSession.setLocale("zh-CN");
@@ -798,6 +1375,28 @@ class DefaultPaymentCheckoutServiceTests {
                 .containsEntry("code", OpenApiResultCode.TRANSACTION_SUCCESS.getCode())
                 .containsEntry("message", "Success");
         assertThat(action.getFormFields().getTransactionDateTime()).isEqualTo(transactionDateTime);
+    }
+
+    @Test
+    void shouldKeepRetryableFailureOnCheckoutEvenWhenRedirectUrlWasProvided() {
+        PaymentCheckoutSessionDO failedSession = sessionWithStatus(PaymentCheckoutSessionStatusEnum.FAILED);
+        failedSession.setRedirectUrl("https://merchant.example/result");
+        PaymentCheckoutAttemptDO failedAttempt = attemptWithStatus(failedSession,
+                PaymentCheckoutAttemptStatusEnum.FAILED,
+                PaymentCheckoutProcessStageEnum.RESULT_RENDERED);
+        failedAttempt.setChannelStatus(PaymentTransactionStatusEnum.FAILED.getCode());
+        failedAttempt.setFailureReasonCode("CHANNEL_DECLINED");
+        when(tokenMapper.selectByTokenHash("token-hash")).thenReturn(activeToken(failedSession));
+        when(sessionMapper.selectByCheckoutSessionId(failedSession.getCheckoutSessionId()))
+                .thenReturn(failedSession, failedSession);
+        when(attemptMapper.selectByCheckoutAttemptId(failedAttempt.getCheckoutAttemptId()))
+                .thenReturn(failedAttempt);
+
+        PaymentCheckoutPaymentResultDTO resultDTO = service.queryPaymentStatus(
+                paymentStatusCommand(failedSession, failedAttempt));
+
+        assertThat(resultDTO.getPageState()).isEqualTo(PaymentCheckoutPageStateEnum.FAILED_RETRYABLE.getCode());
+        assertThat(resultDTO.getActions()).isNull();
     }
 
     @Test
@@ -858,6 +1457,115 @@ class DefaultPaymentCheckoutServiceTests {
         verify(paymentTransactionService).failPreparedTransaction(any(), eq("ROUTE_FAILED"), anyString());
     }
 
+
+    @Test
+    void shouldPersistTheFullPaymentLinkDescriptionWithinTheOperationSchemaContract() throws Exception {
+        String description = "商".repeat(500);
+        PaymentCheckoutSessionDO session = payableSession();
+        session.setOrderDescription(description);
+        var attempt = attemptWithStatus(session, PaymentCheckoutAttemptStatusEnum.CARD_SUBMITTED,
+                PaymentCheckoutProcessStageEnum.CARD_SUBMITTED);
+        PaymentCreateCommandDTO.TransactionInfoDTO info = org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                service, "toCoreTransactionInfo", session, attempt);
+        assertThat(info.getDescription()).isEqualTo(description);
+        java.nio.file.Path root = java.nio.file.Path.of("").toAbsolutePath();
+        while (!java.nio.file.Files.exists(root.resolve("docs/sql/payment_acquiring_表结构.sql"))) root = root.getParent();
+        String schema = java.nio.file.Files.readString(root.resolve("docs/sql/payment_acquiring_表结构.sql"));
+        int begin = schema.indexOf("CREATE TABLE `transaction_operation` (");
+        String operation = schema.substring(begin, schema.indexOf("ENGINE=", begin));
+        var limit = java.util.regex.Pattern.compile("`description`\\s+varchar\\((\\d+)\\)", java.util.regex.Pattern.CASE_INSENSITIVE).matcher(operation);
+        assertThat(limit.find()).isTrue();
+        try (var connection = java.sql.DriverManager.getConnection("jdbc:h2:mem:checkoutDescription;MODE=MySQL", "sa", "");
+             var sql = connection.createStatement()) {
+            sql.execute("CREATE TABLE transaction_operation(description VARCHAR(" + limit.group(1) + "))");
+            try (var insert = connection.prepareStatement("INSERT INTO transaction_operation(description) VALUES(?)")) {
+                insert.setString(1, info.getDescription());
+                insert.executeUpdate();
+            }
+            try (var result = sql.executeQuery("SELECT description FROM transaction_operation")) {
+                assertThat(result.next()).isTrue();
+                assertThat(result.getString(1)).isEqualTo(description);
+            }
+        }
+    }
+
+    @Test
+    void shouldConvergeCheckoutWhenCorePreparationRollsBackAndNoCoreTransactionExists() {
+        PaymentCheckoutSessionDO sessionDO = payableSession();
+        PaymentCheckoutSessionDO payingSessionDO = sessionWithStatus(PaymentCheckoutSessionStatusEnum.PROCESSING);
+        payingSessionDO.setAttemptCount(3);
+        PaymentCheckoutSessionDO retryableSessionDO = sessionWithStatus(
+                PaymentCheckoutSessionStatusEnum.FAILED);
+        PaymentCheckoutAttemptDO failedAttempt = attemptWithStatus(sessionDO,
+                PaymentCheckoutAttemptStatusEnum.FAILED,
+                PaymentCheckoutProcessStageEnum.RESULT_RENDERED);
+        failedAttempt.setFailureReasonCode("ROUTE_FAILED");
+        failedAttempt.setPayerVisibleMessage("Payment could not be completed. Please try another card or contact your bank.");
+        when(tokenMapper.selectByTokenHash("token-hash")).thenReturn(activeToken(sessionDO));
+        when(sessionMapper.selectByCheckoutSessionId(sessionDO.getCheckoutSessionId()))
+                .thenReturn(sessionDO, payingSessionDO, payingSessionDO, retryableSessionDO);
+        when(attemptMapper.selectMaxAttemptNo(sessionDO.getCheckoutSessionId())).thenReturn(0);
+        when(sessionMapper.markSubmittedCas(anyString(), anyString(), anyString(), anyString(), any(), any(), any(), eq(0), any()))
+                .thenReturn(1);
+        when(attemptMapper.markResultCas(anyString(), anyString(), anyString(), any(), any(), any(), any(), any(), any(), any(), eq(0), any()))
+                .thenReturn(1);
+        when(attemptMapper.selectByCheckoutAttemptId(anyString())).thenReturn(failedAttempt);
+        when(sessionMapper.markFailedCas(anyString(), anyString(), anyString(), any(), any())).thenReturn(1);
+        org.mockito.Mockito.doThrow(new org.springframework.dao.DataIntegrityViolationException("synthetic persistence failure"))
+                .when(paymentTransactionService).preparePayment(any());
+        when(paymentTransactionService.failPreparedTransaction(any(), anyString(), anyString()))
+                .thenThrow(new ServiceException(ApiResultEnum.ORDER_NOT_FOUND));
+
+        PaymentCheckoutPaymentResultDTO resultDTO = service.submitPayment(submitCommand());
+
+        assertThat(resultDTO.getPageState()).isEqualTo(PaymentCheckoutPageStateEnum.FAILED_RETRYABLE.getCode());
+        assertThat(resultDTO.getFailure().getReasonCode()).isEqualTo(OpenApiResultCode.SYSTEM_ERROR.getCode());
+        verify(attemptMapper).markResultCas(anyString(), eq("FAILED"), eq("RESULT_RENDERED"),
+                isNull(), isNull(), isNull(), eq("ROUTE_FAILED"), isNull(),
+                eq("Payment could not be completed. Please try another card or contact your bank."),
+                anyString(), eq(0), any());
+        verify(sessionMapper).markFailedCas(anyString(), eq("FAILED"),
+                eq("RESULT_RENDERED"), eq(0), any());
+        verify(threeDsService, never()).authenticate(any(), any(), any(), anyString(), any());
+        verify(paymentTransactionService, never()).submitPreparedTransaction(any());
+        verify(paymentTransactionService).preparePayment(any());
+        verify(paymentTransactionService).failPreparedTransaction(any(), eq("ROUTE_FAILED"), anyString());
+    }
+
+    @Test
+    void shouldKeepUncertainCleanupErrorsFromBecomingRetryableFailures() {
+        PaymentCheckoutSessionDO sessionDO = payableSession();
+        PaymentCheckoutSessionDO payingSessionDO = sessionWithStatus(PaymentCheckoutSessionStatusEnum.PROCESSING);
+        payingSessionDO.setAttemptCount(3);
+        PaymentCheckoutSessionDO retryableSessionDO = sessionWithStatus(
+                PaymentCheckoutSessionStatusEnum.FAILED);
+        PaymentCheckoutAttemptDO failedAttempt = attemptWithStatus(sessionDO,
+                PaymentCheckoutAttemptStatusEnum.FAILED,
+                PaymentCheckoutProcessStageEnum.RESULT_RENDERED);
+        failedAttempt.setFailureReasonCode("ROUTE_FAILED");
+        failedAttempt.setPayerVisibleMessage("Payment could not be completed. Please try another card or contact your bank.");
+        when(tokenMapper.selectByTokenHash("token-hash")).thenReturn(activeToken(sessionDO));
+        when(sessionMapper.selectByCheckoutSessionId(sessionDO.getCheckoutSessionId()))
+                .thenReturn(sessionDO, payingSessionDO, payingSessionDO, retryableSessionDO);
+        when(attemptMapper.selectMaxAttemptNo(sessionDO.getCheckoutSessionId())).thenReturn(0);
+        when(sessionMapper.markSubmittedCas(anyString(), anyString(), anyString(), anyString(), any(), any(), any(), eq(0), any()))
+                .thenReturn(1);
+        when(attemptMapper.markResultCas(anyString(), anyString(), anyString(), any(), any(), any(), any(), any(), any(), any(), eq(0), any()))
+                .thenReturn(1);
+        when(attemptMapper.selectByCheckoutAttemptId(anyString())).thenReturn(failedAttempt);
+        when(sessionMapper.markFailedCas(anyString(), anyString(), anyString(), any(), any())).thenReturn(1);
+        org.mockito.Mockito.doThrow(new org.springframework.dao.DataIntegrityViolationException("synthetic persistence failure"))
+                .when(paymentTransactionService).preparePayment(any());
+        when(paymentTransactionService.failPreparedTransaction(any(), anyString(), anyString()))
+                .thenThrow(new ServiceException(ApiResultEnum.NETWORK_BUSY));
+
+        assertThatThrownBy(() -> service.submitPayment(submitCommand()))
+                .isInstanceOfSatisfying(ServiceException.class,
+                        error -> assertThat(error.getCode()).isEqualTo(ApiResultEnum.NETWORK_BUSY.getCode()));
+        verify(sessionMapper, never()).markFailedCas(anyString(), anyString(), anyString(), any(), any());
+        verify(paymentTransactionService, never()).submitPreparedTransaction(any());
+    }
+
     @Test
     void shouldNotReopenPaymentWhenCoreFailsAfterChannelSubmissionWasMarked() {
         PaymentCheckoutSessionDO sessionDO = payableSession();
@@ -891,8 +1599,15 @@ class DefaultPaymentCheckoutServiceTests {
     @Test
     void shouldReturnThreeDsHtmlWithoutSubmittingFundsBeforeAuthenticationPasses() {
         PaymentCheckoutSessionDO sessionDO = payableSession();
+        sessionDO.setCheckoutDomain("http://127.0.0.1:5175");
+        var config = mock(com.scott.payment.component.db.systemconfig.service.SystemConfigReadService.class);
+        when(config.findEnabledValue("platform.gateway.base-url"))
+                .thenReturn(java.util.Optional.of("https://gateway.example.test/"));
+        service.setSystemConfigReadService(config);
         PaymentCheckoutSessionDO payingSessionDO = sessionWithStatus(PaymentCheckoutSessionStatusEnum.PROCESSING);
         PaymentCheckoutSessionDO processingSessionDO = sessionWithStatus(PaymentCheckoutSessionStatusEnum.PROCESSING);
+        payingSessionDO.setCheckoutDomain(sessionDO.getCheckoutDomain());
+        processingSessionDO.setCheckoutDomain(sessionDO.getCheckoutDomain());
         PaymentCheckoutAttemptDO channelSubmittedAttempt = attemptWithStatus(sessionDO,
                 PaymentCheckoutAttemptStatusEnum.CHANNEL_SUBMITTED,
                 PaymentCheckoutProcessStageEnum.SUBMIT_CHANNEL);
@@ -909,9 +1624,11 @@ class DefaultPaymentCheckoutServiceTests {
         PaymentCheckoutAttemptDO initiatedAttempt = attemptWithStatus(sessionDO,
                 PaymentCheckoutAttemptStatusEnum.THREE_DS_INITIATED,
                 PaymentCheckoutProcessStageEnum.AUTHENTICATE_PAYER);
+        initiatedAttempt.setChannelCode("MPGS");
         PaymentCheckoutAttemptDO requiredAttempt = attemptWithStatus(sessionDO,
                 PaymentCheckoutAttemptStatusEnum.THREE_DS_REQUIRED,
                 PaymentCheckoutProcessStageEnum.WAITING_3DS);
+        requiredAttempt.setChannelCode("MPGS");
         when(attemptMapper.markAuthenticationResultCas(anyString(), anyString(), anyString(), any(), any(), any(),
                 any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any())).thenReturn(1);
         when(attemptMapper.markThreeDsRequiredCas(anyString(), anyString(), anyString(), any(), any(), any(), any(), any()))
@@ -925,6 +1642,8 @@ class DefaultPaymentCheckoutServiceTests {
         assertThat(resultDTO.getPageState()).isEqualTo(PaymentCheckoutPageStateEnum.THREE_DS_REQUIRED.getCode());
         assertThat(resultDTO.getThreeDsAction().getPhase()).isEqualTo(ChannelThreeDsPhase.AUTHENTICATE.name());
         assertThat(resultDTO.getThreeDsAction().getHtml()).contains("acs.example.test/challenge");
+        assertThat(resultDTO.getThreeDsAction().getReturnUrl())
+                .startsWith("https://gateway.example.test/checkout/api/v1/3ds/bridge?");
         verify(threeDsService).authenticate(any(), any(), any(), anyString(), any());
         verify(paymentTransactionService).preparePayment(any());
         verify(paymentTransactionService, never()).submitPreparedTransaction(any());
@@ -1490,6 +2209,106 @@ class DefaultPaymentCheckoutServiceTests {
         verifyNoInteractions(envelopeService);
     }
 
+    @Test
+    void paymentLinkDisableGuardRunsBeforeCardDecryptionAndCorePreparation() {
+        PaymentCheckoutSessionDO session = payableSession();
+        when(tokenMapper.selectByTokenHash("token-hash")).thenReturn(activeToken(session));
+        when(sessionMapper.selectByCheckoutSessionId(session.getCheckoutSessionId())).thenReturn(session);
+        var guard = mock(com.scott.payment.payment.service.link.PaymentLinkCheckoutGuard.class);
+        ReflectionTestUtils.setField(service, "paymentLinkGuard", guard);
+        org.mockito.Mockito.doThrow(new ServiceException(ApiResultEnum.ORIGINAL_TRANSACTION_REJECTED))
+                .when(guard).requireNewSubmissionAllowed(eq(session.getCheckoutSessionId()), any());
+        assertThatThrownBy(() -> service.submitPayment(submitCommand())).isInstanceOf(ServiceException.class);
+        verify(attemptMapper, never()).insert(any(PaymentCheckoutAttemptDO.class));
+        verify(paymentTransactionService, never()).preparePayment(any());
+        verify(paymentTransactionService, never()).submitPreparedTransaction(any());
+    }
+
+    @Test
+    void repeatedLinkedAttemptStillReturnsItsResultWhenLinkHasBeenDisabled() {
+        PaymentCheckoutSessionDO session = payableSession();
+        when(tokenMapper.selectByTokenHash("token-hash")).thenReturn(activeToken(session));
+        when(sessionMapper.selectByCheckoutSessionId(session.getCheckoutSessionId())).thenReturn(session);
+        when(attemptMapper.selectByAttemptRequest(session.getCheckoutSessionId(), "ATTEMPT-001"))
+                .thenReturn(processingAttempt(session));
+        var guard = mock(com.scott.payment.payment.service.link.PaymentLinkCheckoutGuard.class);
+        ReflectionTestUtils.setField(service, "paymentLinkGuard", guard);
+        service.submitPayment(submitCommand());
+        verify(guard, never()).requireNewSubmissionAllowed(anyString(), any());
+        verify(attemptMapper, never()).insert(any(PaymentCheckoutAttemptDO.class));
+    }
+
+    @Test
+    void paymentLinkCannotResetAnExpiredDeadlineToAnother24Hours() {
+        var command = createCommand();
+        command.setRequestSource("PAY_BY_LINK");
+        command.setExpireTime(LocalDateTime.now().minusSeconds(1));
+        assertThatThrownBy(() -> service.createSession(command)).isInstanceOf(ServiceException.class);
+        verify(sessionMapper, never()).insert(any(PaymentCheckoutSessionDO.class));
+        verify(tokenMapper, never()).insert(any(PaymentCheckoutTokenDO.class));
+    }
+
+    @Test
+    void linkedCheckoutKeepsTheActualBrandLogoWhileHidingCardNumberAndAuthorizationCode() {
+        var session = payableSession();
+        session.setCheckoutStatus("SUCCESS");
+        var attempt = processingAttempt(session);
+        attempt.setAttemptStatus("SUCCEEDED"); attempt.setChannelStatus("SUCCESS");
+        attempt.setPaymentMethod("BANK_CARD");
+        attempt.setPaymentBrand("MASTERCARD"); attempt.setCardNumberMasked("512345******0008");
+        attempt.setChannelResponseCode("AUTH-QA");
+        session.setLastAttemptId(attempt.getCheckoutAttemptId());
+        when(tokenMapper.selectByTokenHash("token-hash")).thenReturn(activeToken(session));
+        when(sessionMapper.selectByCheckoutSessionId(session.getCheckoutSessionId())).thenReturn(session);
+        when(attemptMapper.selectByCheckoutAttemptId(attempt.getCheckoutAttemptId())).thenReturn(attempt);
+        when(sessionMapper.selectPersistedTransactionId(session.getMerchantId(),
+                session.getMerchantOrderNo(), attempt.getTransactionId())).thenReturn(attempt.getTransactionId());
+        var guard = mock(com.scott.payment.payment.service.link.PaymentLinkCheckoutGuard.class);
+        when(guard.isLinkedSession(session.getCheckoutSessionId())).thenReturn(true);
+        ReflectionTestUtils.setField(service, "paymentLinkGuard", guard);
+        var query = new PaymentCheckoutSessionQueryCommandDTO(); query.setTokenHash("token-hash");
+        var linked = service.querySession(query).getPaymentResult().getResult();
+        assertThat(linked.getCardNumberMasked()).isNull();
+        assertThat(linked.getPaymentMethod()).isEqualTo("BANK_CARD");
+        assertThat(linked.getCardBrand()).isEqualTo("MASTERCARD");
+        assertThat(linked.getTransactionId()).isEqualTo(attempt.getTransactionId());
+        assertThat(linked.getAuthCode()).isNull(); assertThat(linked.getAmount()).isEqualByComparingTo(session.getLabelAmount());
+        var statusQuery = new PaymentCheckoutPaymentStatusCommandDTO();
+        statusQuery.setTokenHash("token-hash");
+        statusQuery.setCheckoutSessionId(session.getCheckoutSessionId());
+        statusQuery.setCheckoutAttemptId(attempt.getCheckoutAttemptId());
+        var polled = service.queryPaymentStatus(statusQuery).getResult();
+        assertThat(polled.getCardBrand()).isEqualTo("MASTERCARD");
+        assertThat(polled.getCardNumberMasked()).isNull();
+        assertThat(polled.getAuthCode()).isNull();
+        when(guard.isLinkedSession(session.getCheckoutSessionId())).thenReturn(false);
+        var ordinary = service.querySession(query).getPaymentResult().getResult();
+        assertThat(ordinary.getCardNumberMasked()).isEqualTo("512345******0008");
+        assertThat(ordinary.getCardBrand()).isEqualTo("MASTERCARD"); assertThat(ordinary.getAuthCode()).isEqualTo("AUTH-QA");
+    }
+
+    @Test
+    void linkedResultDoesNotPresentAnAllocatedButRolledBackIdentifierAsASystemOrder() {
+        var session = sessionWithStatus(PaymentCheckoutSessionStatusEnum.FAILED);
+        var attempt = processingAttempt(session);
+        attempt.setAttemptStatus("FAILED");
+        attempt.setTransactionId("reserved-before-rollback");
+        attempt.setTransactionDateTime(LocalDateTime.now().minusMinutes(1));
+        session.setLastAttemptId(attempt.getCheckoutAttemptId());
+        when(tokenMapper.selectByTokenHash("token-hash")).thenReturn(activeToken(session));
+        when(sessionMapper.selectByCheckoutSessionId(session.getCheckoutSessionId())).thenReturn(session);
+        when(attemptMapper.selectByCheckoutAttemptId(attempt.getCheckoutAttemptId())).thenReturn(attempt);
+        var guard = mock(com.scott.payment.payment.service.link.PaymentLinkCheckoutGuard.class);
+        when(guard.isLinkedSession(session.getCheckoutSessionId())).thenReturn(true);
+        ReflectionTestUtils.setField(service, "paymentLinkGuard", guard);
+        var query = new PaymentCheckoutSessionQueryCommandDTO();
+        query.setTokenHash("token-hash");
+        var response = service.querySession(query).getPaymentResult();
+        assertThat(response.getCheckoutAttemptId()).isEqualTo(attempt.getCheckoutAttemptId());
+        assertThat(response.getResult().getTransactionId()).isNull();
+        assertThat(response.getResult().getTransactionDateTime()).isNull();
+    }
+
     private PaymentCheckoutSessionCreateCommandDTO createCommand() {
         PaymentCheckoutSessionCreateCommandDTO commandDTO = new PaymentCheckoutSessionCreateCommandDTO();
         commandDTO.setMerchantId("200001");
@@ -1505,6 +2324,17 @@ class DefaultPaymentCheckoutServiceTests {
         commandDTO.setRetryAllowed(1);
         commandDTO.setAllowedPaymentMethods(List.of());
         return commandDTO;
+    }
+
+    @Test
+    void shouldFreezeCheckoutAttemptInItsOriginalQuarterAtMillisecondPrecision() {
+        LocalDateTime lastNanosecond = LocalDateTime.of(2026, 9, 30, 23, 59, 59, 999_999_999);
+        PaymentCheckoutAttemptDO attempt =
+                ReflectionTestUtils.invokeMethod(service, "buildAttempt", payableSession(), submitCommand(), lastNanosecond);
+
+        assertThat(attempt).isNotNull();
+        assertThat(attempt.getTransactionDateTime())
+                .isEqualTo(LocalDateTime.of(2026, 9, 30, 23, 59, 59, 999_000_000));
     }
 
     private PaymentCheckoutPaymentSubmitCommandDTO submitCommand() {
@@ -1655,6 +2485,25 @@ class DefaultPaymentCheckoutServiceTests {
         attemptDO.setOperationId("OP2607271200000000002");
         attemptDO.setTransactionId("2607271200000000003");
         return attemptDO;
+    }
+
+    /**
+     * 已打开的链接会话被停用后不再签发 nonce；在途查询保持原状态并继续收敛。
+     */
+    @Test
+    void linkedSessionReadBlocksNewCardInputButPreservesInFlightStatus() {
+        var session = payableSession();
+        when(tokenMapper.selectByTokenHash("token-hash")).thenReturn(activeToken(session));
+        when(sessionMapper.selectByCheckoutSessionId(session.getCheckoutSessionId())).thenReturn(session);
+        var guard = mock(com.scott.payment.payment.service.link.PaymentLinkCheckoutGuard.class);
+        ReflectionTestUtils.setField(service, "paymentLinkGuard", guard);
+        var query = new PaymentCheckoutSessionQueryCommandDTO(); query.setTokenHash("token-hash");
+        var blocked = service.querySession(query);
+        assertThat(blocked.getPageState()).isEqualTo("BLOCKED");
+        assertThat(blocked.getCheckout().getRetryAllowed()).isFalse(); assertThat(blocked.getCardEncryption()).isNull();
+        session.setCheckoutStatus("PROCESSING");
+        assertThat(service.querySession(query).getPageState()).isEqualTo("PROCESSING");
+        verify(guard).allowsNewSubmissionRead(eq(session.getCheckoutSessionId()), any());
     }
 
     private PaymentCheckoutThreeDsResultDTO passedThreeDsResult() {

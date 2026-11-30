@@ -17,12 +17,14 @@ import com.scott.payment.merchant.service.MerchantTransactionQueryService;
 import jakarta.servlet.http.HttpServletResponse;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.springframework.context.i18n.LocaleContextHolder;
 
 import java.math.BigDecimal;
 import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Locale;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -290,6 +292,7 @@ class MerchantTransactionApplicationServiceTests {
         when(paymentInternalClient.voidPayment(commandCaptor.capture()))
                 .thenReturn(new TransactionActionResponse());
         TransactionActionRequest request = new TransactionActionRequest();
+        request.setReasonCode("MERCHANT_CONFIRMED");
         request.setTransactionDateTime(TRANSACTION_DATE_TIME);
         request.setRootTransactionDateTime(ROOT_TRANSACTION_DATE_TIME);
 
@@ -319,6 +322,29 @@ class MerchantTransactionApplicationServiceTests {
     }
 
     @Test
+    void splitQueriesBindBothRequestsToAuthenticatedMerchant() {
+        MerchantTransactionQueryService queryService = mock(MerchantTransactionQueryService.class);
+        MerchantTransactionApplicationService service = service(
+                queryService, new TransactionShardingProperties(), mock(RedisConcurrencyLimiter.class));
+        TransactionPageQuery supplied = new TransactionPageQuery();
+        supplied.setMerchantId("another-merchant");
+        supplied.setMerchantOrderNo("merchant-order");
+
+        service.pageOperations("merchant-a", supplied);
+        service.summarizeOperations("merchant-a", supplied);
+
+        ArgumentCaptor<TransactionPageQuery> pageQuery = ArgumentCaptor.forClass(TransactionPageQuery.class);
+        ArgumentCaptor<TransactionPageQuery> summaryQuery = ArgumentCaptor.forClass(TransactionPageQuery.class);
+        verify(queryService).pageOperations(pageQuery.capture());
+        verify(queryService).summarizeOperations(summaryQuery.capture());
+        assertThat(pageQuery.getValue().getMerchantId()).isEqualTo("merchant-a");
+        assertThat(summaryQuery.getValue().getMerchantId()).isEqualTo("merchant-a");
+        assertThat(pageQuery.getValue().getMerchantOrderNo()).isEqualTo("merchant-order");
+        assertThat(summaryQuery.getValue().getMerchantOrderNo()).isEqualTo("merchant-order");
+        assertThat(supplied.getMerchantId()).isEqualTo("another-merchant");
+    }
+
+    @Test
     void exportShouldIgnoreQueryResultLimitAndStreamRows() throws Exception {
         MerchantTransactionQueryService queryService = mock(MerchantTransactionQueryService.class);
         RedisConcurrencyLimiter limiter = mock(RedisConcurrencyLimiter.class);
@@ -337,7 +363,13 @@ class MerchantTransactionApplicationServiceTests {
         when(httpResponse.getWriter()).thenReturn(new PrintWriter(body));
         MerchantTransactionApplicationService service = service(queryService, properties, limiter);
 
-        service.exportOrders("merchant-a", new TransactionPageQuery(), "operator", httpResponse);
+        var originalLocale = LocaleContextHolder.getLocaleContext();
+        try {
+            LocaleContextHolder.setLocale(Locale.SIMPLIFIED_CHINESE);
+            service.exportOrders("merchant-a", new TransactionPageQuery(), "operator", httpResponse);
+        } finally {
+            LocaleContextHolder.setLocaleContext(originalLocale);
+        }
 
         assertThat(body.toString()).contains("系统订单号");
     }
@@ -377,6 +409,8 @@ class MerchantTransactionApplicationServiceTests {
 
     private TransactionActionRequest actionRequest() {
         TransactionActionRequest request = new TransactionActionRequest();
+        request.setAmount(new BigDecimal("1.00"));
+        request.setReasonCode("MERCHANT_CONFIRMED");
         request.setTransactionDateTime(TRANSACTION_DATE_TIME);
         request.setRootTransactionDateTime(ROOT_TRANSACTION_DATE_TIME);
         return request;

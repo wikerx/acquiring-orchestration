@@ -6,6 +6,7 @@ import java.io.Serializable;
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Map;
 
 /**
  * 查询 Hosted Checkout 会话内部结果。
@@ -23,6 +24,8 @@ public class PaymentCheckoutSessionQueryResultDTO implements Serializable {
      * 前端页面状态，用于选择付款、处理中或终态页面。
      */
     private String pageState;
+    /** 支付链接持有人可能不同，前端仅按此标志启用链接钱包付款人流程。 */
+    private Boolean paymentLink;
     /**
      * 付款页可公开展示的商户资料。
      */
@@ -35,6 +38,11 @@ public class PaymentCheckoutSessionQueryResultDTO implements Serializable {
      * 当前会话允许的支付方式快照。
      */
     private List<PaymentMethodDTO> paymentMethods;
+    /** 付款人可查看的真实选项，未适配的方式保留名称和禁止提交状态。 */
+    private List<PaymentMethodDTO> paymentOptions;
+
+    /** 本单付款国家展示范围。按方式或卡品牌键给出 ALL 默认值和具体国家例外，空值兼容旧版本。 */
+    private Map<String, Map<String, Boolean>> paymentCountryScopes;
     /**
      * 会话有效期、重试次数和轮询配置。
      */
@@ -185,6 +193,10 @@ public class PaymentCheckoutSessionQueryResultDTO implements Serializable {
          * 商户 Logo 的受控公开地址。
          */
         private String logoUrl;
+        /** 当前币种下商户有效收单能力，仅用于品牌展示，不改变本会话的付款授权。 */
+        private List<String> supportedPaymentMethods = List.of();
+        /** 商户银行卡能力的实际品牌交集，不包含 MID 或渠道配置。 */
+        private List<String> supportedCardBrands = List.of();
     }
 
     /**
@@ -249,7 +261,12 @@ public class PaymentCheckoutSessionQueryResultDTO implements Serializable {
          * 当前支付方式的 3DS 执行模式。
          */
         private String threeDsMode;
+        /** 当前服务端是否有对应的提交协议。浏览器端仍需确认本地组件已准备。 */
+        private boolean serverSubmitAllowed;
+        /** 服务端已接通、组件暂未接通或当前状态不允许提交。 */
+        private String executionStatus;
     }
+
 
     /**
      * 付款页会话行为配置。

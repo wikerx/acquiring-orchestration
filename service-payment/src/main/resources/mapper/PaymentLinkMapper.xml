@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.scott.payment.payment.mapper.PaymentLinkMapper">
+    <select id="search" resultType="com.scott.payment.payment.api.internal.dto.PaymentLinkDTOs$View">
+        <include refid="com.scott.payment.link.query.PaymentLinkQuerySql.search"/>
+    </select>
+    <select id="count" resultType="long">
+        <include refid="com.scott.payment.link.query.PaymentLinkQuerySql.count"/>
+    </select>
+    <select id="summarize" resultType="com.scott.payment.payment.api.internal.dto.PaymentLinkDTOs$Aggregate">
+        <include refid="com.scott.payment.link.query.PaymentLinkQuerySql.summarize"/>
+    </select>
+    <select id="attempts" resultType="com.scott.payment.payment.api.internal.dto.PaymentLinkDTOs$Attempt">
+        <include refid="com.scott.payment.link.query.PaymentLinkQuerySql.attempts"/>
+    </select>
+    <select id="countAttempts" resultType="long">
+        <include refid="com.scott.payment.link.query.PaymentLinkQuerySql.countAttempts"/>
+    </select>
+    <select id="collections" resultType="com.scott.payment.payment.api.internal.dto.PaymentLinkDTOs$Collection">
+        <include refid="com.scott.payment.link.query.PaymentLinkQuerySql.collections"/>
+    </select>
+    <select id="countCollections" resultType="long">
+        <include refid="com.scott.payment.link.query.PaymentLinkQuerySql.countCollections"/>
+    </select>
+    <select id="timeline" resultType="com.scott.payment.payment.api.internal.dto.PaymentLinkDTOs$Event">
+        <include refid="com.scott.payment.link.query.PaymentLinkQuerySql.timeline"/>
+    </select>
+    <select id="countTimeline" resultType="long">
+        <include refid="com.scott.payment.link.query.PaymentLinkQuerySql.countTimeline"/>
+    </select>
+</mapper>

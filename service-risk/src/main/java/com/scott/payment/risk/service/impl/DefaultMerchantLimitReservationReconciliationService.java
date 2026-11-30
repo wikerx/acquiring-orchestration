@@ -1,9 +1,11 @@
 package com.scott.payment.risk.service.impl;
 
+import com.scott.payment.risk.client.payment.PaymentPreparationRecoveryClient;
 import com.scott.payment.risk.config.RiskEvaluationProperties;
 import com.scott.payment.risk.domain.MerchantLimitReservationReconciliationSummary;
 import com.scott.payment.risk.domain.MerchantLimitReservationTransitionSummary;
 import com.scott.payment.risk.domain.PaymentTransactionLookupResult;
+import com.scott.payment.risk.domain.PaymentPreparationReservationScope;
 import com.scott.payment.risk.domain.RedisReservationMarkerState;
 import com.scott.payment.risk.domain.state.MerchantLimitReservationStatus;
 import com.scott.payment.risk.entity.MerchantLimitReservationDO;
@@ -13,10 +15,12 @@ import com.scott.payment.risk.service.MerchantLimitReservationLifecycleCoordinat
 import com.scott.payment.risk.service.MerchantLimitReservationReconciliationService;
 import com.scott.payment.risk.service.MerchantLimitReservationStateService;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
 
 import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -39,6 +43,7 @@ public class DefaultMerchantLimitReservationReconciliationService
     private final RiskPaymentTransactionStatusRepository paymentStatusRepository;
 
     private final RiskEvaluationProperties properties;
+    private final PaymentPreparationRecoveryClient preparationRecovery;
 
     /**
      * 创建累计限额预占对账服务。
@@ -55,11 +60,23 @@ public class DefaultMerchantLimitReservationReconciliationService
             MerchantLimitReservationLifecycleCoordinator coordinator,
             RiskPaymentTransactionStatusRepository paymentStatusRepository,
             RiskEvaluationProperties properties) {
+        this(stateService, counterService, coordinator, paymentStatusRepository, properties, null);
+    }
+
+    @Autowired
+    public DefaultMerchantLimitReservationReconciliationService(
+            MerchantLimitReservationStateService stateService,
+            MerchantLimitReservationCounterService counterService,
+            MerchantLimitReservationLifecycleCoordinator coordinator,
+            RiskPaymentTransactionStatusRepository paymentStatusRepository,
+            RiskEvaluationProperties properties,
+            PaymentPreparationRecoveryClient preparationRecovery) {
         this.stateService = stateService;
         this.counterService = counterService;
         this.coordinator = coordinator;
         this.paymentStatusRepository = paymentStatusRepository;
         this.properties = properties;
+        this.preparationRecovery = preparationRecovery;
     }
 
     /**
@@ -83,7 +100,7 @@ public class DefaultMerchantLimitReservationReconciliationService
         int reserved = 0;
         int cancelled = 0;
         int retained = 0;
-        Map<String, MerchantLimitReservationDO> reservedTransactions =
+        Map<ReconciliationScope, List<MerchantLimitReservationDO>> reservedTransactions =
                 new LinkedHashMap<>();
         for (MerchantLimitReservationDO reservation : stale) {
             MerchantLimitReservationStatus status = statusOf(reservation);
@@ -102,27 +119,35 @@ public class DefaultMerchantLimitReservationReconciliationService
                 if (markerState == RedisReservationMarkerState.PRESENT
                         && stateService.markReserved(reservation)) {
                     reserved++;
-                } else if (markerState == RedisReservationMarkerState.ABSENT) {
-                    cancelled += stateService.cancel(
+                } else if (markerState == RedisReservationMarkerState.ABSENT && releaseAllowed(reservation)) {
+                    MerchantLimitReservationTransitionSummary summary = stateService.cancel(
                             List.of(reservation),
-                            "stale preparing reservation marker absent").applied();
+                            "stale preparing reservation marker absent");
+                    cancelled += summary.applied();
+                    if (summary.conflicted() > 0) {
+                        retained++;
+                        stateService.deferReconciliation(reservation, actualNow);
+                    }
                 } else {
                     retained++;
+                    stateService.deferReconciliation(reservation, actualNow);
                 }
             } else if (status == MerchantLimitReservationStatus.RESERVED
                     && StringUtils.hasText(reservation.getTransactionId())) {
-                reservedTransactions.putIfAbsent(
-                        reservation.getTransactionId(),
-                        reservation);
+                PaymentPreparationReservationScope scope = PaymentPreparationReservationScope.isProtected(reservation)
+                        ? PaymentPreparationReservationScope.from(reservation) : null;
+                reservedTransactions.computeIfAbsent(new ReconciliationScope(reservation.getTransactionId(), scope),
+                        key -> new ArrayList<>()).add(reservation);
             }
         }
         int confirmed = 0;
-        for (MerchantLimitReservationDO reservation : reservedTransactions.values()) {
-            PaymentTransactionLookupResult lookup =
-                    paymentStatusRepository.findStatus(
-                            reservation.getTransactionId(),
-                            reservation.getPeriodBeginTime(),
-                            reservation.getPeriodEndTime());
+        for (var group : reservedTransactions.entrySet()) {
+            List<MerchantLimitReservationDO> reservations = group.getValue();
+            MerchantLimitReservationDO reservation = reservations.get(0);
+            LocalDateTime protectedTime = reservation.getPaymentTransactionDateTime();
+            PaymentTransactionLookupResult lookup = paymentStatusRepository.findStatus(reservation.getTransactionId(),
+                    protectedTime == null ? reservation.getPeriodBeginTime() : protectedTime,
+                    protectedTime == null ? reservation.getPeriodEndTime() : protectedTime.plusNanos(1_000_000));
             if (lookup.availability()
                     == PaymentTransactionLookupResult.Availability.FOUND) {
                 MerchantLimitReservationTransitionSummary summary =
@@ -136,25 +161,47 @@ public class DefaultMerchantLimitReservationReconciliationService
                         * isStatus(lookup.paymentStatus(), "FAILED");
                 if (!isTerminalPaymentStatus(lookup.paymentStatus())) {
                     retained++;
+                    reservations.forEach(row -> stateService.deferReconciliation(row, actualNow));
                     log.warn("商户累计限额对账保留处理中状态, event: RISK_MERCHANT_LIMIT_RECONCILE_RETAINED, transactionId: {}, paymentStatus: {}, reason: paymentNonTerminal",
                             reservation.getTransactionId(), lookup.paymentStatus());
+                } else if (summary.conflicted() > 0) {
+                    retained++;
+                    reservations.forEach(row -> stateService.deferReconciliation(row, actualNow));
                 }
             } else if (lookup.availability()
                     == PaymentTransactionLookupResult.Availability.ABSENT
                     && reservation.getCreateTime() != null
                     && reservation.getCreateTime().isBefore(actualNow.minusSeconds(
-                    Math.max(1L, properties.getReservationPaymentAbsenceGraceSeconds())))) {
-                cancelled += coordinator.cancel(
+                    Math.max(1L, properties.getReservationPaymentAbsenceGraceSeconds())))
+                    && releaseAllowed(reservation)) {
+                PaymentPreparationReservationScope scope = group.getKey().preparation();
+                MerchantLimitReservationTransitionSummary summary = coordinator.cancelCompensation(
                         reservation.getTransactionId(),
-                        "payment record absent after grace period").applied();
+                        scope,
+                        scope != null ? "exact preparation ownership ended"
+                                : "payment record absent after grace period");
+                cancelled += summary.applied();
+                if (summary.conflicted() > 0) {
+                    retained++;
+                    reservations.forEach(row -> stateService.deferReconciliation(row, actualNow));
+                }
             } else {
                 retained++;
+                reservations.forEach(row -> stateService.deferReconciliation(row, actualNow));
                 log.warn("商户累计限额对账保留处理中状态, event: RISK_MERCHANT_LIMIT_RECONCILE_RETAINED, transactionId: {}, reason: paymentUnknownOrWithinGrace",
                         reservation.getTransactionId());
             }
         }
         return new MerchantLimitReservationReconciliationSummary(
                 reserved, confirmed, cancelled, retained);
+    }
+
+    private boolean releaseAllowed(MerchantLimitReservationDO reservation) {
+        return !PaymentPreparationReservationScope.isProtected(reservation)
+                || preparationRecovery != null && preparationRecovery.authorizesRelease(reservation);
+    }
+
+    private record ReconciliationScope(String transactionId, PaymentPreparationReservationScope preparation) {
     }
 
     /**

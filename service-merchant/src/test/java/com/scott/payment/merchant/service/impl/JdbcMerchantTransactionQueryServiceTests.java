@@ -6,7 +6,6 @@ import com.scott.payment.component.core.openapi.result.OpenApiResultCode;
 import com.scott.payment.component.db.sharding.TransactionLogicalReadExecutor;
 import com.scott.payment.component.db.sharding.TransactionShardingProperties;
 import com.scott.payment.merchant.dto.transaction.MerchantTransactionDTOs.TransactionOperationResponse;
-import com.scott.payment.merchant.dto.transaction.MerchantTransactionDTOs.TransactionOperationSearchResponse;
 import com.scott.payment.merchant.dto.transaction.MerchantTransactionDTOs.TransactionOperationSummaryResponse;
 import com.scott.payment.merchant.dto.transaction.MerchantTransactionDTOs.TransactionOrderResponse;
 import com.scott.payment.merchant.dto.transaction.MerchantTransactionDTOs.TransactionPageQuery;
@@ -16,12 +15,15 @@ import org.springframework.jdbc.core.RowMapper;
 import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.context.i18n.LocaleContextHolder;
 
 import java.math.BigDecimal;
 import java.sql.ResultSet;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -39,6 +41,45 @@ import static org.mockito.Mockito.when;
  * 验证商户交易查询、导出分页和展示富化始终绑定可信商户身份
  */
 class JdbcMerchantTransactionQueryServiceTests {
+
+    @Test
+    void knownRefundRejectionShouldNotBeDescribedAsIssuerDecline() {
+        Locale previousLocale = LocaleContextHolder.getLocale();
+        try {
+            LocaleContextHolder.setLocale(Locale.ENGLISH);
+            String fallback = "Existing merchant projection";
+            assertThat(JdbcMerchantTransactionQueryService.resolveConsoleRefundMessage(
+                    "REFUND", "FAILED", "ORDER_NOT_REFUNDABLE", fallback))
+                    .contains("channel does not support a refund", "platform support")
+                    .doesNotContain("issuer", "ORDER_NOT_REFUNDABLE");
+            for (String status : List.of("SUCCESS", "PROCESSING", "PENDING")) {
+                assertThat(JdbcMerchantTransactionQueryService.resolveConsoleRefundMessage(
+                        "REFUND", status, "ORDER_NOT_REFUNDABLE", fallback)).isEqualTo(fallback);
+            }
+            assertThat(JdbcMerchantTransactionQueryService.resolveConsoleRefundMessage(
+                    "CAPTURE", "FAILED", "ORDER_NOT_REFUNDABLE", fallback)).isEqualTo(fallback);
+            assertThat(JdbcMerchantTransactionQueryService.resolveConsoleRefundMessage(
+                    "REFUND", "FAILED", "UNKNOWN_CONFLICT", fallback)).isEqualTo(fallback);
+            assertThat(JdbcMerchantTransactionQueryService.resolveConsoleRefundMessage(
+                    "REFUND", "FAILED", "INSUFFICIENT_FUNDS", fallback))
+                    .contains("refund due to insufficient funds").doesNotContain("issuer");
+            assertThat(JdbcMerchantTransactionQueryService.resolveConsoleRefundMessage(
+                    "REFUND", "FAILED", "REFUND_NOT_FOUND", fallback))
+                    .contains("could not find this refund").doesNotContain("issuer");
+            LocaleContextHolder.setLocale(Locale.SIMPLIFIED_CHINESE);
+            assertThat(JdbcMerchantTransactionQueryService.resolveConsoleRefundMessage(
+                    "REFUND", "FAILED", "ORDER_NOT_REFUNDABLE", fallback))
+                    .isEqualTo("当前渠道不支持这笔交易的退款，请联系平台协助处理。");
+            assertThat(JdbcMerchantTransactionQueryService.resolveConsoleRefundMessage(
+                    "REFUND", "FAILED", "INSUFFICIENT_FUNDS", fallback))
+                    .contains("资金不足", "本次退款");
+            assertThat(JdbcMerchantTransactionQueryService.resolveConsoleRefundMessage(
+                    "REFUND", "FAILED", "REFUND_NOT_FOUND", fallback))
+                    .isEqualTo("渠道未查到这笔退款，本次退款已失败。");
+        } finally {
+            LocaleContextHolder.setLocale(previousLocale);
+        }
+    }
 
     /**
      * F 类描述故障来源而非交易终态，商户筛选不得据此将 PROCESSING/PENDING 误判为 FAILED。
@@ -173,9 +214,10 @@ class JdbcMerchantTransactionQueryServiceTests {
         query.setBeginTime(LocalDateTime.of(2026, 4, 1, 0, 0));
         query.setEndTime(LocalDateTime.of(2099, 12, 31, 23, 59, 59));
 
-        LocalDateTime beforeQuery = LocalDateTime.now();
+        ZoneId storageZone = ZoneId.of("Asia/Shanghai");
+        LocalDateTime beforeQuery = LocalDateTime.now(storageZone);
         service.pageOrders(query);
-        LocalDateTime afterQuery = LocalDateTime.now();
+        LocalDateTime afterQuery = LocalDateTime.now(storageZone);
 
         assertThat(query.getBeginTime()).isEqualTo(LocalDateTime.of(2026, 7, 1, 0, 0));
         assertThat(query.getEndTime()).isBetween(beforeQuery, afterQuery);
@@ -273,6 +315,30 @@ class JdbcMerchantTransactionQueryServiceTests {
 
     @Test
     @SuppressWarnings("unchecked")
+    void summaryShouldUseMerchantPredicateWithoutRequestingPageOrCount() {
+        NamedParameterJdbcTemplate jdbcTemplate = mock(NamedParameterJdbcTemplate.class);
+        JdbcMerchantTransactionQueryService service = new JdbcMerchantTransactionQueryService(jdbcTemplate);
+        TransactionPageQuery query = new TransactionPageQuery();
+        query.setMerchantId("merchant-a");
+        query.setBeginTime(LocalDateTime.of(2026, 7, 1, 0, 0));
+        query.setEndTime(LocalDateTime.of(2026, 7, 31, 23, 59));
+        query.setPageNo(3);
+
+        assertThat(service.summarizeOperations(query).getTotalCount()).isZero();
+
+        ArgumentCaptor<String> sql = ArgumentCaptor.forClass(String.class);
+        ArgumentCaptor<MapSqlParameterSource> params = ArgumentCaptor.forClass(MapSqlParameterSource.class);
+        verify(jdbcTemplate, org.mockito.Mockito.times(2)).query(
+                sql.capture(), params.capture(), any(RowMapper.class));
+        assertThat(sql.getAllValues()).allSatisfy(statement ->
+                assertThat(statement).contains("o.merchant_id = :merchantId", "GROUP BY").doesNotContain("LIMIT"));
+        assertThat(params.getAllValues()).allSatisfy(values ->
+                assertThat(values.getValue("merchantId")).isEqualTo("merchant-a"));
+        verify(jdbcTemplate, never()).queryForObject(anyString(), any(MapSqlParameterSource.class), eq(Long.class));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
     void operationPageShouldLoadLifecycleOrdersOnceWithMerchantAndRegisteredNodeRange() {
         NamedParameterJdbcTemplate jdbcTemplate = mock(NamedParameterJdbcTemplate.class);
         LocalDateTime actionTime = LocalDateTime.of(2026, 7, 21, 19, 53, 50);
@@ -311,18 +377,19 @@ class JdbcMerchantTransactionQueryServiceTests {
         query.setBeginTime(LocalDateTime.of(2026, 7, 1, 0, 0));
         query.setEndTime(LocalDateTime.of(2026, 7, 31, 23, 59));
 
-        TransactionOperationSearchResponse response = service.searchOperations(query);
+        var response = service.pageOperations(query);
 
-        assertThat(response.getPage().getRecords())
+        assertThat(response.getRecords())
                 .extracting(TransactionOperationResponse::getRootTransactionDateTime)
                 .containsExactly(rootTime, rootTime.plusSeconds(1));
-        assertThat(response.getPage().getRecords())
+        assertThat(response.getRecords())
                 .extracting(TransactionOperationResponse::getAccessType)
                 .containsExactly("HOSTED_CHECKOUT", "DIRECT_API");
         ArgumentCaptor<String> sqlCaptor = ArgumentCaptor.forClass(String.class);
         ArgumentCaptor<MapSqlParameterSource> paramsCaptor = ArgumentCaptor.forClass(MapSqlParameterSource.class);
         verify(jdbcTemplate, atLeast(2)).query(
                 sqlCaptor.capture(), paramsCaptor.capture(), any(RowMapper.class));
+        assertThat(sqlCaptor.getAllValues()).noneMatch(sql -> sql.contains("GROUP BY"));
         List<Integer> lifecycleIndexes = new java.util.ArrayList<>();
         for (int index = 0; index < sqlCaptor.getAllValues().size(); index++) {
             String sql = sqlCaptor.getAllValues().get(index);
@@ -389,6 +456,31 @@ class JdbcMerchantTransactionQueryServiceTests {
                 .isEqualTo("The transaction was declined by the issuer bank. Check the original order, "
                         + "then ask the payer to contact their bank or use another payment method when applicable.")
                 .doesNotContain("MPGS", "05", "REF-1");
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void operationMapperShouldExplainUnsupportedRefundWithoutChangingResultCode() throws Exception {
+        Locale previousLocale = LocaleContextHolder.getLocale();
+        try {
+            LocaleContextHolder.setLocale(Locale.SIMPLIFIED_CHINESE);
+            JdbcMerchantTransactionQueryService service = new JdbcMerchantTransactionQueryService(
+                    mock(NamedParameterJdbcTemplate.class));
+            ResultSet resultSet = mock(ResultSet.class);
+            when(resultSet.getString("transaction_type")).thenReturn("REFUND");
+            when(resultSet.getString("transaction_status")).thenReturn("FAILED");
+            when(resultSet.getString("process_stage")).thenReturn("FINISHED");
+            when(resultSet.getString("fail_reason_code")).thenReturn("CHANNEL_DECLINED");
+            when(resultSet.getString("channel_response_code")).thenReturn("ORDER_NOT_REFUNDABLE");
+            RowMapper<TransactionOperationResponse> mapper =
+                    (RowMapper<TransactionOperationResponse>) ReflectionTestUtils.invokeMethod(service, "operationMapper");
+            TransactionOperationResponse row = mapper.mapRow(resultSet, 0);
+            assertThat(row.getMerchantResponseCode()).isEqualTo(OpenApiResultCode.CHANNEL_RETURNED_ERROR.getCode());
+            assertThat(row.getMerchantResponseMessage()).isEqualTo("当前渠道不支持这笔交易的退款，请联系平台协助处理。")
+                    .doesNotContain("ORDER_NOT_REFUNDABLE", "issuer");
+        } finally {
+            LocaleContextHolder.setLocale(previousLocale);
+        }
     }
 
     @Test

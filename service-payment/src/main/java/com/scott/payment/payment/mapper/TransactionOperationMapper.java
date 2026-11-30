@@ -163,6 +163,52 @@ public interface TransactionOperationMapper extends BaseMapper<TransactionOperat
             @Param("beginTime") LocalDateTime beginTime,
             @Param("endTimeExclusive") LocalDateTime endTimeExclusive);
 
+    /** Checkout 锚点仅提供原生命周期与起始分片，仍以渠道订单和交易号精确匹配。 */
+    @Select("""
+            SELECT
+            """ + OPERATION_SELECT_COLUMNS + """
+            FROM transaction_operation
+            WHERE channel_code = #{channelCode}
+              AND channel_order_no = #{channelOrderNo}
+              AND channel_transaction_id = #{channelTransactionId}
+              AND operation_id = #{operationId}
+              AND transaction_date_time >= #{beginTime}
+              AND transaction_date_time < #{endTimeExclusive}
+              AND deleted = 0
+            LIMIT 2
+            """)
+    List<TransactionOperationDO> selectByChannelTransactionInLifecycle(
+            @Param("channelCode") String channelCode,
+            @Param("channelOrderNo") String channelOrderNo,
+            @Param("channelTransactionId") String channelTransactionId,
+            @Param("operationId") String operationId,
+            @Param("beginTime") LocalDateTime beginTime,
+            @Param("endTimeExclusive") LocalDateTime endTimeExclusive);
+
+    /** 在已核对的原动作与生命周期中定位 Scott 退款。 */
+    @Select("""
+            SELECT
+            """ + OPERATION_SELECT_COLUMNS + """
+            FROM transaction_operation
+            WHERE operation_id = #{operationId}
+              AND source_transaction_id = #{sourceTransactionId}
+              AND channel_code = 'SCOTT_CHANNEL_A'
+              AND transaction_type = 'REFUND'
+              AND (channel_transaction_id = #{refundId} OR transaction_id = #{refundReference}
+                   OR merchant_operation_no = #{refundReference} OR merchant_order_id = #{refundReference})
+              AND transaction_date_time >= #{beginTime}
+              AND transaction_date_time < #{endTimeExclusive}
+              AND deleted = 0
+            LIMIT 2
+            """)
+    List<TransactionOperationDO> selectScottRefundCallbackCandidates(
+            @Param("operationId") String operationId,
+            @Param("sourceTransactionId") String sourceTransactionId,
+            @Param("beginTime") LocalDateTime beginTime,
+            @Param("endTimeExclusive") LocalDateTime endTimeExclusive,
+            @Param("refundId") String refundId,
+            @Param("refundReference") String refundReference);
+
     /**
      * 使用分片时间和版本 CAS 将非终态动作推进到目标终态。
      *
@@ -326,7 +372,8 @@ public interface TransactionOperationMapper extends BaseMapper<TransactionOperat
               AND o.transaction_date_time &gt;= #{beginTime}
               AND o.transaction_date_time &lt; #{endTimeExclusive}
               AND o.channel_match_status = 'PENDING'
-              AND o.transaction_status NOT IN ('SUCCESS', 'FAILED')
+              AND (o.transaction_status NOT IN ('SUCCESS', 'FAILED')
+                   OR o.channel_code = 'SCOTT_CHANNEL_A')
               AND o.channel_code IS NOT NULL
               AND COALESCE(o.create_time, o.operation_time, o.transaction_date_time)
                     &lt;= DATE_SUB(#{now}, INTERVAL 5 MINUTE)
@@ -344,6 +391,31 @@ public interface TransactionOperationMapper extends BaseMapper<TransactionOperat
             @Param("endTimeExclusive") LocalDateTime endTimeExclusive,
             @Param("now") LocalDateTime now,
             @Param("limit") int limit);
+
+    /**
+     * 将与回调结果冲突的终态动作重新加入勾兑。以写入时的状态为准，兼容回调先读取到非终态的情况。
+     *
+     * @return 影响行数；已在勾兑或待复核的动作不会重复入队
+     */
+    @Update("""
+            UPDATE transaction_operation
+            SET channel_match_status = 'PENDING',
+                next_channel_match_time = #{now},
+                version = version + 1,
+                update_time = #{now}
+            WHERE id = #{id}
+              AND transaction_date_time = #{transactionDateTime}
+              AND channel_code = #{channelCode}
+              AND transaction_status IN ('SUCCESS', 'FAILED')
+              AND transaction_status <> #{callbackStatus}
+              AND channel_match_status IN ('NOT_REQUIRED', 'MATCHED')
+              AND deleted = 0
+            """)
+    int enqueueTerminalCallbackMatch(@Param("id") Long id,
+                                     @Param("transactionDateTime") LocalDateTime transactionDateTime,
+                                     @Param("channelCode") String channelCode,
+                                     @Param("callbackStatus") String callbackStatus,
+                                     @Param("now") LocalDateTime now);
 
     /**
      * 使用分片时间和版本 CAS 标记渠道勾兑结果。

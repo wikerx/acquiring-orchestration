@@ -1,6 +1,7 @@
 package com.scott.payment.admin.service.impl;
 
 import com.baomidou.dynamic.datasource.annotation.DS;
+import com.scott.payment.capability.governance.MerchantPaymentFeeChangedEvent;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
@@ -44,13 +45,14 @@ import com.scott.payment.component.db.auth.entity.BaseMerchantInfoDO;
 import com.scott.payment.component.db.auth.mapper.BaseMerchantInfoMapper;
 import com.scott.payment.component.db.cache.service.ManagedCacheInvalidationCoordinator;
 import com.scott.payment.component.db.constant.DataSourceName;
+import com.scott.payment.finance.fee.model.DisputeEventFee;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.StringUtils;
 
 import java.math.BigDecimal;
 import java.math.MathContext;
-import java.math.RoundingMode;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -131,6 +133,7 @@ public class AdminFeeServiceImpl implements AdminFeeService {
     private final AdminSettlementRateResolver settlementRateResolver;
     private final AdminMerchantSettlementCurrencyService merchantSettlementCurrencyService;
     private final ManagedCacheInvalidationCoordinator cacheInvalidationCoordinator;
+    private final ApplicationEventPublisher approvalEvents;
 
     /**
      * 构造费用配置服务。
@@ -145,7 +148,8 @@ public class AdminFeeServiceImpl implements AdminFeeService {
                                AdminFeeSimulationCalculator simulationCalculator,
                                AdminSettlementRateResolver settlementRateResolver,
                                AdminMerchantSettlementCurrencyService merchantSettlementCurrencyService,
-                               ManagedCacheInvalidationCoordinator cacheInvalidationCoordinator) {
+                               ManagedCacheInvalidationCoordinator cacheInvalidationCoordinator,
+                               ApplicationEventPublisher approvalEvents) {
         this.planMapper = planMapper;
         this.versionMapper = versionMapper;
         this.ruleMapper = ruleMapper;
@@ -157,6 +161,7 @@ public class AdminFeeServiceImpl implements AdminFeeService {
         this.settlementRateResolver = settlementRateResolver;
         this.merchantSettlementCurrencyService = merchantSettlementCurrencyService;
         this.cacheInvalidationCoordinator = cacheInvalidationCoordinator;
+        this.approvalEvents = approvalEvents;
     }
 
     /**
@@ -555,11 +560,48 @@ public class AdminFeeServiceImpl implements AdminFeeService {
                                                 String comment,
                                                 Long reviewerId,
                                                 String reviewerName) {
-        FeePlanVersionDO version = requireLockedVersion(versionId);
+        FeePlanVersionDO pointer = versionMapper.selectById(versionId);
+        if (pointer == null || !Long.valueOf(NOT_DELETED).equals(pointer.getDeleted())) {
+            throw notFound("费用版本不存在");
+        }
+        requirePendingReview(pointer);
+        requireDifferentReviewer(pointer, reviewerId, reviewerName);
+        FeePlanDO planPointer = requirePlan(pointer.getPlanId(), null);
+        boolean merchantPlan = MERCHANT.equals(planPointer.getPlanType());
+        FeePlanDO plan;
+        FeePlanVersionDO version;
+        FeePlanVersionDO current;
+        if (merchantPlan) {
+            requireMerchantForUpdate(planPointer.getMerchantId());
+            plan = requireLockedPlan(planPointer.getId(), MERCHANT);
+            if (!Objects.equals(plan.getMerchantId(), planPointer.getMerchantId())) {
+                throw conflict("费用方案归属已变化，请刷新");
+            }
+            Long currentId = plan.getCurrentVersionId();
+            if (Objects.equals(currentId, versionId)) {
+                throw conflict("待复核费用版本与当前生效版本相同");
+            }
+            if (currentId != null && currentId < versionId) {
+                current = requireLockedVersion(currentId);
+                version = requireLockedVersion(versionId);
+            } else {
+                version = requireLockedVersion(versionId);
+                current = currentId == null ? null : requireLockedVersion(currentId);
+            }
+        } else {
+            // 模板不参与 Payment 的商户准入保护，继续使用和既有模板提交一致的顺序。
+            version = requireLockedVersion(versionId);
+            plan = requireLockedPlan(version.getPlanId(), TEMPLATE);
+            Long currentId = plan.getCurrentVersionId();
+            current = currentId == null ? null : requireVersion(currentId);
+        }
+        if (!Objects.equals(plan.getId(), version.getPlanId())
+                || current != null && !Objects.equals(plan.getId(), current.getPlanId())) {
+            throw conflict("费用版本归属已变化，请刷新");
+        }
         requirePendingReview(version);
         requireDifferentReviewer(version, reviewerId, reviewerName);
-        FeePlanDO plan = requireLockedPlan(version.getPlanId(), null);
-        if (MERCHANT.equals(plan.getPlanType())) {
+        if (merchantPlan) {
             cacheInvalidationCoordinator.prepare(
                     PaymentCacheNames.MERCHANT_ACTIVE_FEE,
                     plan.getMerchantId()
@@ -572,8 +614,7 @@ public class AdminFeeServiceImpl implements AdminFeeService {
         LocalDateTime now = LocalDateTime.now();
         boolean firstActivation = plan.getCurrentVersionId() == null;
 
-        if (plan.getCurrentVersionId() != null) {
-            FeePlanVersionDO current = requireVersion(plan.getCurrentVersionId());
+        if (current != null) {
             current.setVersionStatus(SUPERSEDED);
             current.setSupersededTime(now);
             current.setUpdateTime(now);
@@ -597,6 +638,9 @@ public class AdminFeeServiceImpl implements AdminFeeService {
             plan.setStatus("ENABLED");
         }
         touchPlan(plan, reviewerName);
+        if (merchantPlan) {
+            approvalEvents.publishEvent(new MerchantPaymentFeeChangedEvent(plan.getMerchantId(), version.getId(), now));
+        }
         return getPlanDetail(plan);
     }
 
@@ -636,6 +680,10 @@ public class AdminFeeServiceImpl implements AdminFeeService {
     public FeeSimulationResponse simulate(FeeSimulationRequest request,
                                           Long operatorId,
                                           String operatorName) {
+        String feeCategory = upper(request.getFeeCategory());
+        if (DisputeEventFee.isCategory(feeCategory)) {
+            throw invalid("拒付预警事件费用不参与交易费用试算");
+        }
         FeePlanDO plan = planMapper.selectOne(Wrappers.<FeePlanDO>lambdaQuery()
                 .eq(FeePlanDO::getPlanType, MERCHANT)
                 .eq(FeePlanDO::getMerchantId, request.getMerchantId().trim())
@@ -649,7 +697,6 @@ public class AdminFeeServiceImpl implements AdminFeeService {
         if (!ACTIVE.equals(version.getVersionStatus())) {
             throw conflict("商户当前费率版本未生效");
         }
-        String feeCategory = upper(request.getFeeCategory());
         List<String> selectedRiskServiceTypes = selectedRiskServiceTypes(request, feeCategory);
         ResolvedSettlementRate resolvedRate = settlementRateResolver.resolve(
                 request.getLabelCurrency(), LocalDateTime.now());
@@ -1090,7 +1137,8 @@ public class AdminFeeServiceImpl implements AdminFeeService {
      * 将金额按受控精度转换为展示文本。
      */
     private String decimalText(BigDecimal value) {
-        return zero(value).setScale(2, RoundingMode.HALF_UP).toPlainString();
+        BigDecimal decimal = zero(value).stripTrailingZeros();
+        return decimal.setScale(Math.max(2, decimal.scale())).toPlainString();
     }
 
     /**
@@ -1505,12 +1553,15 @@ public class AdminFeeServiceImpl implements AdminFeeService {
             throw invalid("费用规则不能为空");
         }
         String category = upper(rule.getFeeCategory());
-        if (!Set.of("TRANSACTION_FEE", "REFUND_FEE", RISK_FEE,
+        boolean disputeEventFee = DisputeEventFee.isCategory(category);
+        if (!disputeEventFee && !Set.of("TRANSACTION_FEE", "REFUND_FEE", RISK_FEE,
                 DISPUTE_FEE, SETTLEMENT_PROCESSING_FEE, SETTLEMENT_FX_FEE).contains(category)) {
             throw invalid("不支持的费用分类");
         }
         rule.setFeeCategory(category);
-        if (SETTLEMENT_FX_FEE.equals(category)) {
+        if (disputeEventFee) {
+            normalizeDisputeEventRule(rule);
+        } else if (SETTLEMENT_FX_FEE.equals(category)) {
             normalizeSettlementFxRule(rule);
         } else if (!StringUtils.hasText(rule.getTransactionType())
                 || !StringUtils.hasText(rule.getPaymentType())) {
@@ -1533,7 +1584,7 @@ public class AdminFeeServiceImpl implements AdminFeeService {
             rule.setTiers(new ArrayList<>());
             return;
         }
-        if (SETTLEMENT_FX_FEE.equals(category)) {
+        if (disputeEventFee || SETTLEMENT_FX_FEE.equals(category)) {
             return;
         }
         String mode = upper(rule.getFeeMode());
@@ -1550,6 +1601,28 @@ public class AdminFeeServiceImpl implements AdminFeeService {
         }
         rule.setTierMetric(metric);
         validateTiers(rule.getTiers(), metric);
+    }
+
+    /**
+     * 预警事件费每种只保存一个固定 USD 金额，交易维度使用不参与匹配的占位值。
+     */
+    private void normalizeDisputeEventRule(FeeRuleRequest rule) {
+        BigDecimal amount = rule.getFixedAmountUsd();
+        if (amount == null || amount.signum() <= 0 || amount.stripTrailingZeros().scale() > 8
+                || amount.precision() - amount.scale() > 16) {
+            throw invalid("预警事件固定费用须大于零，最多支持 16 位整数和 8 位小数");
+        }
+        if (!"STANDARD".equals(upper(rule.getFeeMode()))) {
+            throw invalid("预警事件费用仅支持固定金额");
+        }
+        rule.setRuleName(rule.getFeeCategory());
+        rule.setPercentageRate(BigDecimal.ZERO);
+        rule.setMinimumAmountUsd(null);
+        rule.setMaximumAmountUsd(null);
+        rule.setFeeMode("STANDARD");
+        rule.setTierMetric(null);
+        rule.setTierPeriod(null);
+        rule.setTiers(new ArrayList<>());
     }
 
     /**
@@ -1581,7 +1654,7 @@ public class AdminFeeServiceImpl implements AdminFeeService {
     private String normalizeRiskRule(FeeRuleRequest rule, String category) {
         if (!RISK_FEE.equals(category)) {
             rule.setRiskServiceType(NONE);
-            rule.setChargeTrigger(NOT_APPLICABLE);
+            rule.setChargeTrigger(DisputeEventFee.isCategory(category) ? "NO_CHARGE" : NOT_APPLICABLE);
             return NONE;
         }
         String riskServiceType = upper(rule.getRiskServiceType());
@@ -1637,6 +1710,11 @@ public class AdminFeeServiceImpl implements AdminFeeService {
                 throw invalid("费用规则不能为空");
             }
             String ruleGroupCode = generateCode("FRG");
+            if (DisputeEventFee.isCategory(request.getFeeCategory())) {
+                expanded.add(copyAtomicRule(request, NONE, NONE, ALL, ruleGroupCode));
+                validateExpandedRuleLimit(expanded);
+                continue;
+            }
             if (SETTLEMENT_FX_FEE.equals(upper(request.getFeeCategory()))) {
                 for (String transactionType : transactionTypes(request)) {
                     FeeRuleRequest settlementFxRule = copyAtomicRule(
@@ -2520,6 +2598,16 @@ public class AdminFeeServiceImpl implements AdminFeeService {
             throw notFound("商户不存在");
         }
         return merchant;
+    }
+
+    /** 先锁商户再锁费率计划，保持与真实支付准入保护一致的顺序。 */
+    private void requireMerchantForUpdate(String merchantId) {
+        if (merchantInfoMapper.selectOne(Wrappers.<BaseMerchantInfoDO>lambdaQuery()
+                .eq(BaseMerchantInfoDO::getMerchantId, merchantId)
+                .eq(BaseMerchantInfoDO::getDeleted, 0)
+                .last("LIMIT 1 FOR UPDATE")) == null) {
+            throw notFound("商户不存在");
+        }
     }
 
     /**

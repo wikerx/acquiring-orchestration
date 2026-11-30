@@ -21,6 +21,7 @@ public final class MerchantDataExportTaskClientDTOs {
      */
     @Data
     public static class CreateRequest implements Serializable {
+        private PaymentLinkQuery paymentLinkQuery;
         private static final long serialVersionUID = 1L;
         private String requestId;
         private String taskType;
@@ -92,6 +93,8 @@ public final class MerchantDataExportTaskClientDTOs {
         private static final long serialVersionUID = 1L;
         private String settlementBatchNo;
         private String batchType;
+        /** 保证金批次入口使用 RESERVE 限定查询及导出范围。 */
+        private String batchDomain;
         private String batchStatus;
         private LocalDate beginBusinessDate;
         private LocalDate endBusinessDate;
@@ -104,6 +107,8 @@ public final class MerchantDataExportTaskClientDTOs {
     public static class MerchantSettlementSummaryQuery implements Serializable {
         private static final long serialVersionUID = 1L;
         private String settlementBatchNo;
+        /** 由商户服务根据入口权限冻结的批次域。 */
+        private String batchDomain;
     }
 
     /**
@@ -199,4 +204,21 @@ public final class MerchantDataExportTaskClientDTOs {
         private String clientIp;
         private String operatorName;
     }
+    /** 支付链接导出冻结条件，不含分页和操作者数据范围。 */
+    @Data
+    public static class PaymentLinkQuery implements Serializable {
+        private static final long serialVersionUID = 1L;
+        private String merchantId;
+        private String linkId;
+        private String merchantOrderNo;
+        /** 兼容识别旧冻结任务，执行时拒绝旧模糊查询，不能放大范围。 */
+        @Deprecated private String keyword;
+        private String status;
+        private String currency;
+        private String channelCode;
+        private LocalDateTime createTimeFrom;
+        private LocalDateTime createTimeTo;
+    }
+
+
 }

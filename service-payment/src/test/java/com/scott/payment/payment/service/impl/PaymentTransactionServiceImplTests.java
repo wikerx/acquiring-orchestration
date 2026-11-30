@@ -39,9 +39,12 @@ import com.scott.payment.payment.service.PaymentChannelInvokeService;
 import com.scott.payment.payment.service.PaymentChannelRouteService;
 import com.scott.payment.payment.service.PaymentExchangeRateService;
 import com.scott.payment.payment.service.PaymentRiskInvokeService;
+import com.scott.payment.payment.service.PaymentTransactionPreparationService;
 import com.scott.payment.payment.service.TransactionEventOutboxService;
 import com.scott.payment.payment.service.TransactionIdempotencyService;
 import com.scott.payment.payment.service.TransactionRecordService;
+import com.scott.payment.payment.service.capability.OpenApiAdmissionAttemptRecorder;
+import com.scott.payment.payment.service.capability.PaymentAdmissionRejectedException;
 import com.scott.payment.payment.service.dto.PaymentPreparedChannelRequestDTO;
 import com.scott.payment.payment.service.dto.PaymentRiskDecisionDTO;
 import com.scott.payment.payment.service.dto.PaymentChannelInvokeResultDTO;
@@ -52,6 +55,10 @@ import com.scott.payment.payment.service.dto.TransactionFollowUpRecordDTO;
 import com.scott.payment.payment.service.impl.DefaultPaymentChannelInvokeService.PaymentChannelInvokeException;
 import lombok.extern.slf4j.Slf4j;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullSource;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.util.StringUtils;
 
 import java.math.BigDecimal;
@@ -67,7 +74,9 @@ import java.util.function.Supplier;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /**
@@ -75,6 +84,80 @@ import static org.mockito.Mockito.when;
  */
 @Slf4j
 class PaymentTransactionServiceImplTests {
+
+    @Test
+    void busyOriginalActionOnlyReplaysTheSameFingerprintAndRetainsItsOriginalPartition() {
+        String actionKey = "200001:AUTH202607120001:PAYMENT";
+        var channel = mock(PaymentChannelInvokeService.class);
+        var risk = mock(PaymentRiskInvokeService.class);
+        var recorder = mock(OpenApiAdmissionAttemptRecorder.class);
+        var idempotency = new InMemoryTransactionIdempotencyService();
+        var outbox = new CapturingTransactionEventOutboxService();
+        var records = new CapturingTransactionRecordService();
+        var preparation = new DefaultPaymentTransactionPreparationService(isoDictionaryService(), risk,
+                routeService(), exchangeRateService(), idempotency, outbox, records);
+        var service = new PaymentTransactionServiceImpl(isoDictionaryService(), risk, routeService(),
+                channel, preparation, null, exchangeRateService(), idempotency, outbox, records,
+                new DefaultTransactionStateMachineService(), new DefaultChannelTransactionStatusResolver(),
+                mock(DistributedLockService.class));
+        service.setOpenApiAdmissionAttemptRecorder(recorder);
+
+        var originalTime = LocalDateTime.of(2026, 9, 30, 23, 59);
+        var existing = new TransactionIdempotencyDO();
+        existing.setIdempotencyKey(actionKey);
+        existing.setTransactionId("existing-order");
+        existing.setOperationId("existing-operation");
+        existing.setTransactionStatus("PROCESSING");
+        existing.setTransactionDateTime(originalTime);
+        var original = baseCommand();
+        preparation.recoverExistingInitialTransaction(original, "PAYMENT", existing);
+        existing.setRequestFingerprint(original.getRequestFingerprint());
+        when(recorder.findCommittedAction(actionKey)).thenReturn(Optional.of(existing));
+
+        var replay = service.preparePayment(baseCommand());
+
+        assertThat(replay.getResultDTO().getTransactionId()).isEqualTo("existing-order");
+        assertThat(replay.getCommittedTransactionDateTime()).isEqualTo(originalTime);
+        var different = baseCommand();
+        different.setAmount(different.getAmount().add(BigDecimal.ONE));
+        assertThatThrownBy(() -> service.preparePayment(different)).isInstanceOfSatisfying(
+                ServiceException.class,
+                failure -> assertThat(failure.getCode()).isEqualTo(ApiResultEnum.IDEMPOTENCY_REQUEST_CONFLICT.getCode()));
+        verifyNoInteractions(risk, channel);
+    }
+
+    @Test
+    void shouldRecoverRealOrderWinnerWhenAdmissionReceiptCommitIsUnconfirmed() {
+        String actionKey = "200001:AUTH202607120001:PAYMENT";
+        var channel = mock(PaymentChannelInvokeService.class);
+        var recorder = mock(OpenApiAdmissionAttemptRecorder.class);
+        var preparation = mock(PaymentTransactionPreparationService.class);
+        PaymentTransactionServiceImpl service = new PaymentTransactionServiceImpl(isoDictionaryService(),
+                riskDecision(PaymentRiskDecisionEnum.PASS), routeService(), channel, preparation, null,
+                exchangeRateService(), new InMemoryTransactionIdempotencyService(),
+                new CapturingTransactionEventOutboxService(), new CapturingTransactionRecordService(),
+                new DefaultTransactionStateMachineService(), new DefaultChannelTransactionStatusResolver(),
+                new AlwaysAvailableDistributedLockService());
+        service.setOpenApiAdmissionAttemptRecorder(recorder);
+        var command = baseCommand();
+        command.setTrustedOpenApiAdmissionRequest(true);
+        command.setRequestFingerprint("canonical");
+        var realOrder = new TransactionIdempotencyDO();
+        realOrder.setTransactionId("real-order");
+        realOrder.setRequestFingerprint("canonical");
+        realOrder.setTransactionStatus("PROCESSING");
+        when(preparation.prepareInitialTransaction(command, "PAYMENT")).thenThrow(
+                new PaymentAdmissionRejectedException("CARD_BRAND:VISA",
+                        PaymentAdmissionRejectedException.Reason.AUTHORIZATION_UNAVAILABLE, 42L));
+        when(recorder.recordKnownRejection(eq(command), eq(actionKey), any()))
+                .thenThrow(new DataAccessResourceFailureException("write outcome unknown"));
+        when(recorder.findCommittedAction(actionKey)).thenReturn(Optional.of(realOrder), Optional.empty());
+
+        assertThat(service.createPayment(command).getTransactionId()).isEqualTo("real-order");
+        assertThatThrownBy(() -> service.createPayment(command)).isInstanceOfSatisfying(
+                ServiceException.class, failure -> assertThat(failure.getCode()).isEqualTo("F503"));
+        verifyNoInteractions(channel);
+    }
 
     /**
      * 分片时间必须在任何持久化、渠道调用和结果回写之前统一到 MySQL DATETIME(3) 精度。
@@ -743,6 +826,33 @@ class PaymentTransactionServiceImplTests {
         assertThat(resultDTO.getCardBin()).isEqualTo("512345****0008");
     }
 
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(strings = "VISA")
+    void simulatedWalletResultPreservesMethodAndOptionalConfirmedCardBrand(String channelBrand) {
+        ChannelPaymentResponse response = channelResponse(ChannelTradeStatus.SUCCESS);
+        var summary = new ChannelPaymentResponse.PaymentMethodSummary();
+        summary.setPaymentMethod("APPLE_PAY");
+        summary.setPaymentBrand(channelBrand);
+        response.setPaymentMethodSummary(summary);
+        var simulator = new CapturingPaymentChannelInvokeService(response);
+        var records = new CapturingTransactionRecordService();
+        var service = newService(riskDecision(PaymentRiskDecisionEnum.PASS),
+                new InMemoryTransactionIdempotencyService(), new CapturingTransactionEventOutboxService(),
+                records, List.of(), simulator);
+        var wallet = baseCommand();
+        wallet.setMerchantId("200046");
+        wallet.setPaymentMethod("APPLE_PAY");
+
+        var result = service.createPayment(wallet);
+
+        assertThat(simulator.commandDTO.getPaymentMethod()).isEqualTo("APPLE_PAY");
+        assertThat(result.getStatus()).isEqualTo("SUCCESS");
+        assertThat(result.getPaymentMethod()).isEqualTo("APPLE_PAY");
+        assertThat(result.getPaymentBrand()).isEqualTo(channelBrand);
+        assertThat(result.getCardBin()).isNull();
+    }
+
     /**
      * 预授权入口应把交易类型传递为 PRE_AUTHORIZATION，并复用首次交易受理骨架。
      */
@@ -804,6 +914,7 @@ class PaymentTransactionServiceImplTests {
     @Test
     void shouldUseRootTransactionIdAsChannelOrderNoWhenRefundSourceIsCaptureOperation() {
         CapturingTransactionRecordService transactionRecordService = new CapturingTransactionRecordService();
+        transactionRecordService.sourceCapturedAmount = new BigDecimal("5.00");
         CapturingPaymentChannelInvokeService channelInvokeService = new CapturingPaymentChannelInvokeService(channelResponse(ChannelTradeStatus.SUCCESS));
         PaymentTransactionServiceImpl service = newService(
                 riskDecision(PaymentRiskDecisionEnum.PASS),
@@ -831,6 +942,7 @@ class PaymentTransactionServiceImplTests {
     @Test
     void shouldRefundWithSourceTransactionIdOnlyForOptionalCurrencyAndMerchantOrderNo() {
         CapturingTransactionRecordService transactionRecordService = new CapturingTransactionRecordService();
+        transactionRecordService.sourceTransactionType = PaymentTransactionTypeEnum.PAYMENT.getCode();
         CapturingPaymentChannelInvokeService channelInvokeService = new CapturingPaymentChannelInvokeService(channelResponse(ChannelTradeStatus.SUCCESS));
         PaymentTransactionServiceImpl service = newService(
                 riskDecision(PaymentRiskDecisionEnum.PASS),
@@ -934,12 +1046,14 @@ class PaymentTransactionServiceImplTests {
      */
     @Test
     void shouldRejectRefundWhenAmountExceedsAvailableRefundAmount() {
+        CapturingTransactionRecordService transactionRecordService = new CapturingTransactionRecordService();
+        transactionRecordService.sourceTransactionType = PaymentTransactionTypeEnum.PAYMENT.getCode();
         CapturingPaymentChannelInvokeService channelInvokeService = new CapturingPaymentChannelInvokeService(channelResponse(ChannelTradeStatus.SUCCESS));
         PaymentTransactionServiceImpl service = newService(
                 riskDecision(PaymentRiskDecisionEnum.PASS),
                 new InMemoryTransactionIdempotencyService(),
                 new CapturingTransactionEventOutboxService(),
-                new CapturingTransactionRecordService(),
+                transactionRecordService,
                 List.of(),
                 channelInvokeService);
 
@@ -1081,10 +1195,10 @@ class PaymentTransactionServiceImplTests {
     }
 
     /**
-     * 风控人工复核时交易进入挂起状态，不能继续请求渠道。
+     * 人工复核未开放时，遗留复核结论形成确定的风控失败终态，不能继续请求渠道。
      */
     @Test
-    void shouldReturnPendingWhenRiskRequiresReview() {
+    void shouldRejectWhenRiskRequiresUnavailableReview() {
         InMemoryTransactionIdempotencyService idempotencyService = new InMemoryTransactionIdempotencyService();
         CapturingTransactionEventOutboxService eventOutboxService = new CapturingTransactionEventOutboxService();
         PaymentTransactionServiceImpl service = newService(
@@ -1093,10 +1207,11 @@ class PaymentTransactionServiceImplTests {
 
         PaymentCreateResultDTO resultDTO = service.createAuthorization(commandDTO);
 
-        assertThat(resultDTO.getStatus()).isEqualTo(PaymentTransactionStatusEnum.PENDING.getCode());
-        assertThat(resultDTO.getProcessStage()).isEqualTo(PaymentProcessStageEnum.WAITING_RISK_REVIEW.getCode());
-        assertThat(resultDTO.getPendingReasonCode()).isEqualTo(PaymentPendingReasonEnum.RISK_REVIEW.getCode());
-        assertThat(eventOutboxService.eventDO).isNull();
+        assertThat(resultDTO.getStatus()).isEqualTo(PaymentTransactionStatusEnum.FAILED.getCode());
+        assertThat(resultDTO.getProcessStage()).isEqualTo(PaymentProcessStageEnum.FINISHED.getCode());
+        assertThat(resultDTO.getPendingReasonCode()).isNull();
+        assertThat(resultDTO.getFailReasonCode()).isEqualTo(PaymentFailureReasonEnum.RISK_REJECTED.getCode());
+        assertThat(eventOutboxService.eventDO).isNotNull();
     }
 
     /**
@@ -1945,15 +2060,23 @@ class PaymentTransactionServiceImplTests {
             TransactionOperationDO operationDO = new TransactionOperationDO();
             operationDO.setOperationId(SOURCE_OPERATION_ID);
             operationDO.setTransactionId(sourceTransactionId);
+            boolean rootSource = SOURCE_TRANSACTION_ID.equals(sourceTransactionId);
+            BigDecimal amount = rootSource ? sourceTransactionAmount : sourceCapturedAmount;
+            operationDO.setTransactionType(rootSource ? sourceTransactionType : PaymentTransactionTypeEnum.CAPTURE.getCode());
+            operationDO.setTransactionStatus(PaymentTransactionStatusEnum.SUCCESS.getCode());
+            operationDO.setLabelAmount(amount);
+            operationDO.setLabelCurrency("USD");
+            operationDO.setTransactionAmount(amount);
+            operationDO.setTransactionCurrency("USD");
             operationDO.setChannelCode("MPGS");
             operationDO.setChannelId(101L);
             operationDO.setChannelMidConfigId(1001L);
             operationDO.setChannelTerminalId("TESTDEVMER031");
             operationDO.setChannelOrderNo(SOURCE_TRANSACTION_ID);
-            operationDO.setChannelTransactionId(SOURCE_TRANSACTION_ID.equals(sourceTransactionId)
+            operationDO.setChannelTransactionId(rootSource
                     ? SOURCE_CHANNEL_TRANSACTION_ID
                     : "CH202607141615000000999");
-            operationDO.setTransactionDateTime(SOURCE_TRANSACTION_ID.equals(sourceTransactionId)
+            operationDO.setTransactionDateTime(rootSource
                     ? LocalDateTime.of(2026, 7, 12, 10, 30)
                     : LocalDateTime.of(2026, 7, 14, 16, 15));
             return operationDO;

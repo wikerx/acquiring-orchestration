@@ -10,6 +10,7 @@ import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.TransactionD
 import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.TransactionOperationResponse;
 import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.TransactionPageQuery;
 import com.scott.payment.admin.service.AdminTransactionQueryService;
+import com.scott.payment.admin.service.AdminMerchantDataScopeResolver;
 import com.scott.payment.component.core.exception.ApiException;
 import com.scott.payment.component.excel.service.ExcelExportService;
 import com.scott.payment.component.excel.model.ExcelPagedExportRequest;
@@ -207,6 +208,7 @@ class AdminTransactionApplicationServiceTests {
         TransactionActionResponse actual = service.capture("TX-AUTH-001", actionRequest());
 
         assertThat(actual).isSameAs(expected);
+        assertThat(captor.getValue().getAmount()).isEqualByComparingTo("1.00");
         assertThat(captor.getValue().getMerchantOrderId()).startsWith("ADMCP");
         assertThat(captor.getValue().getTransactionInfo().getSourceTransactionId())
                 .isEqualTo("TX-AUTH-001");
@@ -231,6 +233,7 @@ class AdminTransactionApplicationServiceTests {
         TransactionActionResponse actual = service.preAuthCompletion("TX-PREAUTH-001", actionRequest());
 
         assertThat(actual).isSameAs(expected);
+        assertThat(captor.getValue().getAmount()).isEqualByComparingTo("1.00");
         assertThat(captor.getValue().getMerchantOrderId()).startsWith("ADMPA");
         assertThat(captor.getValue().getTransactionInfo().getSourceTransactionId())
                 .isEqualTo("TX-PREAUTH-001");
@@ -301,6 +304,7 @@ class AdminTransactionApplicationServiceTests {
         when(paymentInternalClient.voidPayment(captor.capture())).thenReturn(expected);
 
         TransactionActionRequest request = new TransactionActionRequest();
+        request.setReasonCode("MERCHANT_CONFIRMED");
         request.setTransactionDateTime(TRANSACTION_DATE_TIME);
         request.setRootTransactionDateTime(ROOT_TRANSACTION_DATE_TIME);
         TransactionActionResponse actual = service.voidPayment("TX202607140010", request);
@@ -392,7 +396,8 @@ class AdminTransactionApplicationServiceTests {
         when(localeResolver.resolveCurrentLocale()).thenReturn(Locale.ENGLISH);
         AdminTransactionApplicationService service = new AdminTransactionApplicationService(
                 mock(PaymentInternalClient.class), queryService, excelExportService,
-                mock(ExcelI18nMessageResolver.class), localeResolver, properties, limiter);
+                mock(ExcelI18nMessageResolver.class), localeResolver, properties, limiter,
+                mock(AdminMerchantDataScopeResolver.class));
 
         service.exportOrders(new TransactionPageQuery(), "operator", mock(HttpServletResponse.class));
 
@@ -431,7 +436,8 @@ class AdminTransactionApplicationServiceTests {
                 mock(ExcelI18nMessageResolver.class),
                 mock(ExcelLocaleResolver.class),
                 properties,
-                limiter
+                limiter,
+                mock(AdminMerchantDataScopeResolver.class)
         );
     }
 
@@ -468,6 +474,8 @@ class AdminTransactionApplicationServiceTests {
 
     private TransactionActionRequest actionRequest() {
         TransactionActionRequest request = new TransactionActionRequest();
+        request.setAmount(new BigDecimal("1.00"));
+        request.setReasonCode("MERCHANT_CONFIRMED");
         request.setTransactionDateTime(TRANSACTION_DATE_TIME);
         request.setRootTransactionDateTime(ROOT_TRANSACTION_DATE_TIME);
         return request;
