@@ -118,15 +118,8 @@ SQL 参考脚本统一放在 `docs/sql/`。
 
 ## 8. 前端协作文档
 
-前端仓库独立维护：
+前端仓库 `acquiring-frontend` 独立维护以下文档。
 
-```text
-/Users/scott/Documents/code/ideaCodex/acquiring-frontend
-```
-
-关键文档：
-
-* `AGENTS.md`：前端仓库 AI 协作边界。
 * `PAYMENT_RULES.md`：前端支付业务展示规则。
 * `UI_DESIGN_RULES.md`：前端 UI 设计规则。
 * `docs/architecture/refactor-roadmap.md`：前端架构收敛路线图。

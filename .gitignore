@@ -8,14 +8,7 @@ Thumbs.db
 .vscode/
 *.iml
 
-# Local agent / automation metadata
-.agents/*
-!.agents/skills/
-.agents/skills/*
-!.agents/skills/acquiring-backend-development/
-!.agents/skills/acquiring-backend-development/**
-.claude/
-.codex-history/
+# CI and local tooling
 .github/*
 !.github/workflows/
 .github/workflows/*

@@ -58,7 +58,7 @@
 | `service-merchant/.../service/impl/MerchantTemplateEmailServiceImpl.java` | 模板、敏感变量、加密内容和可靠发送 |
 | `service-gateway/.../filter/GatewayTraceIdFilter.java` | 现有日志会记录 path；新增带凭据链接路径必须处理脱敏 |
 | 前端 `apps/hosted-checkout/src/api/hostedCheckout.ts`、`src/App.vue` | 浏览器契约、页面状态、银行卡过滤、重试和 3DS |
-| 双端 `AGENTS.md`、前端 `docs/standards/frontend-development-standard.md` | 表格、权限、国际化、金额时间与状态显示约束 |
+| 前端 `docs/standards/frontend-development-standard.md` | 表格、权限、国际化、金额时间与状态显示约束 |
 
 ## 3. 领域对象与整体关系
 

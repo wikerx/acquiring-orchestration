@@ -946,7 +946,7 @@ def process_file(path: Path) -> bool:
             is_constructor = name == current_type.name and ret is None
             method_params = params_from_signature(method.group("params"))
             # Simple dependency-injection constructors and model accessors are
-            # self-explanatory and explicitly excluded by AGENTS.md.
+            # self-explanatory and do not need generated Javadoc.
             if is_constructor or is_simple_accessor(path, name, method_params):
                 out.append(line)
                 delta, in_block, in_string = current_depth(line, in_block, in_string)
