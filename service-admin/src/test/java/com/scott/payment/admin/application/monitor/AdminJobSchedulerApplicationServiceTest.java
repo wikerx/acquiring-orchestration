@@ -4,8 +4,10 @@ import com.scott.payment.admin.client.job.JobSchedulerInternalClient;
 import com.scott.payment.admin.client.job.dto.JobTaskRemoteSaveRequest;
 import com.scott.payment.admin.converter.JobSchedulerConverterImpl;
 import com.scott.payment.admin.dto.monitor.JobExecutionTrendResponse;
+import com.scott.payment.admin.dto.monitor.JobTaskEditRequest;
 import com.scott.payment.admin.dto.monitor.JobTaskResponse;
 import com.scott.payment.admin.dto.monitor.JobTaskSaveRequest;
+import com.scott.payment.component.core.json.JsonUtils;
 import com.scott.payment.component.excel.service.ExcelExportService;
 import com.scott.payment.component.excel.support.ExcelI18nMessageResolver;
 import com.scott.payment.component.excel.support.ExcelLocaleResolver;
@@ -72,11 +74,13 @@ class AdminJobSchedulerApplicationServiceTest {
         assertThat(remoteRequest.getParams()).isNull();
         assertThat(remoteRequest.getCronExpression()).isEqualTo("0/30 * * * * ?");
         assertThat(remoteRequest.getJobCode()).isEqualTo("PAY_TIMEOUT_CLOSE");
+        assertThat(remoteRequest.getStatus()).isEqualTo("ENABLED");
     }
 
     @Test
     void shouldMapOperatorAndKeepBusinessFieldsWhenUpdatingTask() {
-        JobTaskSaveRequest request = buildSaveRequest();
+        JobTaskEditRequest request = new JobTaskEditRequest();
+        request.setJobCode("PAY_TIMEOUT_CLOSE");
         request.setDescription(null);
         request.setParams("{\"closeWindow\":30}");
         request.setCronExpression("  ");
@@ -95,8 +99,9 @@ class AdminJobSchedulerApplicationServiceTest {
         assertThat(remoteRequest.getOperator()).isEqualTo("ops-user");
         assertThat(remoteRequest.getDescription()).isNull();
         assertThat(remoteRequest.getParams()).isEqualTo("{\"closeWindow\":30}");
-        assertThat(remoteRequest.getCronExpression()).isNull();
-        assertThat(remoteRequest.getStatus()).isEqualTo("ENABLED");
+        assertThat(remoteRequest.getCronExpression()).isEqualTo("  ");
+        assertThat(remoteRequest.getStatus()).isNull();
+        assertThat(JsonUtils.toJsonString(remoteRequest)).doesNotContain("\"status\"");
     }
 
     /**

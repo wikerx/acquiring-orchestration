@@ -16,6 +16,7 @@ import com.scott.payment.job.application.JobExecutorNodeApplicationService;
 import com.scott.payment.job.application.JobRunLogApplicationService;
 import com.scott.payment.job.application.JobTaskApplicationService;
 import org.junit.jupiter.api.Test;
+import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.util.AntPathMatcher;
@@ -26,6 +27,8 @@ import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.nullable;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -106,6 +109,36 @@ class JobAuthWebMvcConfigTest {
                         .param("status", "ENABLED").param("operator", "fixture"))
                 .andExpect(status().isOk());
         verify(taskService).changeStatus(22L, "ENABLED", "fixture");
+    }
+
+    @Test
+    void editorCanSaveDefinitionWithoutStatusButCannotUseStatusAction() throws Exception {
+        var auth = mock(SystemAuthService.class);
+        allowAssignedPermissions(auth, accountWithPermissions("monitor:job:list", "monitor:job:edit", "monitor:job:add"));
+        var tasks = mock(JobTaskApplicationService.class);
+        MockMvc mvc = mvc(auth, tasks, mock(JobRunLogApplicationService.class));
+        String definition = """
+                {"jobCode":"QA_JOB","jobName":"QA job","jobGroup":"system","handlerCode":"qaHandler",
+                 "schedulerMode":"STANDALONE","triggerMode":"MANUAL","misfireStrategy":"IGNORE","operator":"fixture"}
+                """;
+        mvc.perform(put("/internal/job/tasks/22").header("Authorization", "Bearer fixture")
+                        .contentType(MediaType.APPLICATION_JSON).content(definition))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(ApiResultEnum.SUCCESS.getCode()));
+        verify(tasks).updateTask(eq(22L), argThat(request -> request.getStatus() == null
+                && "QA_JOB".equals(request.getJobCode())));
+
+        mvc.perform(put("/internal/job/tasks/22/status").header("Authorization", "Bearer fixture")
+                        .param("status", "ENABLED").param("operator", "fixture"))
+                .andExpect(jsonPath("$.code").value(ApiResultEnum.FORBIDDEN.getCode()));
+        mvc.perform(put("/internal/job/tasks/22/status").header("Authorization", "Bearer fixture")
+                        .param("status", "DISABLED").param("operator", "fixture"))
+                .andExpect(jsonPath("$.code").value(ApiResultEnum.FORBIDDEN.getCode()));
+        verify(tasks, never()).changeStatus(eq(22L), anyString(), anyString());
+
+        mvc.perform(post("/internal/job/tasks").header("Authorization", "Bearer fixture")
+                        .contentType(MediaType.APPLICATION_JSON).content(definition))
+                .andExpect(jsonPath("$.code").value(ApiResultEnum.PARAM_INVALID.getCode()));
     }
 
     private MockMvc mvc(SystemAuthService auth, JobTaskApplicationService tasks, JobRunLogApplicationService logs) {

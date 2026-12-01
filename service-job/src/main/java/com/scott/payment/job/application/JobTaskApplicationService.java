@@ -5,6 +5,7 @@ import com.scott.payment.job.api.internal.dto.JobHandlerOptionResponse;
 import com.scott.payment.job.api.internal.dto.JobManualTriggerRequest;
 import com.scott.payment.job.api.internal.dto.JobTaskQueryRequest;
 import com.scott.payment.job.api.internal.dto.JobTaskResponse;
+import com.scott.payment.job.api.internal.dto.JobTaskEditRequest;
 import com.scott.payment.job.api.internal.dto.JobTaskSaveRequest;
 import com.scott.payment.job.converter.JobSchedulerConverter;
 import com.scott.payment.job.entity.SysJobTaskDO;
@@ -93,7 +94,7 @@ public class JobTaskApplicationService {
      * @param request 保存请求
      * @return 任务响应
      */
-    public JobTaskResponse updateTask(Long taskId, JobTaskSaveRequest request) {
+    public JobTaskResponse updateTask(Long taskId, JobTaskEditRequest request) {
         return jobSchedulerConverter.toTaskResponse(jobTaskService.updateTask(taskId, request));
     }
 

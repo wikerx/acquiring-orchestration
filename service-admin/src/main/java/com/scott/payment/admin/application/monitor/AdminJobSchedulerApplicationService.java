@@ -12,6 +12,7 @@ import com.scott.payment.admin.dto.monitor.JobRunLogQueryRequest;
 import com.scott.payment.admin.dto.monitor.JobRunLogResponse;
 import com.scott.payment.admin.dto.monitor.JobTaskQueryRequest;
 import com.scott.payment.admin.dto.monitor.JobTaskResponse;
+import com.scott.payment.admin.dto.monitor.JobTaskEditRequest;
 import com.scott.payment.admin.dto.monitor.JobTaskSaveRequest;
 import com.scott.payment.component.core.model.PageResult;
 import com.scott.payment.component.excel.model.ExcelExportRequest;
@@ -89,10 +90,11 @@ public class AdminJobSchedulerApplicationService {
      * @return 任务响应
      */
     public JobTaskResponse createTask(JobTaskSaveRequest request, String operator) {
-        request.setDescription(trimToNull(request.getDescription()));
-        request.setParams(trimToNull(request.getParams()));
-        request.setCronExpression(trimToNull(request.getCronExpression()));
-        return jobSchedulerInternalClient.createTask(toRemoteSaveRequest(request, operator));
+        JobTaskRemoteSaveRequest remoteRequest = jobSchedulerConverter.toRemoteSaveRequest(request, trimToNull(operator));
+        remoteRequest.setDescription(trimToNull(remoteRequest.getDescription()));
+        remoteRequest.setParams(trimToNull(remoteRequest.getParams()));
+        remoteRequest.setCronExpression(trimToNull(remoteRequest.getCronExpression()));
+        return jobSchedulerInternalClient.createTask(remoteRequest);
     }
 
     /**
@@ -103,11 +105,10 @@ public class AdminJobSchedulerApplicationService {
      * @param operator 操作人
      * @return 任务响应
      */
-    public JobTaskResponse updateTask(Long taskId, JobTaskSaveRequest request, String operator) {
-        request.setDescription(trimToNull(request.getDescription()));
-        request.setParams(trimToNull(request.getParams()));
-        request.setCronExpression(trimToNull(request.getCronExpression()));
-        return jobSchedulerInternalClient.updateTask(taskId, toRemoteSaveRequest(request, operator));
+    public JobTaskResponse updateTask(Long taskId, JobTaskEditRequest request, String operator) {
+        // 保留空字符串，让 Job 区分主动清空配置和旧请求省略该字段。
+        return jobSchedulerInternalClient.updateTask(taskId,
+                jobSchedulerConverter.toRemoteSaveRequest(request, trimToNull(operator)));
     }
 
     /**
@@ -243,22 +244,6 @@ public class AdminJobSchedulerApplicationService {
      */
     public List<JobExecutorNodeResponse> listNodes() {
         return jobSchedulerInternalClient.listNodes();
-    }
-
-    /**
-     * 构造给 service-job 使用的保存请求。
-     *
-     * @param request  管理后台保存请求
-     * @param operator 操作人
-     * @return 内部保存请求
-     */
-    private JobTaskRemoteSaveRequest toRemoteSaveRequest(JobTaskSaveRequest request, String operator) {
-        JobTaskRemoteSaveRequest remoteSaveRequest = jobSchedulerConverter.toRemoteSaveRequest(request, operator);
-        remoteSaveRequest.setDescription(trimToNull(remoteSaveRequest.getDescription()));
-        remoteSaveRequest.setParams(trimToNull(remoteSaveRequest.getParams()));
-        remoteSaveRequest.setCronExpression(trimToNull(remoteSaveRequest.getCronExpression()));
-        remoteSaveRequest.setOperator(trimToNull(operator));
-        return remoteSaveRequest;
     }
 
     /**

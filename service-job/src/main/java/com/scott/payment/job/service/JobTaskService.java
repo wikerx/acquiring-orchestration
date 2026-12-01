@@ -3,6 +3,7 @@ package com.scott.payment.job.service;
 import com.scott.payment.component.core.model.PageResult;
 import com.scott.payment.component.job.enums.JobRunStatusEnum;
 import com.scott.payment.job.api.internal.dto.JobTaskQueryRequest;
+import com.scott.payment.job.api.internal.dto.JobTaskEditRequest;
 import com.scott.payment.job.api.internal.dto.JobTaskSaveRequest;
 import com.scott.payment.job.entity.SysJobTaskDO;
 
@@ -37,7 +38,7 @@ public interface JobTaskService {
      * @param request 保存请求
      * @return 任务实体
      */
-    SysJobTaskDO updateTask(Long taskId, JobTaskSaveRequest request);
+    SysJobTaskDO updateTask(Long taskId, JobTaskEditRequest request);
 
     /**
      * 切换任务状态。
@@ -88,10 +89,12 @@ public interface JobTaskService {
      * 任务被定时调度触发后更新元数据。
      *
      * @param taskId           任务主键
+     * @param scheduledAt      扫描时读取的计划时间
      * @param lastTriggerTime  本次触发时间
      * @param nextTriggerTime  下次触发时间
      */
-    void markScheduled(Long taskId, LocalDateTime lastTriggerTime, LocalDateTime nextTriggerTime);
+    void markScheduled(Long taskId, LocalDateTime scheduledAt,
+                       LocalDateTime lastTriggerTime, LocalDateTime nextTriggerTime);
 
     /**
      * 续租任务锁。
@@ -120,7 +123,7 @@ public interface JobTaskService {
     /**
      * 在栅栏归属校验通过时登记下一计划时间。
      */
-    boolean markFencedScheduled(Long taskId, String nodeId, Long epoch,
+    boolean markFencedScheduled(Long taskId, String nodeId, Long epoch, LocalDateTime scheduledAt,
                                 LocalDateTime lastTriggerTime, LocalDateTime nextTriggerTime);
 
     /**

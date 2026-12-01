@@ -94,11 +94,29 @@ public interface SysJobTaskMapper extends BaseMapper<SysJobTaskDO> {
                         @Param("lockUntil") LocalDateTime lockUntil);
 
     /**
-     * 使用租约栅栏条件更新计划触发时间。
+     * 只写调度元数据。任务已重新配置时保留新的计划时间。
      */
     @Update("""
             UPDATE sys_job_task
-            SET last_trigger_time = #{lastTriggerTime}, next_trigger_time = #{nextTriggerTime},
+            SET last_trigger_time = #{lastTriggerTime},
+                next_trigger_time = CASE WHEN next_trigger_time = #{scheduledAt}
+                                         THEN #{nextTriggerTime} ELSE next_trigger_time END,
+                update_time = NOW()
+            WHERE id = #{taskId} AND deleted = 0 AND status = 'ENABLED'
+            """)
+    int markScheduled(@Param("taskId") Long taskId,
+                      @Param("scheduledAt") LocalDateTime scheduledAt,
+                      @Param("lastTriggerTime") LocalDateTime lastTriggerTime,
+                      @Param("nextTriggerTime") LocalDateTime nextTriggerTime);
+
+    /**
+     * 使用租约栅栏条件更新计划触发时间。任务已重新配置时保留新的计划时间。
+     */
+    @Update("""
+            UPDATE sys_job_task
+            SET last_trigger_time = #{lastTriggerTime},
+                next_trigger_time = CASE WHEN next_trigger_time = #{scheduledAt}
+                                         THEN #{nextTriggerTime} ELSE next_trigger_time END,
                 version = version + 1, update_time = NOW()
             WHERE id = #{taskId} AND deleted = 0 AND status = 'ENABLED'
               AND lock_owner = #{nodeId} AND lease_epoch = #{epoch} AND lock_until > NOW()
@@ -106,6 +124,7 @@ public interface SysJobTaskMapper extends BaseMapper<SysJobTaskDO> {
     int markFencedScheduled(@Param("taskId") Long taskId,
                             @Param("nodeId") String nodeId,
                             @Param("epoch") Long epoch,
+                            @Param("scheduledAt") LocalDateTime scheduledAt,
                             @Param("lastTriggerTime") LocalDateTime lastTriggerTime,
                             @Param("nextTriggerTime") LocalDateTime nextTriggerTime);
 
@@ -172,9 +191,39 @@ public interface SysJobTaskMapper extends BaseMapper<SysJobTaskDO> {
                    @Param("lockUntil") LocalDateTime lockUntil);
 
     /**
-     * 更新任务启停状态和下一触发时间；禁用时显式将 next_trigger_time 写为 NULL。
+     * 按版本更新可编辑定义和计算出的触发时间，保留状态、运行历史与租约。
+     */
+    @Update("""
+            UPDATE sys_job_task
+            SET job_code = #{task.jobCode},
+                job_name = #{task.jobName},
+                job_group = #{task.jobGroup},
+                handler_code = #{task.handlerCode},
+                cron_expression = #{task.cronExpression},
+                scheduler_mode = #{task.schedulerMode},
+                trigger_mode = #{task.triggerMode},
+                execute_mode = #{task.executeMode},
+                route_strategy = #{task.routeStrategy},
+                misfire_strategy = #{task.misfireStrategy},
+                timeout_seconds = #{task.timeoutSeconds},
+                retry_count = #{task.retryCount},
+                retry_interval_seconds = #{task.retryIntervalSeconds},
+                allow_concurrent = #{task.allowConcurrent},
+                params = #{task.params},
+                description = #{task.description},
+                next_trigger_time = #{task.nextTriggerTime},
+                update_by = #{task.updateBy},
+                update_time = #{task.updateTime},
+                version = version + 1
+            WHERE id = #{task.id} AND deleted = 0 AND version = #{task.version}
+            """)
+    int updateDefinition(@Param("task") SysJobTaskDO task);
+
+    /**
+     * 按版本更新任务启停状态和下一触发时间。禁用时显式将 next_trigger_time 写为 NULL。
      *
      * @param taskId 任务主键
+     * @param version 读取当前任务配置时的版本
      * @param status 目标状态
      * @param nextTriggerTime 下一触发时间，禁用时为空
      * @param operator 操作人
@@ -186,11 +235,14 @@ public interface SysJobTaskMapper extends BaseMapper<SysJobTaskDO> {
             SET status = #{status},
                 next_trigger_time = #{nextTriggerTime},
                 update_by = #{operator},
-                update_time = #{now}
+                update_time = #{now},
+                version = version + 1
             WHERE id = #{taskId}
               AND deleted = 0
+              AND version = #{version}
             """)
     int updateStatus(@Param("taskId") Long taskId,
+                     @Param("version") Integer version,
                      @Param("status") String status,
                      @Param("nextTriggerTime") LocalDateTime nextTriggerTime,
                      @Param("operator") String operator,

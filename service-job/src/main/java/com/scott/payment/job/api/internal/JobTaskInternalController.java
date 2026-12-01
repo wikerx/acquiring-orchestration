@@ -11,6 +11,7 @@ import com.scott.payment.job.api.internal.dto.JobHandlerOptionResponse;
 import com.scott.payment.job.api.internal.dto.JobManualTriggerRequest;
 import com.scott.payment.job.api.internal.dto.JobTaskQueryRequest;
 import com.scott.payment.job.api.internal.dto.JobTaskResponse;
+import com.scott.payment.job.api.internal.dto.JobTaskEditRequest;
 import com.scott.payment.job.api.internal.dto.JobTaskSaveRequest;
 import com.scott.payment.job.application.JobTaskApplicationService;
 import jakarta.validation.Valid;
@@ -91,7 +92,7 @@ public class JobTaskInternalController {
     @PutMapping("/{taskId}")
     @RequiresPermission("monitor:job:edit")
     public CommonResult<JobTaskResponse> updateTask(@PathVariable("taskId") Long taskId,
-                                                    @RequestBody @Valid JobTaskSaveRequest request) {
+                                                    @RequestBody @Valid JobTaskEditRequest request) {
         return success(jobTaskApplicationService.updateTask(taskId, request));
     }
 

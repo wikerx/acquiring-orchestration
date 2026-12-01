@@ -13,6 +13,7 @@ import com.scott.payment.component.job.enums.JobRunStatusEnum;
 import com.scott.payment.component.job.enums.JobSchedulerModeEnum;
 import com.scott.payment.component.job.enums.JobStatusEnum;
 import com.scott.payment.component.job.executor.JobHandlerDescriptor;
+import com.scott.payment.job.api.internal.dto.JobTaskEditRequest;
 import com.scott.payment.job.api.internal.dto.JobTaskQueryRequest;
 import com.scott.payment.job.api.internal.dto.JobTaskSaveRequest;
 import com.scott.payment.job.entity.SysJobTaskDO;
@@ -111,12 +112,13 @@ public class JobTaskServiceImpl implements JobTaskService {
      */
     @Override
     public SysJobTaskDO createTask(JobTaskSaveRequest request) {
-        validateRequest(request);
+        String status = JobStatusEnum.valueOf(request.getStatus()).name();
         if (existsByJobCode(request.getJobCode(), null)) {
             throw new ServiceException(ApiResultEnum.BAD_REQUEST.getCode(), "jobCode already exists");
         }
         SysJobTaskDO task = new SysJobTaskDO();
-        fillTask(task, request);
+        fillDefinition(task, request);
+        task.setStatus(status);
         LocalDateTime now = LocalDateTime.now();
         task.setDeleted(NOT_DELETED);
         task.setVersion(0);
@@ -141,18 +143,27 @@ public class JobTaskServiceImpl implements JobTaskService {
      * @return 更新后的任务定义
      */
     @Override
-    public SysJobTaskDO updateTask(Long taskId, JobTaskSaveRequest request) {
-        validateRequest(request);
+    @DS(DataSourceName.MASTER)
+    public SysJobTaskDO updateTask(Long taskId, JobTaskEditRequest request) {
         SysJobTaskDO task = getRequiredTask(taskId);
+        if (request.getStatus() != null && !request.getStatus().equals(task.getStatus())) {
+            throw new ServiceException(ApiResultEnum.FORBIDDEN.getCode(),
+                    "job status can only be changed using the status action");
+        }
         validateSystemTaskUpdate(task, request);
         if (existsByJobCode(request.getJobCode(), taskId)) {
             throw new ServiceException(ApiResultEnum.BAD_REQUEST.getCode(), "jobCode already exists");
         }
-        fillTask(task, request);
+        fillDefinition(task, request);
+        LocalDateTime now = LocalDateTime.now();
         task.setUpdateBy(request.getOperator());
-        task.setUpdateTime(LocalDateTime.now());
-        task.setNextTriggerTime(jobTaskTimingService.calculateNextTriggerTime(task, LocalDateTime.now()));
-        sysJobTaskMapper.updateById(task);
+        task.setUpdateTime(now);
+        task.setNextTriggerTime(jobTaskTimingService.calculateNextTriggerTime(task, now));
+        if (sysJobTaskMapper.updateDefinition(task) != 1) {
+            throw new ServiceException(ApiResultEnum.BAD_REQUEST.getCode(),
+                    "job task changed; refresh before editing");
+        }
+        task.setVersion(task.getVersion() + 1);
         return task;
     }
 
@@ -165,6 +176,7 @@ public class JobTaskServiceImpl implements JobTaskService {
      * @return 更新后的任务定义
      */
     @Override
+    @DS(DataSourceName.MASTER)
     public SysJobTaskDO changeStatus(Long taskId, String status, String operator) {
         SysJobTaskDO task = getRequiredTask(taskId);
         task.setStatus(JobStatusEnum.valueOf(status).name());
@@ -173,10 +185,12 @@ public class JobTaskServiceImpl implements JobTaskService {
         task.setUpdateTime(now);
         task.setNextTriggerTime(jobTaskTimingService.calculateNextTriggerTime(task, now));
         int updated = sysJobTaskMapper.updateStatus(
-                task.getId(), task.getStatus(), task.getNextTriggerTime(), operator, now);
+                task.getId(), task.getVersion(), task.getStatus(), task.getNextTriggerTime(), operator, now);
         if (updated != 1) {
-            throw new ServiceException(ApiResultEnum.BAD_REQUEST.getCode(), "job task status update failed");
+            throw new ServiceException(ApiResultEnum.BAD_REQUEST.getCode(),
+                    "job task status update failed; refresh before changing status");
         }
+        task.setVersion(task.getVersion() + 1);
         return task;
     }
 
@@ -264,12 +278,9 @@ public class JobTaskServiceImpl implements JobTaskService {
      * @param nextTriggerTime 下一计划触发时间
      */
     @Override
-    public void markScheduled(Long taskId, LocalDateTime lastTriggerTime, LocalDateTime nextTriggerTime) {
-        SysJobTaskDO task = getRequiredTask(taskId);
-        task.setLastTriggerTime(lastTriggerTime);
-        task.setNextTriggerTime(nextTriggerTime);
-        task.setUpdateTime(LocalDateTime.now());
-        sysJobTaskMapper.updateById(task);
+    public void markScheduled(Long taskId, LocalDateTime scheduledAt,
+                              LocalDateTime lastTriggerTime, LocalDateTime nextTriggerTime) {
+        sysJobTaskMapper.markScheduled(taskId, scheduledAt, lastTriggerTime, nextTriggerTime);
     }
 
     /**
@@ -315,9 +326,10 @@ public class JobTaskServiceImpl implements JobTaskService {
      */
     @Override
     @DS(DataSourceName.MASTER)
-    public boolean markFencedScheduled(Long taskId, String nodeId, Long epoch,
+    public boolean markFencedScheduled(Long taskId, String nodeId, Long epoch, LocalDateTime scheduledAt,
                                        LocalDateTime lastTriggerTime, LocalDateTime nextTriggerTime) {
-        return sysJobTaskMapper.markFencedScheduled(taskId, nodeId, epoch, lastTriggerTime, nextTriggerTime) == 1;
+        return sysJobTaskMapper.markFencedScheduled(taskId, nodeId, epoch, scheduledAt,
+                lastTriggerTime, nextTriggerTime) == 1;
     }
 
     /**
@@ -335,7 +347,7 @@ public class JobTaskServiceImpl implements JobTaskService {
      * @param task    任务实体
      * @param request 保存请求
      */
-    private void fillTask(SysJobTaskDO task, JobTaskSaveRequest request) {
+    private void fillDefinition(SysJobTaskDO task, JobTaskEditRequest request) {
         JobHandlerDescriptor descriptor = jobHandlerRegistry.getRequiredDescriptor(request.getHandlerCode());
         String requiredCode = switch (request.getHandlerCode()) {
             case PaymentCapabilityJobCodes.BOUNDARY -> PaymentCapabilityJobCodes.BOUNDARY_JOB;
@@ -350,7 +362,9 @@ public class JobTaskServiceImpl implements JobTaskService {
         task.setJobName(request.getJobName().trim());
         task.setJobGroup(request.getJobGroup().trim());
         task.setHandlerCode(request.getHandlerCode().trim());
-        task.setCronExpression(trimToNull(request.getCronExpression()));
+        if (request.getCronExpression() != null) {
+            task.setCronExpression(trimToNull(request.getCronExpression()));
+        }
         task.setSchedulerMode(JobSchedulerModeEnum.valueOf(request.getSchedulerMode()).name());
         task.setTriggerMode(request.getTriggerMode().trim());
         task.setExecuteMode(descriptor.getExecuteMode().name());
@@ -360,21 +374,11 @@ public class JobTaskServiceImpl implements JobTaskService {
         task.setRetryCount(defaultIfNull(request.getRetryCount(), 0));
         task.setRetryIntervalSeconds(defaultIfNull(request.getRetryIntervalSeconds(), 60));
         task.setAllowConcurrent(defaultIfNull(request.getAllowConcurrent(), Boolean.TRUE.equals(descriptor.getAllowConcurrent()) ? 1 : 0));
-        task.setParams(trimToNull(request.getParams()));
-        task.setStatus(JobStatusEnum.valueOf(request.getStatus()).name());
-        task.setDescription(trimToNull(request.getDescription()));
-    }
-
-    /**
-     * 校验保存请求。
-     *
-     * @param request 保存请求
-     */
-    private void validateRequest(JobTaskSaveRequest request) {
-        JobStatusEnum.valueOf(request.getStatus());
-        JobSchedulerModeEnum.valueOf(request.getSchedulerMode());
-        if (StringUtils.hasText(request.getCronExpression())) {
-            jobTaskTimingService.calculateNextTriggerTime(buildPreviewTask(request), LocalDateTime.now());
+        if (request.getParams() != null) {
+            task.setParams(trimToNull(request.getParams()));
+        }
+        if (request.getDescription() != null) {
+            task.setDescription(trimToNull(request.getDescription()));
         }
     }
 
@@ -384,7 +388,7 @@ public class JobTaskServiceImpl implements JobTaskService {
      * @param currentTask 数据库中的系统任务
      * @param request 更新请求
      */
-    private void validateSystemTaskUpdate(SysJobTaskDO currentTask, JobTaskSaveRequest request) {
+    private void validateSystemTaskUpdate(SysJobTaskDO currentTask, JobTaskEditRequest request) {
         if (!isSystemTask(currentTask.getJobCode())) {
             return;
         }
@@ -417,18 +421,6 @@ public class JobTaskServiceImpl implements JobTaskService {
                 || DATA_EXPORT_TASK_DISPATCH_JOB_CODE.equals(jobCode)
                 || PaymentCapabilityJobCodes.BOUNDARY_JOB.equals(jobCode)
                 || PaymentCapabilityJobCodes.DELIVERY_RECOVERY_JOB.equals(jobCode);
-    }
-
-    /**
-     * 构建仅用于预校验的任务实体。
-     *
-     * @param request 保存请求
-     * @return 预校验实体
-     */
-    private SysJobTaskDO buildPreviewTask(JobTaskSaveRequest request) {
-        SysJobTaskDO task = new SysJobTaskDO();
-        fillTask(task, request);
-        return task;
     }
 
     /**

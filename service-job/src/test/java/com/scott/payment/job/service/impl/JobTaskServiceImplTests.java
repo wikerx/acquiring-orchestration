@@ -1,10 +1,14 @@
 package com.scott.payment.job.service.impl;
 
-import com.scott.payment.component.job.enums.JobRunStatusEnum;
+import com.scott.payment.component.core.enums.ApiResultEnum;
 import com.scott.payment.component.core.exception.ServiceException;
-import com.scott.payment.job.executor.JobHandlerRegistry;
+import com.scott.payment.component.job.enums.JobExecuteModeEnum;
+import com.scott.payment.component.job.enums.JobRunStatusEnum;
+import com.scott.payment.component.job.executor.JobHandlerDescriptor;
+import com.scott.payment.job.api.internal.dto.JobTaskEditRequest;
 import com.scott.payment.job.api.internal.dto.JobTaskSaveRequest;
 import com.scott.payment.job.entity.SysJobTaskDO;
+import com.scott.payment.job.executor.JobHandlerRegistry;
 import com.scott.payment.job.mapper.SysJobTaskMapper;
 import com.scott.payment.job.service.JobTaskTimingService;
 import org.apache.ibatis.annotations.Update;
@@ -17,6 +21,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -119,12 +124,99 @@ class JobTaskServiceImplTests {
     }
 
     @Test
+    void editShouldUsePersistedStatusAndAllowLegacyMatchingStatus() {
+        SysJobTaskMapper mapper = mock(SysJobTaskMapper.class);
+        SysJobTaskDO task = task(14L);
+        task.setStatus("DISABLED");
+        when(mapper.selectById(14L)).thenReturn(task);
+        when(mapper.selectCount(any())).thenReturn(0L);
+        when(mapper.updateDefinition(task)).thenReturn(1);
+
+        JobTaskEditRequest request = systemTaskRequest();
+        request.setStatus("DISABLED");
+        request.setJobName("updated");
+        request.setCronExpression("0 0 * * * *");
+        SysJobTaskDO result = serviceWithHandler(mapper).updateTask(14L, request);
+
+        assertThat(result.getStatus()).isEqualTo("DISABLED");
+        assertThat(result.getNextTriggerTime()).isNull();
+        assertThat(result.getJobName()).isEqualTo("updated");
+        verify(mapper).updateDefinition(task);
+        verify(mapper, never()).updateById(any(SysJobTaskDO.class));
+    }
+
+    @Test
+    void editShouldRejectAConflictingLegacyStatusWithoutWriting() {
+        SysJobTaskMapper mapper = mock(SysJobTaskMapper.class);
+        SysJobTaskDO task = task(14L);
+        task.setStatus("DISABLED");
+        when(mapper.selectById(14L)).thenReturn(task);
+
+        assertThatThrownBy(() -> serviceWithHandler(mapper).updateTask(14L, systemTaskRequest()))
+                .isInstanceOfSatisfying(ServiceException.class,
+                        exception -> assertThat(exception.getCode()).isEqualTo(ApiResultEnum.FORBIDDEN.getCode()));
+        verify(mapper, never()).updateDefinition(any());
+    }
+
+    @Test
+    void staleDefinitionMustFailAndAnOmittedStatusMustKeepCurrentState() {
+        SysJobTaskMapper mapper = mock(SysJobTaskMapper.class);
+        SysJobTaskDO task = task(14L);
+        task.setCronExpression("0 0 * * * *");
+        when(mapper.selectById(14L)).thenReturn(task);
+        when(mapper.selectCount(any())).thenReturn(0L);
+        JobTaskEditRequest request = systemTaskRequest();
+        request.setStatus(null);
+
+        assertThatThrownBy(() -> serviceWithHandler(mapper).updateTask(14L, request))
+                .isInstanceOf(ServiceException.class)
+                .hasMessageContaining("job task changed");
+        assertThat(task.getStatus()).isEqualTo("ENABLED");
+        assertThat(task.getCronExpression()).isEqualTo("0 0 * * * *");
+        assertThat(task.getNextTriggerTime()).isNotNull();
+        verify(mapper).updateDefinition(task);
+    }
+
+    @Test
+    void explicitlyClearingCronShouldClearNextTriggerAndPreserveStatus() {
+        SysJobTaskMapper mapper = mock(SysJobTaskMapper.class);
+        SysJobTaskDO task = task(14L);
+        task.setCronExpression("0 0 * * * *");
+        task.setParams("{\"previous\":true}");
+        task.setDescription("old description");
+        when(mapper.selectById(14L)).thenReturn(task);
+        when(mapper.selectCount(any())).thenReturn(0L);
+        when(mapper.updateDefinition(task)).thenReturn(1);
+        JobTaskEditRequest request = systemTaskRequest();
+        request.setStatus(null);
+        request.setTriggerMode("MANUAL");
+        request.setCronExpression("");
+        request.setDescription("");
+
+        SysJobTaskDO result = serviceWithHandler(mapper).updateTask(14L, request);
+
+        assertThat(result.getStatus()).isEqualTo("ENABLED");
+        assertThat(result.getCronExpression()).isNull();
+        assertThat(result.getNextTriggerTime()).isNull();
+        assertThat(result.getParams()).isEqualTo("{\"previous\":true}");
+        assertThat(result.getDescription()).isNull();
+    }
+
+    private JobTaskServiceImpl serviceWithHandler(SysJobTaskMapper mapper) {
+        JobHandlerRegistry registry = mock(JobHandlerRegistry.class);
+        JobHandlerDescriptor handler = new JobHandlerDescriptor();
+        handler.setExecuteMode(JobExecuteModeEnum.SYNC);
+        when(registry.getRequiredDescriptor("exchangeRateVolatilityMonitorJob")).thenReturn(handler);
+        return new JobTaskServiceImpl(mapper, new JobTaskTimingServiceImpl(), registry);
+    }
+
+    @Test
     void disableTaskShouldPersistNullNextTriggerTimeWithoutTouchingLease() {
         SysJobTaskMapper mapper = mock(SysJobTaskMapper.class);
         JobTaskTimingService timingService = mock(JobTaskTimingService.class);
         SysJobTaskDO task = task(14L);
         when(mapper.selectById(14L)).thenReturn(task);
-        when(mapper.updateStatus(eq(14L), eq("DISABLED"), eq(null), eq("operator"), any(LocalDateTime.class)))
+        when(mapper.updateStatus(eq(14L), eq(7), eq("DISABLED"), eq(null), eq("operator"), any(LocalDateTime.class)))
                 .thenReturn(1);
         JobTaskServiceImpl service = new JobTaskServiceImpl(
                 mapper, timingService, mock(JobHandlerRegistry.class));
@@ -134,7 +226,7 @@ class JobTaskServiceImplTests {
         assertThat(result.getStatus()).isEqualTo("DISABLED");
         assertThat(result.getNextTriggerTime()).isNull();
         verify(mapper).updateStatus(
-                eq(14L), eq("DISABLED"), eq(null), eq("operator"), any(LocalDateTime.class));
+                eq(14L), eq(7), eq("DISABLED"), eq(null), eq("operator"), any(LocalDateTime.class));
     }
 
     @Test
@@ -200,7 +292,7 @@ class JobTaskServiceImplTests {
     @Test
     void updateStatusSqlShouldClearNextTriggerWithoutUpdatingLeaseColumns() throws NoSuchMethodException {
         Update update = SysJobTaskMapper.class
-                .getMethod("updateStatus", Long.class, String.class, LocalDateTime.class,
+                .getMethod("updateStatus", Long.class, Integer.class, String.class, LocalDateTime.class,
                         String.class, LocalDateTime.class)
                 .getAnnotation(Update.class);
         String sql = String.join(" ", update.value());
@@ -208,7 +300,7 @@ class JobTaskServiceImplTests {
         assertThat(sql).contains("next_trigger_time = #{nextTriggerTime}");
         assertThat(sql).doesNotContain("lock_owner");
         assertThat(sql).doesNotContain("lock_until");
-        assertThat(sql).doesNotContain("version =");
+        assertThat(sql).contains("version = version + 1", "AND version = #{version}");
     }
 
     private SysJobTaskDO task(Long id) {

@@ -174,11 +174,11 @@ public class JobDispatchService {
             LocalDateTime nextTriggerTime = jobTaskTimingService.calculateNextTriggerTime(task, triggerTime);
             if (fenced) {
                 if (!jobTaskService.markFencedScheduled(task.getId(), jobNodeContext.nodeId(), task.getLeaseEpoch(),
-                        triggerTime, nextTriggerTime)) {
+                        task.getNextTriggerTime(), triggerTime, nextTriggerTime)) {
                     throw new ServiceException(ApiResultEnum.NETWORK_BUSY.getCode(), "job execution lease was lost");
                 }
             } else {
-                jobTaskService.markScheduled(task.getId(), triggerTime, nextTriggerTime);
+                jobTaskService.markScheduled(task.getId(), task.getNextTriggerTime(), triggerTime, nextTriggerTime);
             }
         }
         SysJobRunLogDO runLog = jobRunLogService.createWaitingLog(task, context, JobParameterMasker.mask(paramsJson));

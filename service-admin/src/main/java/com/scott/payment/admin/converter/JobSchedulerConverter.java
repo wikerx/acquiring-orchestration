@@ -3,7 +3,7 @@ package com.scott.payment.admin.converter;
 import com.scott.payment.admin.client.job.dto.JobTaskRemoteSaveRequest;
 import com.scott.payment.admin.dto.export.JobRunLogExportRow;
 import com.scott.payment.admin.dto.monitor.JobRunLogResponse;
-import com.scott.payment.admin.dto.monitor.JobTaskSaveRequest;
+import com.scott.payment.admin.dto.monitor.JobTaskEditRequest;
 import org.mapstruct.Mapper;
 import org.mapstruct.Mapping;
 
@@ -21,7 +21,7 @@ public interface JobSchedulerConverter {
      * @return 内部服务保存请求
      */
     @Mapping(target = "operator", source = "operator")
-    JobTaskRemoteSaveRequest toRemoteSaveRequest(JobTaskSaveRequest request, String operator);
+    JobTaskRemoteSaveRequest toRemoteSaveRequest(JobTaskEditRequest request, String operator);
 
     /**
      * 运行日志响应 DTO 转导出行对象。

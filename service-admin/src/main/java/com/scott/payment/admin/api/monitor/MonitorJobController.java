@@ -6,6 +6,7 @@ import com.scott.payment.admin.dto.monitor.JobExecutionTrendResponse;
 import com.scott.payment.admin.dto.monitor.JobManualTriggerRequest;
 import com.scott.payment.admin.dto.monitor.JobTaskQueryRequest;
 import com.scott.payment.admin.dto.monitor.JobTaskResponse;
+import com.scott.payment.admin.dto.monitor.JobTaskEditRequest;
 import com.scott.payment.admin.dto.monitor.JobTaskSaveRequest;
 import com.scott.payment.component.core.auth.InternalAuthAccount;
 import com.scott.payment.component.core.auth.InternalAuthContextHolder;
@@ -112,7 +113,7 @@ public class MonitorJobController {
     @RequiresPermission("monitor:job:edit")
     @OperationLog(moduleName = "任务调度", businessType = OperationTypeConstants.UPDATE, operation = "更新任务定义")
     public CommonResult<JobTaskResponse> update(@PathVariable("taskId") Long taskId,
-                                                @RequestBody @Valid JobTaskSaveRequest request) {
+                                                @RequestBody @Valid JobTaskEditRequest request) {
         return success(adminJobSchedulerApplicationService.updateTask(taskId, request, currentOperatorName()));
     }
 
