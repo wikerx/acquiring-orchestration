@@ -62,6 +62,7 @@ docs/sql/*
 !docs/sql/20261127_01_acquiring_channel_method_scope_migration.sql
 !docs/sql/20261127_02_acquiring_card_brand_capabilities.sql
 !docs/sql/20261127_03_transaction_chinese_comments_repair.sql
+!docs/sql/20261212_01_merchant_grant_state_migration.sql
 !docs/sql/20261117_01_payment_link_schema.sql
 !docs/sql/20261117_02_payment_link_mail.sql
 !docs/sql/20261117_03_payment_link_permissions.sql

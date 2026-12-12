@@ -34,6 +34,7 @@ import com.scott.payment.component.db.auth.mapper.SysEmailVerificationRequestMap
 import com.scott.payment.component.db.auth.mapper.SysMenuMapper;
 import com.scott.payment.component.db.auth.mapper.SysMerchantUserMapper;
 import com.scott.payment.component.db.auth.mapper.SysMerchantUserRoleMapper;
+import com.scott.payment.component.db.auth.mapper.SysMerchantGrantStateMapper;
 import com.scott.payment.component.db.auth.mapper.SysMerchantMenuGrantMapper;
 import com.scott.payment.component.db.auth.mapper.SysMerchantPermissionGrantMapper;
 import com.scott.payment.component.db.auth.mapper.SysPermissionMapper;
@@ -118,6 +119,7 @@ public class AdminMerchantPrimaryAccountProvisioningService {
     private final SysEmailVerificationRequestMapper emailVerificationRequestMapper;
     private final AdminEmailService emailService;
     private final AdminConfigService configService;
+    private final SysMerchantGrantStateMapper merchantGrantStateMapper;
 
     /**
      * 创建管理端商户主账户开通服务。
@@ -138,7 +140,8 @@ public class AdminMerchantPrimaryAccountProvisioningService {
             SysMerchantPermissionGrantMapper merchantPermissionGrantMapper,
             SysEmailVerificationRequestMapper emailVerificationRequestMapper,
             AdminEmailService emailService,
-            AdminConfigService configService) {
+            AdminConfigService configService,
+            SysMerchantGrantStateMapper merchantGrantStateMapper) {
         this.appMapper = appMapper;
         this.userMapper = userMapper;
         this.accountMapper = accountMapper;
@@ -155,6 +158,7 @@ public class AdminMerchantPrimaryAccountProvisioningService {
         this.emailVerificationRequestMapper = emailVerificationRequestMapper;
         this.emailService = emailService;
         this.configService = configService;
+        this.merchantGrantStateMapper = merchantGrantStateMapper;
     }
 
     /**
@@ -375,6 +379,10 @@ public class AdminMerchantPrimaryAccountProvisioningService {
                                     String merchantId,
                                     LocalDateTime now,
                                     boolean fullAccess) {
+        merchantGrantStateMapper.lockForDefaultGrants(appId, merchantId);
+        if (merchantGrantStateMapper.isAdminManagedForUpdate(appId, merchantId)) {
+            return;
+        }
         List<SysMenuDO> menus = menuMapper.selectList(Wrappers.<SysMenuDO>lambdaQuery()
                 .eq(SysMenuDO::getAppId, appId)
                 .eq(SysMenuDO::getStatus, AuthConstants.ENABLED)
@@ -389,7 +397,7 @@ public class AdminMerchantPrimaryAccountProvisioningService {
                             .eq(SysMerchantMenuGrantDO::getAppId, appId)
                             .eq(SysMerchantMenuGrantDO::getMenuId, menu.getId())
                             .eq(SysMerchantMenuGrantDO::getDeleted, AuthConstants.NOT_DELETED)
-                            .last("LIMIT 1"));
+                            .last("LIMIT 1 FOR UPDATE"));
             if (existingGrant != null) {
                 if (!Integer.valueOf(AuthConstants.ENABLED).equals(existingGrant.getStatus())) {
                     existingGrant.setStatus(AuthConstants.ENABLED);
@@ -423,7 +431,7 @@ public class AdminMerchantPrimaryAccountProvisioningService {
                             .eq(SysMerchantPermissionGrantDO::getAppId, appId)
                             .eq(SysMerchantPermissionGrantDO::getPermissionId, permission.getId())
                             .eq(SysMerchantPermissionGrantDO::getDeleted, AuthConstants.NOT_DELETED)
-                            .last("LIMIT 1"));
+                            .last("LIMIT 1 FOR UPDATE"));
             if (existingGrant != null) {
                 if (!Integer.valueOf(AuthConstants.ENABLED).equals(existingGrant.getStatus())) {
                     existingGrant.setStatus(AuthConstants.ENABLED);

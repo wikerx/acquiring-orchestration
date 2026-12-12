@@ -16,6 +16,8 @@ import com.scott.payment.admin.dto.export.FundDeductionExportRow;
 import com.scott.payment.admin.dto.export.FundLedgerExportRow;
 import com.scott.payment.admin.dto.export.FundRechargeExportRow;
 import com.scott.payment.admin.service.AdminFundAccountService;
+import com.scott.payment.admin.service.AdminMerchantDataScope;
+import com.scott.payment.admin.service.AdminMerchantDataScopeResolver;
 import com.scott.payment.component.core.auth.InternalAuthAccount;
 import com.scott.payment.component.core.auth.InternalAuthContextHolder;
 import com.scott.payment.component.core.enums.ApiResultEnum;
@@ -46,6 +48,7 @@ public class AdminFundAccountApplicationService {
     private final ExcelExportService excelExportService;
     private final ExcelI18nMessageResolver excelI18nMessageResolver;
     private final ExcelLocaleResolver excelLocaleResolver;
+    private final AdminMerchantDataScopeResolver merchantDataScopeResolver;
 
     /**
      * 构造资金账户应用服务。
@@ -54,15 +57,18 @@ public class AdminFundAccountApplicationService {
      * @param excelExportService 分页 Excel 导出服务
      * @param excelI18nMessageResolver Excel 国际化标题解析器
      * @param excelLocaleResolver 当前请求语言解析器
+     * @param merchantDataScopeResolver 当前管理员的商户范围解析器
      */
     public AdminFundAccountApplicationService(AdminFundAccountService accountService,
                                               ExcelExportService excelExportService,
                                               ExcelI18nMessageResolver excelI18nMessageResolver,
-                                              ExcelLocaleResolver excelLocaleResolver) {
+                                              ExcelLocaleResolver excelLocaleResolver,
+                                              AdminMerchantDataScopeResolver merchantDataScopeResolver) {
         this.accountService = accountService;
         this.excelExportService = excelExportService;
         this.excelI18nMessageResolver = excelI18nMessageResolver;
         this.excelLocaleResolver = excelLocaleResolver;
+        this.merchantDataScopeResolver = merchantDataScopeResolver;
     }
 
     /**
@@ -72,7 +78,7 @@ public class AdminFundAccountApplicationService {
      * @return 资金账户分页结果
      */
     public PageResult<FundAccountResponse> pageAccounts(FundAccountQuery query) {
-        return accountService.pageAccounts(query);
+        return accountService.pageAccounts(query, currentMerchantScope());
     }
 
     /**
@@ -82,6 +88,7 @@ public class AdminFundAccountApplicationService {
      * @param response Excel 文件响应，写入后不再返回 JSON
      */
     public void exportAccounts(FundAccountQuery request, HttpServletResponse response) {
+        AdminMerchantDataScope scope = currentMerchantScope();
         FundAccountQuery query = request == null ? new FundAccountQuery() : request;
         Locale locale = excelLocaleResolver.resolveCurrentLocale();
         String titleKey = "excel.fund.title";
@@ -101,7 +108,7 @@ public class AdminFundAccountApplicationService {
                 .pageLoader(pageNo -> {
                     query.setPageNo(pageNo);
                     query.setPageSize(EXPORT_PAGE_SIZE);
-                    return accountService.pageAccounts(query).getRecords().stream().map(this::toExportRow).toList();
+                    return accountService.pageAccounts(query, scope).getRecords().stream().map(this::toExportRow).toList();
                 })
                 .build(), response);
     }
@@ -113,7 +120,7 @@ public class AdminFundAccountApplicationService {
      * @return 账户详情和能力快照
      */
     public FundAccountResponse getAccount(Long id) {
-        return accountService.getAccount(id);
+        return accountService.getAccount(id, currentMerchantScope());
     }
 
     /**
@@ -124,7 +131,7 @@ public class AdminFundAccountApplicationService {
      * @return 指定账户余额流水分页结果
      */
     public PageResult<FundLedgerResponse> pageLedgers(Long id, FundDetailQuery query) {
-        return accountService.pageLedgers(id, query);
+        return accountService.pageLedgers(id, query, currentMerchantScope());
     }
 
     /**
@@ -135,12 +142,13 @@ public class AdminFundAccountApplicationService {
      * @param response Excel 文件响应，写入后不再返回 JSON
      */
     public void exportLedgers(Long id, FundDetailQuery request, HttpServletResponse response) {
+        AdminMerchantDataScope scope = currentMerchantScope();
         FundDetailQuery query = request == null ? new FundDetailQuery() : request;
         exportPaged("excel.fund.ledgerTitle", FundLedgerExportRow.class,
                 pageNo -> {
                     query.setPageNo(pageNo);
                     query.setPageSize(EXPORT_PAGE_SIZE);
-                    return accountService.pageLedgers(id, query).getRecords().stream()
+                    return accountService.pageLedgers(id, query, scope).getRecords().stream()
                             .map(this::toLedgerExportRow).toList();
                 }, "accountId=" + id + ", keyword=" + query.getKeyword()
                         + ", balanceType=" + query.getBalanceType()
@@ -157,7 +165,7 @@ public class AdminFundAccountApplicationService {
      * @return 全局余额流水分页结果
      */
     public PageResult<FundLedgerResponse> pageAllLedgers(FundDetailQuery query) {
-        return accountService.pageAllLedgers(query);
+        return accountService.pageAllLedgers(query, currentMerchantScope());
     }
 
     /**
@@ -167,12 +175,13 @@ public class AdminFundAccountApplicationService {
      * @param response Excel 文件响应，写入后不再返回 JSON
      */
     public void exportAllLedgers(FundDetailQuery request, HttpServletResponse response) {
+        AdminMerchantDataScope scope = currentMerchantScope();
         FundDetailQuery query = request == null ? new FundDetailQuery() : request;
         exportPaged("excel.fund.ledgerTitle", FundLedgerExportRow.class,
                 pageNo -> {
                     query.setPageNo(pageNo);
                     query.setPageSize(EXPORT_PAGE_SIZE);
-                    return accountService.pageAllLedgers(query).getRecords().stream()
+                    return accountService.pageAllLedgers(query, scope).getRecords().stream()
                             .map(this::toLedgerExportRow).toList();
                 }, "merchantId=" + query.getMerchantId()
                         + ", accountNo=" + query.getAccountNo()
@@ -190,7 +199,7 @@ public class AdminFundAccountApplicationService {
      * @return 充值申请分页结果
      */
     public PageResult<FundRechargeResponse> pageRecharges(FundRechargeQuery query) {
-        return accountService.pageRecharges(query);
+        return accountService.pageRecharges(query, currentMerchantScope());
     }
 
     /**
@@ -201,7 +210,7 @@ public class AdminFundAccountApplicationService {
      */
     public FundRechargeResponse createRecharge(FundRechargeCreateRequest request) {
         Operator operator = currentOperator();
-        return accountService.createRecharge(request, operator.id(), operator.name(), operator.loginAccount());
+        return accountService.createRecharge(request, operator.id(), operator.name(), operator.loginAccount(), currentMerchantScope());
     }
 
     /**
@@ -213,7 +222,7 @@ public class AdminFundAccountApplicationService {
      */
     public FundRechargeResponse auditRecharge(Long id, String comment) {
         Operator operator = currentOperator();
-        return accountService.auditRecharge(id, comment, operator.id(), operator.name(), operator.loginAccount());
+        return accountService.auditRecharge(id, comment, operator.id(), operator.name(), operator.loginAccount(), currentMerchantScope());
     }
 
     /**
@@ -225,7 +234,7 @@ public class AdminFundAccountApplicationService {
      */
     public FundRechargeResponse recheckRecharge(Long id, String comment) {
         Operator operator = currentOperator();
-        return accountService.recheckRecharge(id, comment, operator.id(), operator.name(), operator.loginAccount());
+        return accountService.recheckRecharge(id, comment, operator.id(), operator.name(), operator.loginAccount(), currentMerchantScope());
     }
 
     /**
@@ -237,7 +246,7 @@ public class AdminFundAccountApplicationService {
      */
     public FundRechargeResponse rejectRecharge(Long id, String comment) {
         Operator operator = currentOperator();
-        return accountService.rejectRecharge(id, comment, operator.id(), operator.name(), operator.loginAccount());
+        return accountService.rejectRecharge(id, comment, operator.id(), operator.name(), operator.loginAccount(), currentMerchantScope());
     }
 
     /**
@@ -291,12 +300,13 @@ public class AdminFundAccountApplicationService {
      * @param response Excel 文件响应，写入后不再返回 JSON
      */
     public void exportRecharges(FundRechargeQuery request, HttpServletResponse response) {
+        AdminMerchantDataScope scope = currentMerchantScope();
         FundRechargeQuery query = request == null ? new FundRechargeQuery() : request;
         exportPaged("excel.fund.rechargeTitle", FundRechargeExportRow.class,
                 pageNo -> {
                     query.setPageNo(pageNo);
                     query.setPageSize(EXPORT_PAGE_SIZE);
-                    return accountService.pageRecharges(query).getRecords().stream()
+                    return accountService.pageRecharges(query, scope).getRecords().stream()
                             .map(this::toRechargeExportRow).toList();
                 }, "keyword=" + query.getKeyword() + ", merchantId=" + query.getMerchantId()
                         + ", rechargeStatus=" + query.getRechargeStatus(), response);
@@ -306,14 +316,14 @@ public class AdminFundAccountApplicationService {
      * 分页查询账户扣减申请及审批状态。
      */
     public PageResult<FundDeductionResponse> pageDeductions(FundDeductionQuery query) {
-        return accountService.pageDeductions(query);
+        return accountService.pageDeductions(query, currentMerchantScope());
     }
 
     /**
      * 查询账户扣减申请详情。
      */
     public FundDeductionResponse getDeduction(Long id) {
-        return accountService.getDeduction(id);
+        return accountService.getDeduction(id, currentMerchantScope());
     }
 
     /**
@@ -321,7 +331,7 @@ public class AdminFundAccountApplicationService {
      */
     public FundDeductionResponse createDeduction(FundDeductionCreateRequest request) {
         Operator operator = currentOperator();
-        return accountService.createDeduction(request, operator.id(), operator.name(), operator.loginAccount());
+        return accountService.createDeduction(request, operator.id(), operator.name(), operator.loginAccount(), currentMerchantScope());
     }
 
     /**
@@ -329,7 +339,7 @@ public class AdminFundAccountApplicationService {
      */
     public FundDeductionResponse auditDeduction(Long id, String comment) {
         Operator operator = currentOperator();
-        return accountService.auditDeduction(id, comment, operator.id(), operator.name(), operator.loginAccount());
+        return accountService.auditDeduction(id, comment, operator.id(), operator.name(), operator.loginAccount(), currentMerchantScope());
     }
 
     /**
@@ -337,7 +347,7 @@ public class AdminFundAccountApplicationService {
      */
     public FundDeductionResponse recheckDeduction(Long id, String comment) {
         Operator operator = currentOperator();
-        return accountService.recheckDeduction(id, comment, operator.id(), operator.name(), operator.loginAccount());
+        return accountService.recheckDeduction(id, comment, operator.id(), operator.name(), operator.loginAccount(), currentMerchantScope());
     }
 
     /**
@@ -345,19 +355,20 @@ public class AdminFundAccountApplicationService {
      */
     public FundDeductionResponse rejectDeduction(Long id, String comment) {
         Operator operator = currentOperator();
-        return accountService.rejectDeduction(id, comment, operator.id(), operator.name(), operator.loginAccount());
+        return accountService.rejectDeduction(id, comment, operator.id(), operator.name(), operator.loginAccount(), currentMerchantScope());
     }
 
     /**
      * 按筛选条件导出全部账户扣减申请及审批信息。
      */
     public void exportDeductions(FundDeductionQuery request, HttpServletResponse response) {
+        AdminMerchantDataScope scope = currentMerchantScope();
         FundDeductionQuery query = request == null ? new FundDeductionQuery() : request;
         exportPaged("excel.fund.deductionTitle", FundDeductionExportRow.class,
                 pageNo -> {
                     query.setPageNo(pageNo);
                     query.setPageSize(EXPORT_PAGE_SIZE);
-                    return accountService.pageDeductions(query).getRecords().stream()
+                    return accountService.pageDeductions(query, scope).getRecords().stream()
                             .map(this::toDeductionExportRow).toList();
                 }, "keyword=" + query.getKeyword() + ", merchantId=" + query.getMerchantId()
                         + ", deductionCategory=" + query.getDeductionCategory()
@@ -418,7 +429,7 @@ public class AdminFundAccountApplicationService {
                                                     String targetStatus) {
         Operator operator = currentOperator();
         return accountService.changeAccountStatus(id, request.getAccountVersion(), targetStatus,
-                request.getReason(), operator.id(), operator.name());
+                request.getReason(), operator.id(), operator.name(), currentMerchantScope());
     }
 
     /**
@@ -493,6 +504,11 @@ public class AdminFundAccountApplicationService {
                 .pageSize(EXPORT_PAGE_SIZE)
                 .pageLoader(pageLoader::apply)
                 .build(), response);
+    }
+
+    /** 从当前登录账号获取资金操作使用的商户数据范围。 */
+    private AdminMerchantDataScope currentMerchantScope() {
+        return merchantDataScopeResolver.resolve(InternalAuthContextHolder.get());
     }
 
     /**

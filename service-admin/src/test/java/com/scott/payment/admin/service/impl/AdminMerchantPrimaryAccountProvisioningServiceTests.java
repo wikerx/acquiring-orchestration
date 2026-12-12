@@ -27,6 +27,7 @@ import com.scott.payment.component.db.auth.mapper.SysEmailVerificationRequestMap
 import com.scott.payment.component.db.auth.mapper.SysMenuMapper;
 import com.scott.payment.component.db.auth.mapper.SysMerchantUserMapper;
 import com.scott.payment.component.db.auth.mapper.SysMerchantUserRoleMapper;
+import com.scott.payment.component.db.auth.mapper.SysMerchantGrantStateMapper;
 import com.scott.payment.component.db.auth.mapper.SysMerchantMenuGrantMapper;
 import com.scott.payment.component.db.auth.mapper.SysMerchantPermissionGrantMapper;
 import com.scott.payment.component.db.auth.mapper.SysPermissionMapper;
@@ -35,7 +36,8 @@ import com.scott.payment.component.db.auth.mapper.SysRoleMenuMapper;
 import com.scott.payment.component.db.auth.mapper.SysRolePermissionMapper;
 import com.scott.payment.component.db.auth.mapper.SysUserMapper;
 import com.scott.payment.component.mq.enums.EmailDeliveryStatus;
-import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 
 import java.util.List;
@@ -46,6 +48,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -54,8 +57,9 @@ import static org.mockito.Mockito.when;
  */
 class AdminMerchantPrimaryAccountProvisioningServiceTests {
 
-    @Test
-    void shouldProvisionPendingMerchantAdministratorAndSendActivationNotice() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void shouldProvisionPendingAdministratorAndRespectExistingPlatformGrants(boolean adminManaged) {
         SysAppMapper appMapper = mock(SysAppMapper.class);
         SysUserMapper userMapper = mock(SysUserMapper.class);
         SysAccountMapper accountMapper = mock(SysAccountMapper.class);
@@ -72,6 +76,8 @@ class AdminMerchantPrimaryAccountProvisioningServiceTests {
         SysEmailVerificationRequestMapper verificationRequestMapper = mock(SysEmailVerificationRequestMapper.class);
         AdminEmailService emailService = mock(AdminEmailService.class);
         AdminConfigService configService = mock(AdminConfigService.class);
+        SysMerchantGrantStateMapper grantStateMapper = mock(SysMerchantGrantStateMapper.class);
+        when(grantStateMapper.isAdminManagedForUpdate(2L, "M10001")).thenReturn(adminManaged);
 
         SysAppDO merchantApp = new SysAppDO();
         merchantApp.setId(2L);
@@ -95,7 +101,7 @@ class AdminMerchantPrimaryAccountProvisioningServiceTests {
                         menuMapper, permissionMapper, roleMenuMapper, rolePermissionMapper,
                         merchantUserMapper, merchantUserRoleMapper,
                         merchantMenuGrantMapper, merchantPermissionGrantMapper,
-                        verificationRequestMapper, emailService, configService
+                        verificationRequestMapper, emailService, configService, grantStateMapper
                 );
 
         service.provisionOnboardingAccess(merchant());
@@ -106,8 +112,14 @@ class AdminMerchantPrimaryAccountProvisioningServiceTests {
         assertThat(roleCaptor.getValue().getMerchantId()).isEqualTo("M10001");
         verify(roleMenuMapper).insert(any(SysRoleMenuDO.class));
         verify(rolePermissionMapper).insert(any(SysRolePermissionDO.class));
-        verify(merchantMenuGrantMapper).insert(any(SysMerchantMenuGrantDO.class));
-        verify(merchantPermissionGrantMapper).insert(any(SysMerchantPermissionGrantDO.class));
+        verify(grantStateMapper).lockForDefaultGrants(2L, "M10001");
+        if (adminManaged) {
+            verify(merchantMenuGrantMapper, never()).insert(any(SysMerchantMenuGrantDO.class));
+            verify(merchantPermissionGrantMapper, never()).insert(any(SysMerchantPermissionGrantDO.class));
+        } else {
+            verify(merchantMenuGrantMapper).insert(any(SysMerchantMenuGrantDO.class));
+            verify(merchantPermissionGrantMapper).insert(any(SysMerchantPermissionGrantDO.class));
+        }
 
         ArgumentCaptor<SysAccountDO> accountCaptor = ArgumentCaptor.forClass(SysAccountDO.class);
         verify(accountMapper).insert(accountCaptor.capture());

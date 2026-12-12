@@ -18,6 +18,8 @@ import com.scott.payment.component.db.auth.entity.SysMenuDO;
 import com.scott.payment.component.db.auth.entity.SysPermissionDO;
 import com.scott.payment.component.db.auth.mapper.BaseMerchantInfoMapper;
 import com.scott.payment.component.db.auth.mapper.SysAppMapper;
+import com.scott.payment.component.db.auth.mapper.SysMerchantGrantStateMapper;
+import com.scott.payment.component.db.auth.mapper.SysMerchantGrantStateMapper.GrantEntry;
 import com.scott.payment.component.db.auth.mapper.SysMerchantMenuGrantMapper;
 import com.scott.payment.component.db.auth.mapper.SysMerchantPermissionGrantMapper;
 import com.scott.payment.component.db.auth.mapper.SysMenuMapper;
@@ -52,6 +54,7 @@ public class AdminMerchantMenuGrantServiceImpl implements AdminMerchantMenuGrant
     private final SysMerchantMenuGrantMapper sysMerchantMenuGrantMapper;
     private final SysMerchantPermissionGrantMapper sysMerchantPermissionGrantMapper;
     private final BaseMerchantInfoMapper baseMerchantInfoMapper;
+    private final SysMerchantGrantStateMapper merchantGrantStateMapper;
 
     /**
      * 创建商户菜单授权领域服务。
@@ -62,19 +65,22 @@ public class AdminMerchantMenuGrantServiceImpl implements AdminMerchantMenuGrant
      * @param sysMerchantMenuGrantMapper 商户菜单授权 Mapper
      * @param sysMerchantPermissionGrantMapper 商户权限授权 Mapper
      * @param baseMerchantInfoMapper 商户资料 Mapper
+     * @param merchantGrantStateMapper 商户授权状态 Mapper
      */
     public AdminMerchantMenuGrantServiceImpl(SysAppMapper sysAppMapper,
                                              SysMenuMapper sysMenuMapper,
                                              SysPermissionMapper sysPermissionMapper,
                                              SysMerchantMenuGrantMapper sysMerchantMenuGrantMapper,
                                              SysMerchantPermissionGrantMapper sysMerchantPermissionGrantMapper,
-                                             BaseMerchantInfoMapper baseMerchantInfoMapper) {
+                                             BaseMerchantInfoMapper baseMerchantInfoMapper,
+                                             SysMerchantGrantStateMapper merchantGrantStateMapper) {
         this.sysAppMapper = sysAppMapper;
         this.sysMenuMapper = sysMenuMapper;
         this.sysPermissionMapper = sysPermissionMapper;
         this.sysMerchantMenuGrantMapper = sysMerchantMenuGrantMapper;
         this.sysMerchantPermissionGrantMapper = sysMerchantPermissionGrantMapper;
         this.baseMerchantInfoMapper = baseMerchantInfoMapper;
+        this.merchantGrantStateMapper = merchantGrantStateMapper;
     }
 
     /**
@@ -92,8 +98,10 @@ public class AdminMerchantMenuGrantServiceImpl implements AdminMerchantMenuGrant
         response.setMerchantId(normalizedMerchantId);
         response.setMenus(loadMerchantMenuTree(merchantApp.getId()));
         response.setPermissions(loadMerchantPermissions(merchantApp.getId()));
-        response.setCheckedMenuIds(loadCheckedMenuIds(merchantApp.getId(), normalizedMerchantId));
-        List<SysPermissionDO> checkedPermissions = loadCheckedPermissions(merchantApp.getId(), normalizedMerchantId);
+        List<GrantEntry> grants = merchantGrantStateMapper.selectEffectiveGrants(merchantApp.getId(), normalizedMerchantId);
+        response.setCheckedMenuIds(selectedGrantIds(grants, "MENU"));
+        List<SysPermissionDO> checkedPermissions = loadCheckedPermissions(
+                merchantApp.getId(), selectedGrantIds(grants, "PERMISSION"));
         response.setCheckedPermissionIds(checkedPermissions.stream().map(SysPermissionDO::getId).toList());
         response.setCheckedPermissionCodes(checkedPermissions.stream()
                 .map(SysPermissionDO::getPermissionCode)
@@ -121,6 +129,7 @@ public class AdminMerchantMenuGrantServiceImpl implements AdminMerchantMenuGrant
         validateMenuIds(merchantApp.getId(), menuIds);
         validatePermissionIds(merchantApp.getId(), permissionIds);
         validatePermissionMenuScope(merchantApp.getId(), menuIds, permissionIds);
+        merchantGrantStateMapper.markAdminManaged(merchantApp.getId(), normalizedMerchantId);
         softDeleteMenuGrants(merchantApp.getId(), normalizedMerchantId);
         softDeletePermissionGrants(merchantApp.getId(), normalizedMerchantId);
         LocalDateTime now = LocalDateTime.now();
@@ -199,36 +208,13 @@ public class AdminMerchantMenuGrantServiceImpl implements AdminMerchantMenuGrant
                 .toList();
     }
 
-    /**
-     * 加载指定商户当前已授权的菜单主键。
-     */
-    private List<Long> loadCheckedMenuIds(Long appId, String merchantId) {
-        return sysMerchantMenuGrantMapper.selectList(
-                        Wrappers.<SysMerchantMenuGrantDO>lambdaQuery()
-                                .eq(SysMerchantMenuGrantDO::getAppId, appId)
-                                .eq(SysMerchantMenuGrantDO::getMerchantId, merchantId)
-                                .eq(SysMerchantMenuGrantDO::getStatus, AuthConstants.ENABLED)
-                                .eq(SysMerchantMenuGrantDO::getDeleted, AuthConstants.NOT_DELETED)
-                ).stream()
-                .map(SysMerchantMenuGrantDO::getMenuId)
-                .filter(Objects::nonNull)
-                .toList();
+    /** 从同一授权快照提取已选中的菜单或资源主键。 */
+    private List<Long> selectedGrantIds(List<GrantEntry> grants, String kind) {
+        return grants.stream().filter(grant -> kind.equals(grant.kind())).map(GrantEntry::resourceId).toList();
     }
 
-    /**
-     * 加载指定商户当前已授权的权限记录。
-     */
-    private List<SysPermissionDO> loadCheckedPermissions(Long appId, String merchantId) {
-        List<Long> permissionIds = sysMerchantPermissionGrantMapper.selectList(
-                        Wrappers.<SysMerchantPermissionGrantDO>lambdaQuery()
-                                .eq(SysMerchantPermissionGrantDO::getAppId, appId)
-                                .eq(SysMerchantPermissionGrantDO::getMerchantId, merchantId)
-                                .eq(SysMerchantPermissionGrantDO::getStatus, AuthConstants.ENABLED)
-                                .eq(SysMerchantPermissionGrantDO::getDeleted, AuthConstants.NOT_DELETED)
-                ).stream()
-                .map(SysMerchantPermissionGrantDO::getPermissionId)
-                .filter(Objects::nonNull)
-                .toList();
+    /** 加载已授权的资源权限记录。 */
+    private List<SysPermissionDO> loadCheckedPermissions(Long appId, List<Long> permissionIds) {
         if (permissionIds.isEmpty()) {
             return Collections.emptyList();
         }
@@ -310,6 +296,7 @@ public class AdminMerchantMenuGrantServiceImpl implements AdminMerchantMenuGrant
                         .eq(SysMerchantMenuGrantDO::getAppId, appId)
                         .eq(SysMerchantMenuGrantDO::getMerchantId, merchantId)
                         .eq(SysMerchantMenuGrantDO::getDeleted, AuthConstants.NOT_DELETED)
+                        .last("FOR UPDATE")
         ).forEach(grant -> {
             grant.setDeleted(grant.getId());
             grant.setStatus(AuthConstants.DISABLED);
@@ -327,6 +314,7 @@ public class AdminMerchantMenuGrantServiceImpl implements AdminMerchantMenuGrant
                         .eq(SysMerchantPermissionGrantDO::getAppId, appId)
                         .eq(SysMerchantPermissionGrantDO::getMerchantId, merchantId)
                         .eq(SysMerchantPermissionGrantDO::getDeleted, AuthConstants.NOT_DELETED)
+                        .last("FOR UPDATE")
         ).forEach(grant -> {
             grant.setDeleted(grant.getId());
             grant.setStatus(AuthConstants.DISABLED);

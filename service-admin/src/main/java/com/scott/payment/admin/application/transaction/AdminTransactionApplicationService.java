@@ -210,7 +210,7 @@ public class AdminTransactionApplicationService {
      * @return 主单分页结果
      */
     public PageResult<TransactionOrderResponse> pageOrders(TransactionPageQuery query) {
-        return transactionQueryService.pageOrders(query);
+        return transactionQueryService.pageOrders(query, currentMerchantScope());
     }
 
     /**
@@ -220,12 +220,12 @@ public class AdminTransactionApplicationService {
      * @return 主单分页和全量统计
      */
     public TransactionOrderSearchResponse searchOrders(TransactionPageQuery query) {
-        return transactionQueryService.searchOrders(query);
+        return transactionQueryService.searchOrders(query, currentMerchantScope());
     }
 
     /** 查询交易主单全量统计。 */
     public TransactionOrderSummaryResponse summarizeOrders(TransactionPageQuery query) {
-        return transactionQueryService.summarizeOrders(query);
+        return transactionQueryService.summarizeOrders(query, currentMerchantScope());
     }
 
     /**
@@ -236,12 +236,13 @@ public class AdminTransactionApplicationService {
      * @param response HTTP 响应
      */
     public void exportOrders(TransactionPageQuery query, String operator, HttpServletResponse response) {
+        AdminMerchantDataScope scope = currentMerchantScope();
         runExport(operator, () -> {
             Locale locale = excelLocaleResolver.resolveCurrentLocale();
             exportPagedExcel(
                     "excel.transaction.order.title",
                     TransactionOrderExportRow.class,
-                    pageNo -> loadOrderExportPage(query, pageNo, locale),
+                    pageNo -> loadOrderExportPage(query, pageNo, locale, scope),
                     querySummary(query, locale), operator, locale, response);
         });
     }
@@ -253,7 +254,7 @@ public class AdminTransactionApplicationService {
      * @return 动作单分页结果
      */
     public PageResult<TransactionOperationResponse> pageOperations(TransactionPageQuery query) {
-        return transactionQueryService.pageOperations(query);
+        return transactionQueryService.pageOperations(query, currentMerchantScope());
     }
 
     /**
@@ -264,12 +265,13 @@ public class AdminTransactionApplicationService {
      * @param response HTTP 响应
      */
     public void exportOperations(TransactionPageQuery query, String operator, HttpServletResponse response) {
+        AdminMerchantDataScope scope = currentMerchantScope();
         runExport(operator, () -> {
             Locale locale = excelLocaleResolver.resolveCurrentLocale();
             exportPagedExcel(
                     "excel.transaction.operation.title",
                     TransactionOperationExportRow.class,
-                    pageNo -> loadOperationExportPage(query, pageNo, locale),
+                    pageNo -> loadOperationExportPage(query, pageNo, locale, scope),
                     querySummary(query, locale), operator, locale, response);
         });
     }
@@ -281,12 +283,12 @@ public class AdminTransactionApplicationService {
      * @return 动作单分页与统计结果
      */
     public TransactionOperationSearchResponse searchOperations(TransactionPageQuery query) {
-        return transactionQueryService.searchOperations(query);
+        return transactionQueryService.searchOperations(query, currentMerchantScope());
     }
 
     /** 查询交易动作全量统计。 */
     public TransactionOperationSummaryResponse summarizeOperations(TransactionPageQuery query) {
-        return transactionQueryService.summarizeOperations(query);
+        return transactionQueryService.summarizeOperations(query, currentMerchantScope());
     }
 
     /**
@@ -452,7 +454,8 @@ public class AdminTransactionApplicationService {
     public TransactionDetailResponse detail(String transactionId,
                                             LocalDateTime transactionDateTime,
                                             LocalDateTime rootTransactionDateTime) {
-        return transactionQueryService.detail(transactionId, transactionDateTime, rootTransactionDateTime);
+        return transactionQueryService.detail(
+                transactionId, transactionDateTime, rootTransactionDateTime, currentMerchantScope());
     }
 
     /**
@@ -461,7 +464,8 @@ public class AdminTransactionApplicationService {
     public TransactionDetailResponse detailSummary(String transactionId,
                                                    LocalDateTime transactionDateTime,
                                                    LocalDateTime rootTransactionDateTime) {
-        return transactionQueryService.detailSummary(transactionId, transactionDateTime, rootTransactionDateTime);
+        return transactionQueryService.detailSummary(
+                transactionId, transactionDateTime, rootTransactionDateTime, currentMerchantScope());
     }
 
     /**
@@ -475,7 +479,7 @@ public class AdminTransactionApplicationService {
             long pageNo,
             long pageSize) {
         return transactionQueryService.pageDetailRecords(
-                transactionId, transactionDateTime, rootTransactionDateTime, section, pageNo, pageSize);
+                transactionId, transactionDateTime, rootTransactionDateTime, section, pageNo, pageSize, currentMerchantScope());
     }
 
     /**
@@ -488,7 +492,7 @@ public class AdminTransactionApplicationService {
             String recordType,
             String recordId) {
         return transactionQueryService.detailRecordPayload(
-                transactionId, transactionDateTime, rootTransactionDateTime, recordType, recordId);
+                transactionId, transactionDateTime, rootTransactionDateTime, recordType, recordId, currentMerchantScope());
     }
 
     /**
@@ -548,7 +552,7 @@ public class AdminTransactionApplicationService {
      * @return 商户通知任务分页结果
      */
     public PageResult<MerchantNotificationResponse> pageMerchantNotifications(MerchantNotificationQuery query) {
-        return transactionQueryService.pageMerchantNotifications(query);
+        return transactionQueryService.pageMerchantNotifications(query, currentMerchantScope());
     }
 
     /**
@@ -560,7 +564,7 @@ public class AdminTransactionApplicationService {
      */
     public MerchantNotificationDetailResponse merchantNotificationDetail(String notifyId,
                                                                           LocalDateTime transactionDateTime) {
-        return transactionQueryService.merchantNotificationDetail(notifyId, transactionDateTime);
+        return transactionQueryService.merchantNotificationDetail(notifyId, transactionDateTime, currentMerchantScope());
     }
 
     /**
@@ -578,7 +582,7 @@ public class AdminTransactionApplicationService {
             long pageNo,
             long pageSize) {
         return transactionQueryService.pageMerchantNotificationDeliveryLogs(
-                notifyId, transactionDateTime, pageNo, pageSize);
+                notifyId, transactionDateTime, pageNo, pageSize, currentMerchantScope());
     }
 
     /**
@@ -589,12 +593,13 @@ public class AdminTransactionApplicationService {
      * @param response HTTP 响应
      */
     public void exportMerchantNotifications(MerchantNotificationQuery query, String operator, HttpServletResponse response) {
+        AdminMerchantDataScope scope = currentMerchantScope();
         runExport(operator, () -> {
             Locale locale = excelLocaleResolver.resolveCurrentLocale();
             exportPagedExcel(
                     "excel.transaction.notification.title",
                     TransactionMerchantNotificationExportRow.class,
-                    pageNo -> loadMerchantNotificationExportPage(query, pageNo),
+                    pageNo -> loadMerchantNotificationExportPage(query, pageNo, scope),
                     notificationQuerySummary(query, locale), operator, locale, response);
         });
     }
@@ -605,15 +610,17 @@ public class AdminTransactionApplicationService {
      * @param sourceQuery 原始页面查询条件
      * @param pageNo 导出分页页码
      * @param locale 导出语言
+     * @param scope 当前操作员的商户范围
      * @return 已转换为 Excel 行模型的交易主单
      */
     private List<TransactionOrderExportRow> loadOrderExportPage(TransactionPageQuery sourceQuery,
                                                                 int pageNo,
-                                                                Locale locale) {
+                                                                Locale locale,
+                                                                AdminMerchantDataScope scope) {
         TransactionPageQuery query = copyTransactionQuery(sourceQuery);
         query.setPageNo(pageNo);
         query.setPageSize(EXPORT_PAGE_SIZE);
-        return transactionQueryService.pageOrders(query).getRecords().stream()
+        return transactionQueryService.pageOrders(query, scope).getRecords().stream()
                 .map(row -> toOrderExportRow(row, locale))
                 .toList();
     }
@@ -624,15 +631,17 @@ public class AdminTransactionApplicationService {
      * @param sourceQuery 原始页面查询条件
      * @param pageNo 导出分页页码
      * @param locale 导出语言
+     * @param scope 当前操作员的商户范围
      * @return 已转换为 Excel 行模型的交易动作
      */
     private List<TransactionOperationExportRow> loadOperationExportPage(TransactionPageQuery sourceQuery,
                                                                         int pageNo,
-                                                                        Locale locale) {
+                                                                        Locale locale,
+                                                                        AdminMerchantDataScope scope) {
         TransactionPageQuery query = copyTransactionQuery(sourceQuery);
         query.setPageNo(pageNo);
         query.setPageSize(EXPORT_PAGE_SIZE);
-        return transactionQueryService.pageOperations(query).getRecords().stream()
+        return transactionQueryService.pageOperations(query, scope).getRecords().stream()
                 .map(row -> toOperationExportRow(row, locale))
                 .toList();
     }
@@ -642,16 +651,22 @@ public class AdminTransactionApplicationService {
      *
      * @param sourceQuery 原始页面查询条件
      * @param pageNo 导出分页页码
+     * @param scope 当前操作员的商户范围
      * @return 已转换为 Excel 行模型的商户通知任务
      */
     private List<TransactionMerchantNotificationExportRow> loadMerchantNotificationExportPage(
-            MerchantNotificationQuery sourceQuery, int pageNo) {
+            MerchantNotificationQuery sourceQuery, int pageNo, AdminMerchantDataScope scope) {
         MerchantNotificationQuery query = copyNotificationQuery(sourceQuery);
         query.setPageNo(pageNo);
         query.setPageSize(EXPORT_PAGE_SIZE);
-        return transactionQueryService.pageMerchantNotifications(query).getRecords().stream()
+        return transactionQueryService.pageMerchantNotifications(query, scope).getRecords().stream()
                 .map(this::toMerchantNotificationExportRow)
                 .toList();
+    }
+
+    /** 从当前可信会话解析管理端账号的商户范围。 */
+    private AdminMerchantDataScope currentMerchantScope() {
+        return merchantDataScopeResolver.resolve(InternalAuthContextHolder.get());
     }
 
     /**

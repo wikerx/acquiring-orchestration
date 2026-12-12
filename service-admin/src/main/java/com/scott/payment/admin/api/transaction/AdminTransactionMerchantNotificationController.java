@@ -132,7 +132,7 @@ public class AdminTransactionMerchantNotificationController {
     @RequiresPermission("transaction:merchant-notification:retry")
     @OperationLog(moduleName = "商户回调记录", businessType = OperationTypeConstants.UPDATE, operation = "人工重发商户终态回调")
     public CommonResult<String> retry(@Valid @RequestBody MerchantNotificationRetryRequest request) {
-        return success(retryApplicationService.retry(request, currentOperatorName()));
+        return success(retryApplicationService.retry(request));
     }
 
     /**

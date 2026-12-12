@@ -614,30 +614,21 @@ public class JdbcAdminTransactionQueryService implements AdminTransactionQuerySe
     }
 
     /**
-     * 在 transaction 逻辑数据源按时间范围分页查询交易主单。
-     *
-     * @param query 商户、交易号、状态、金额、时间范围和分页条件
-     * @return ShardingSphere 归并后的交易主单分页结果
-     */
-    @Override
-    public PageResult<TransactionOrderResponse> pageOrders(TransactionPageQuery query) {
-        TransactionPageQuery safeQuery = normalize(query);
-        if (isEmptyTimeRange(safeQuery.getBeginTime(), safeQuery.getEndTime())) {
-            return emptyPage(safeQuery);
-        }
-        return executeRead(false, () -> pageOrdersNormalized(safeQuery));
-    }
-
-    /**
      * 按任务创建时冻结的商户范围分页查询交易主单，有限范围绝不回退全量。
      */
     @Override
     public PageResult<TransactionOrderResponse> pageOrdersForExport(
             TransactionPageQuery query, AdminMerchantDataScope dataScope) {
+        return pageOrders(query, dataScope);
+    }
+
+    /** 按可信商户范围查询分页数据及总数。 */
+    @Override
+    public PageResult<TransactionOrderResponse> pageOrders(
+            TransactionPageQuery query, AdminMerchantDataScope dataScope) {
         TransactionPageQuery safeQuery = normalize(query);
-        AdminMerchantDataScope scope = requireExportScope(dataScope);
-        if (isEmptyTimeRange(safeQuery.getBeginTime(), safeQuery.getEndTime())
-                || scope.empty() || !scopeAllowsMerchantFilter(safeQuery.getMerchantId(), scope)) {
+        AdminMerchantDataScope scope = requireDataScope(dataScope);
+        if (!hasScopedRows(safeQuery.getBeginTime(), safeQuery.getEndTime(), safeQuery.getMerchantId(), scope)) {
             return emptyPage(safeQuery);
         }
         return executeRead(false, () -> pageOrdersNormalized(safeQuery, scope));
@@ -650,35 +641,38 @@ public class JdbcAdminTransactionQueryService implements AdminTransactionQuerySe
      * @return 主单分页和全量统计
      */
     @Override
-    public TransactionOrderSearchResponse searchOrders(TransactionPageQuery query) {
+    public TransactionOrderSearchResponse searchOrders(TransactionPageQuery query, AdminMerchantDataScope dataScope) {
         TransactionPageQuery safeQuery = normalize(query);
-        if (isEmptyTimeRange(safeQuery.getBeginTime(), safeQuery.getEndTime())) {
+        AdminMerchantDataScope scope = requireDataScope(dataScope);
+        if (!hasScopedRows(safeQuery.getBeginTime(), safeQuery.getEndTime(), safeQuery.getMerchantId(), scope)) {
             TransactionOrderSearchResponse response = new TransactionOrderSearchResponse();
             response.setPage(emptyPage(safeQuery));
             response.setSummary(new TransactionOrderSummaryResponse());
             return response;
         }
-        return executeRead(false, () -> searchOrdersNormalized(safeQuery));
+        return executeRead(false, () -> searchOrdersNormalized(safeQuery, scope));
     }
 
     @Override
-    public TransactionOrderSummaryResponse summarizeOrders(TransactionPageQuery query) {
+    public TransactionOrderSummaryResponse summarizeOrders(TransactionPageQuery query, AdminMerchantDataScope dataScope) {
         TransactionPageQuery safeQuery = normalize(query);
-        if (isEmptyTimeRange(safeQuery.getBeginTime(), safeQuery.getEndTime())) {
+        AdminMerchantDataScope scope = requireDataScope(dataScope);
+        if (!hasScopedRows(safeQuery.getBeginTime(), safeQuery.getEndTime(), safeQuery.getMerchantId(), scope)) {
             return new TransactionOrderSummaryResponse();
         }
-        return executeRead(false, () -> orderSummary(safeQuery));
+        return executeRead(false, () -> orderSummary(safeQuery, scope));
     }
 
     /**
      * 分页查询并规范化交易订单摘要。
      */
-    private TransactionOrderSearchResponse searchOrdersNormalized(TransactionPageQuery safeQuery) {
-        TransactionOrderSummaryResponse summary = orderSummary(safeQuery);
+    private TransactionOrderSearchResponse searchOrdersNormalized(
+            TransactionPageQuery safeQuery, AdminMerchantDataScope scope) {
+        TransactionOrderSummaryResponse summary = orderSummary(safeQuery, scope);
         long offset = offset(safeQuery);
         long limit = safeQuery.safePageSize();
         List<TransactionOrderResponse> rows = offset < summary.getTotalCount()
-                ? selectOrders(TRANSACTION_ORDER_TABLE, safeQuery, offset, limit)
+                ? selectOrders(TRANSACTION_ORDER_TABLE, safeQuery, offset, limit, scope)
                 : List.of();
         enrichOrderThreeDs(rows);
         TransactionOrderSearchResponse response = new TransactionOrderSearchResponse();
@@ -686,23 +680,6 @@ public class JdbcAdminTransactionQueryService implements AdminTransactionQuerySe
                 summary.getTotalCount(), safeQuery.safePageNo(), safeQuery.safePageSize(), rows));
         response.setSummary(summary);
         return response;
-    }
-
-    /**
-     * 在已归一化时间范围内执行逻辑表分页。
-     *
-     * @param safeQuery 已校验页码、页大小和 transaction_date_time 范围的查询
-     * @return 全季度总数和当前页记录
-     */
-    private PageResult<TransactionOrderResponse> pageOrdersNormalized(TransactionPageQuery safeQuery) {
-        long offset = offset(safeQuery);
-        long limit = safeQuery.safePageSize();
-        long total = count(TRANSACTION_ORDER_TABLE, orderWhereSql(safeQuery), orderParams(safeQuery));
-        List<TransactionOrderResponse> rows = offset < total
-                ? selectOrders(TRANSACTION_ORDER_TABLE, safeQuery, offset, limit)
-                : List.of();
-        enrichOrderThreeDs(rows);
-        return PageResult.of(total, safeQuery.safePageNo(), safeQuery.safePageSize(), rows);
     }
 
     /**
@@ -722,30 +699,21 @@ public class JdbcAdminTransactionQueryService implements AdminTransactionQuerySe
     }
 
     /**
-     * 在只读数据源分页查询交易操作单。
-     *
-     * @param query 交易筛选和分页条件
-     * @return ShardingSphere 归并后的操作单分页结果
-     */
-    @Override
-    public PageResult<TransactionOperationResponse> pageOperations(TransactionPageQuery query) {
-        TransactionPageQuery safeQuery = normalize(query);
-        if (isEmptyTimeRange(safeQuery.getBeginTime(), safeQuery.getEndTime())) {
-            return emptyPage(safeQuery);
-        }
-        return executeRead(false, () -> pageOperationsNormalized(safeQuery));
-    }
-
-    /**
      * 按任务创建时冻结的商户范围分页查询交易操作流水，有限范围绝不回退全量。
      */
     @Override
     public PageResult<TransactionOperationResponse> pageOperationsForExport(
             TransactionPageQuery query, AdminMerchantDataScope dataScope) {
+        return pageOperations(query, dataScope);
+    }
+
+    /** 按可信商户范围查询分页数据及总数。 */
+    @Override
+    public PageResult<TransactionOperationResponse> pageOperations(
+            TransactionPageQuery query, AdminMerchantDataScope dataScope) {
         TransactionPageQuery safeQuery = normalize(query);
-        AdminMerchantDataScope scope = requireExportScope(dataScope);
-        if (isEmptyTimeRange(safeQuery.getBeginTime(), safeQuery.getEndTime())
-                || scope.empty() || !scopeAllowsMerchantFilter(safeQuery.getMerchantId(), scope)) {
+        AdminMerchantDataScope scope = requireDataScope(dataScope);
+        if (!hasScopedRows(safeQuery.getBeginTime(), safeQuery.getEndTime(), safeQuery.getMerchantId(), scope)) {
             return emptyPage(safeQuery);
         }
         return executeRead(false, () -> pageOperationsNormalized(safeQuery, scope));
@@ -758,9 +726,10 @@ public class JdbcAdminTransactionQueryService implements AdminTransactionQuerySe
      * @return 操作单分页数据与汇总信息
      */
     @Override
-    public TransactionOperationSearchResponse searchOperations(TransactionPageQuery query) {
+    public TransactionOperationSearchResponse searchOperations(TransactionPageQuery query, AdminMerchantDataScope dataScope) {
         TransactionPageQuery safeQuery = normalize(query);
-        if (isEmptyTimeRange(safeQuery.getBeginTime(), safeQuery.getEndTime())) {
+        AdminMerchantDataScope scope = requireDataScope(dataScope);
+        if (!hasScopedRows(safeQuery.getBeginTime(), safeQuery.getEndTime(), safeQuery.getMerchantId(), scope)) {
             TransactionOperationSearchResponse response = new TransactionOperationSearchResponse();
             response.setPage(emptyPage(safeQuery));
             response.setSummary(new TransactionOperationSummaryResponse());
@@ -768,19 +737,20 @@ public class JdbcAdminTransactionQueryService implements AdminTransactionQuerySe
         }
         return executeRead(false, () -> {
             TransactionOperationSearchResponse response = new TransactionOperationSearchResponse();
-            response.setPage(pageOperationsNormalized(safeQuery));
-            response.setSummary(operationSummary(safeQuery));
+            response.setPage(pageOperationsNormalized(safeQuery, scope));
+            response.setSummary(operationSummary(safeQuery, scope));
             return response;
         });
     }
 
     @Override
-    public TransactionOperationSummaryResponse summarizeOperations(TransactionPageQuery query) {
+    public TransactionOperationSummaryResponse summarizeOperations(TransactionPageQuery query, AdminMerchantDataScope dataScope) {
         TransactionPageQuery safeQuery = normalize(query);
-        if (isEmptyTimeRange(safeQuery.getBeginTime(), safeQuery.getEndTime())) {
+        AdminMerchantDataScope scope = requireDataScope(dataScope);
+        if (!hasScopedRows(safeQuery.getBeginTime(), safeQuery.getEndTime(), safeQuery.getMerchantId(), scope)) {
             return new TransactionOperationSummaryResponse();
         }
-        return executeRead(false, () -> operationSummary(safeQuery));
+        return executeRead(false, () -> operationSummary(safeQuery, scope));
     }
 
     /**
@@ -797,14 +767,18 @@ public class JdbcAdminTransactionQueryService implements AdminTransactionQuerySe
     public TransactionDetailResponse detail(String transactionId,
                                             LocalDateTime transactionDateTime,
                                             LocalDateTime rootTransactionDateTime) {
-        if (!StringUtils.hasText(transactionId)
-                || transactionDateTime == null
-                || rootTransactionDateTime == null) {
-            throw new ApiException(ApiResultEnum.PARAM_INVALID);
-        }
+        return detail(transactionId, transactionDateTime, rootTransactionDateTime, AdminMerchantDataScope.all());
+    }
+
+    @Override
+    public TransactionDetailResponse detail(String transactionId,
+                                            LocalDateTime transactionDateTime,
+                                            LocalDateTime rootTransactionDateTime,
+                                            AdminMerchantDataScope scope) {
+        validateDetailLocator(transactionId, transactionDateTime, rootTransactionDateTime);
+        requireDetailScope(scope);
         return executeRead(true,
-                () -> detailNormalized(transactionId, transactionDateTime, rootTransactionDateTime,
-                        true, AdminMerchantDataScope.all()));
+                () -> detailNormalized(transactionId, transactionDateTime, rootTransactionDateTime, true, scope));
     }
 
     @Override
@@ -812,12 +786,7 @@ public class JdbcAdminTransactionQueryService implements AdminTransactionQuerySe
                                                      LocalDateTime transactionDateTime,
                                                      LocalDateTime rootTransactionDateTime,
                                                      AdminMerchantDataScope scope) {
-        validateDetailLocator(transactionId, transactionDateTime, rootTransactionDateTime);
-        if (scope == null || scope.empty()) {
-            throw new ApiException(ApiResultEnum.ORDER_NOT_FOUND);
-        }
-        return executeRead(true,
-                () -> detailNormalized(transactionId, transactionDateTime, rootTransactionDateTime, true, scope));
+        return detail(transactionId, transactionDateTime, rootTransactionDateTime, scope);
     }
 
     /**
@@ -826,11 +795,12 @@ public class JdbcAdminTransactionQueryService implements AdminTransactionQuerySe
     @Override
     public TransactionDetailResponse detailSummary(String transactionId,
                                                    LocalDateTime transactionDateTime,
-                                                   LocalDateTime rootTransactionDateTime) {
+                                                   LocalDateTime rootTransactionDateTime,
+                                                   AdminMerchantDataScope scope) {
         validateDetailLocator(transactionId, transactionDateTime, rootTransactionDateTime);
+        requireDetailScope(scope);
         return executeRead(true,
-                () -> detailNormalized(transactionId, transactionDateTime, rootTransactionDateTime,
-                        false, AdminMerchantDataScope.all()));
+                () -> detailNormalized(transactionId, transactionDateTime, rootTransactionDateTime, false, scope));
     }
 
     /**
@@ -845,20 +815,11 @@ public class JdbcAdminTransactionQueryService implements AdminTransactionQuerySe
                                                        LocalDateTime rootTransactionDateTime,
                                                        boolean includeHighVolumeRecords,
                                                        AdminMerchantDataScope scope) {
-        TransactionOperationResponse sourceOperation = selectOperationByTransactionId(
-                TRANSACTION_OPERATION_TABLE, transactionId, transactionDateTime, scope);
-        if (sourceOperation == null
-                || (!scope.allMerchants() && (!StringUtils.hasText(sourceOperation.getMerchantId())
-                    || !scope.merchantIds().contains(sourceOperation.getMerchantId())))) {
-            throw new ApiException(ApiResultEnum.ORDER_NOT_FOUND);
-        }
-        TransactionOrderResponse order = selectOrderByOperationId(
-                TRANSACTION_ORDER_TABLE, sourceOperation.getOperationId(), rootTransactionDateTime);
-        if (order == null) {
-            throw new ApiException(ApiResultEnum.ORDER_NOT_FOUND);
-        }
-        LocalDateTime beginTime = order.getTransactionDateTime() == null ? sourceOperation.getTransactionDateTime() : order.getTransactionDateTime();
-        LocalDateTime endTime = LocalDateTime.now();
+        DetailContext context = resolveDetailContext(transactionId, transactionDateTime, rootTransactionDateTime, scope);
+        TransactionOperationResponse sourceOperation = context.sourceOperation();
+        TransactionOrderResponse order = context.order();
+        LocalDateTime beginTime = context.beginTime();
+        LocalDateTime endTime = context.endTime();
         List<TransactionOperationResponse> operations = selectOperationsByOperationId(sourceOperation.getOperationId(), beginTime, endTime);
         if (operations.stream().noneMatch(item -> Objects.equals(item.getTransactionId(), sourceOperation.getTransactionId()))) {
             operations = new ArrayList<>(operations);
@@ -938,10 +899,12 @@ public class JdbcAdminTransactionQueryService implements AdminTransactionQuerySe
             LocalDateTime rootTransactionDateTime,
             String section,
             long pageNo,
-            long pageSize) {
+            long pageSize,
+            AdminMerchantDataScope scope) {
         validateDetailPage(transactionId, transactionDateTime, rootTransactionDateTime, section, pageNo, pageSize);
+        requireDetailScope(scope);
         return executeRead(true, () -> pageDetailRecordsNormalized(
-                transactionId, transactionDateTime, rootTransactionDateTime,
+                resolveDetailContext(transactionId, transactionDateTime, rootTransactionDateTime, scope),
                 section.trim().toUpperCase(Locale.ROOT), pageNo, pageSize));
     }
 
@@ -954,7 +917,8 @@ public class JdbcAdminTransactionQueryService implements AdminTransactionQuerySe
             LocalDateTime transactionDateTime,
             LocalDateTime rootTransactionDateTime,
             String recordType,
-            String recordId) {
+            String recordId,
+            AdminMerchantDataScope scope) {
         validateDetailLocator(transactionId, transactionDateTime, rootTransactionDateTime);
         if (!StringUtils.hasText(recordType) || !StringUtils.hasText(recordId)) {
             throw new ApiException(ApiResultEnum.PARAM_INVALID);
@@ -963,19 +927,14 @@ public class JdbcAdminTransactionQueryService implements AdminTransactionQuerySe
         if (!DETAIL_PAYLOAD_RECORD_TYPES.contains(normalizedRecordType)) {
             throw new ApiException(ApiResultEnum.PARAM_INVALID);
         }
+        requireDetailScope(scope);
         return executeRead(true, () -> detailRecordPayloadNormalized(
-                transactionId, transactionDateTime, rootTransactionDateTime,
+                resolveDetailContext(transactionId, transactionDateTime, rootTransactionDateTime, scope),
                 normalizedRecordType, recordId.trim()));
     }
 
     private PageResult<TransactionDetailRecordResponse> pageDetailRecordsNormalized(
-            String transactionId,
-            LocalDateTime transactionDateTime,
-            LocalDateTime rootTransactionDateTime,
-            String section,
-            long pageNo,
-            long pageSize) {
-        DetailContext context = resolveDetailContext(transactionId, transactionDateTime, rootTransactionDateTime);
+            DetailContext context, String section, long pageNo, long pageSize) {
         long offset = (pageNo - 1L) * pageSize;
         long scanLimit = offset + pageSize;
         List<TransactionDetailRecordResponse> candidates = new ArrayList<>();
@@ -1164,12 +1123,7 @@ public class JdbcAdminTransactionQueryService implements AdminTransactionQuerySe
     }
 
     private TransactionDetailRecordResponse detailRecordPayloadNormalized(
-            String transactionId,
-            LocalDateTime transactionDateTime,
-            LocalDateTime rootTransactionDateTime,
-            String recordType,
-            String recordId) {
-        DetailContext context = resolveDetailContext(transactionId, transactionDateTime, rootTransactionDateTime);
+            DetailContext context, String recordType, String recordId) {
         return switch (recordType) {
             case DETAIL_RECORD_CHANNEL_INTERACTION -> payloadRecord(context,
                     TRANSACTION_CHANNEL_INTERACTION_LOG_TABLE, TRANSACTION_CHANNEL_INTERACTION_DETAIL_PROJECTION,
@@ -1265,22 +1219,33 @@ public class JdbcAdminTransactionQueryService implements AdminTransactionQuerySe
                 softDeleteCondition(hasSoftDeleteColumn(logicalTable)), orderColumn), params, rowMapper);
     }
 
+    /** 先核验精确分片中的动作和根主单归属，再允许按生命周期读取附属记录。 */
     private DetailContext resolveDetailContext(String transactionId,
                                                LocalDateTime transactionDateTime,
-                                               LocalDateTime rootTransactionDateTime) {
+                                               LocalDateTime rootTransactionDateTime,
+                                               AdminMerchantDataScope scope) {
         TransactionOperationResponse sourceOperation = selectOperationByTransactionId(
-                TRANSACTION_OPERATION_TABLE, transactionId, transactionDateTime);
-        if (sourceOperation == null) {
+                TRANSACTION_OPERATION_TABLE, transactionId, transactionDateTime, scope);
+        if (sourceOperation == null
+                || (!scope.allMerchants() && (!StringUtils.hasText(sourceOperation.getMerchantId())
+                        || !scope.merchantIds().contains(sourceOperation.getMerchantId())))) {
             throw new ApiException(ApiResultEnum.ORDER_NOT_FOUND);
         }
+        String merchantId = scope.allMerchants() ? null : sourceOperation.getMerchantId();
         TransactionOrderResponse order = selectOrderByOperationId(
-                TRANSACTION_ORDER_TABLE, sourceOperation.getOperationId(), rootTransactionDateTime);
-        if (order == null) {
+                TRANSACTION_ORDER_TABLE, sourceOperation.getOperationId(), rootTransactionDateTime, merchantId);
+        if (order == null || (merchantId != null && !merchantId.equals(order.getMerchantId()))) {
             throw new ApiException(ApiResultEnum.ORDER_NOT_FOUND);
         }
         LocalDateTime beginTime = order.getTransactionDateTime() == null
                 ? sourceOperation.getTransactionDateTime() : order.getTransactionDateTime();
         return new DetailContext(sourceOperation, order, beginTime, LocalDateTime.now());
+    }
+
+    private void requireDetailScope(AdminMerchantDataScope scope) {
+        if (scope == null || scope.empty()) {
+            throw new ApiException(ApiResultEnum.ORDER_NOT_FOUND);
+        }
     }
 
     private MapSqlParameterSource detailParams(DetailContext context) {
@@ -1556,7 +1521,7 @@ public class JdbcAdminTransactionQueryService implements AdminTransactionQuerySe
         if (!StringUtils.hasText(callbackId) || transactionDateTime == null) {
             throw new ApiException(ApiResultEnum.PARAM_INVALID);
         }
-        AdminMerchantDataScope scope = requireExportScope(dataScope);
+        AdminMerchantDataScope scope = requireDataScope(dataScope);
         if (scope.empty()) {
             throw new ApiException(ApiResultEnum.ORDER_NOT_FOUND);
         }
@@ -1650,37 +1615,21 @@ public class JdbcAdminTransactionQueryService implements AdminTransactionQuerySe
     }
 
     /**
-     * 分页查询向商户发送的交易通知任务.
-     *
-     * @param query 商户通知筛选和分页条件
-     * @return ShardingSphere 归并后的商户通知分页结果
-     */
-    @Override
-    public PageResult<MerchantNotificationResponse> pageMerchantNotifications(MerchantNotificationQuery query) {
-        MerchantNotificationQuery safeQuery = normalize(query);
-        if (isEmptyTimeRange(safeQuery.getBeginTime(), safeQuery.getEndTime())) {
-            return emptyPage(safeQuery);
-        }
-        return executeRead(false,
-                () -> pageRecords(
-                        TRANSACTION_MERCHANT_NOTIFICATION_TABLE,
-                        TRANSACTION_MERCHANT_NOTIFICATION_ADMIN_PROJECTION,
-                        merchantNotificationWhereSql(safeQuery),
-                        merchantNotificationParams(safeQuery),
-                        safeQuery,
-                        merchantNotificationMapper()));
-    }
-
-    /**
      * 按任务创建时冻结的商户范围分页查询商户通知记录，有限范围绝不回退全量。
      */
     @Override
     public PageResult<MerchantNotificationResponse> pageMerchantNotificationsForExport(
             MerchantNotificationQuery query, AdminMerchantDataScope dataScope) {
+        return pageMerchantNotifications(query, dataScope);
+    }
+
+    /** 按可信商户范围查询分页数据及总数。 */
+    @Override
+    public PageResult<MerchantNotificationResponse> pageMerchantNotifications(
+            MerchantNotificationQuery query, AdminMerchantDataScope dataScope) {
         MerchantNotificationQuery safeQuery = normalize(query);
-        AdminMerchantDataScope scope = requireExportScope(dataScope);
-        if (isEmptyTimeRange(safeQuery.getBeginTime(), safeQuery.getEndTime())
-                || scope.empty() || !scopeAllowsMerchantFilter(safeQuery.getMerchantId(), scope)) {
+        AdminMerchantDataScope scope = requireDataScope(dataScope);
+        if (!hasScopedRows(safeQuery.getBeginTime(), safeQuery.getEndTime(), safeQuery.getMerchantId(), scope)) {
             return emptyPage(safeQuery);
         }
         return executeRead(false,
@@ -1703,31 +1652,49 @@ public class JdbcAdminTransactionQueryService implements AdminTransactionQuerySe
     @Override
     public MerchantNotificationDetailResponse merchantNotificationDetail(
             String notifyId,
-            LocalDateTime transactionDateTime) {
+            LocalDateTime transactionDateTime,
+            AdminMerchantDataScope scope) {
         if (!StringUtils.hasText(notifyId) || transactionDateTime == null) {
             throw new ApiException(ApiResultEnum.PARAM_INVALID);
         }
+        requireDetailScope(scope);
         return executeRead(true, () -> {
-            MapSqlParameterSource params = new MapSqlParameterSource()
-                    .addValue("notifyId", notifyId.trim())
-                    .addValue("transactionDateTime", transactionDateTime);
-            List<MerchantNotificationResponse> notifications = jdbcTemplate.query("""
-                    SELECT %s
-                    FROM transaction_merchant_notification
-                    WHERE notify_id = :notifyId
-                      AND transaction_date_time = :transactionDateTime
-                      AND deleted = 0
-                    LIMIT 1
-                    """.formatted(TRANSACTION_MERCHANT_NOTIFICATION_ADMIN_PROJECTION),
-                    params,
-                    merchantNotificationMapper());
-            if (notifications.isEmpty()) {
-                throw new ApiException(ApiResultEnum.ORDER_NOT_FOUND);
-            }
             MerchantNotificationDetailResponse detail = new MerchantNotificationDetailResponse();
-            detail.setNotification(notifications.get(0));
+            detail.setNotification(requireMerchantNotification(notifyId.trim(), transactionDateTime, scope));
             return detail;
         });
+    }
+
+    /** 根据通知任务实际归属鉴权，供通知快照和投递明细共用。 */
+    private MerchantNotificationResponse requireMerchantNotification(
+            String notifyId, LocalDateTime transactionDateTime, AdminMerchantDataScope scope) {
+        MapSqlParameterSource params = new MapSqlParameterSource()
+                .addValue("notifyId", notifyId)
+                .addValue("transactionDateTime", transactionDateTime);
+        String merchantPredicate = "";
+        if (!scope.allMerchants()) {
+            params.addValue("scopeMerchantIds", scope.merchantIds());
+            merchantPredicate = "AND merchant_id IN (:scopeMerchantIds)";
+        }
+        List<MerchantNotificationResponse> notifications = jdbcTemplate.query("""
+                SELECT %s
+                FROM transaction_merchant_notification
+                WHERE notify_id = :notifyId
+                  AND transaction_date_time = :transactionDateTime
+                  AND deleted = 0
+                  %s
+                LIMIT 1
+                """.formatted(TRANSACTION_MERCHANT_NOTIFICATION_ADMIN_PROJECTION, merchantPredicate),
+                params, merchantNotificationMapper());
+        if (notifications.isEmpty()) {
+            throw new ApiException(ApiResultEnum.ORDER_NOT_FOUND);
+        }
+        MerchantNotificationResponse notification = notifications.get(0);
+        String merchantId = notification.getMerchantId();
+        if (!StringUtils.hasText(merchantId) || (!scope.allMerchants() && !scope.merchantIds().contains(merchantId))) {
+            throw new ApiException(ApiResultEnum.ORDER_NOT_FOUND);
+        }
+        return notification;
     }
 
     /**
@@ -1738,29 +1705,26 @@ public class JdbcAdminTransactionQueryService implements AdminTransactionQuerySe
             String notifyId,
             LocalDateTime transactionDateTime,
             long pageNo,
-            long pageSize) {
+            long pageSize,
+            AdminMerchantDataScope scope) {
         validateMerchantNotificationDeliveryLogPage(notifyId, transactionDateTime, pageNo, pageSize);
+        requireDetailScope(scope);
         return executeRead(true, () -> {
+            String normalizedNotifyId = notifyId.trim();
+            MerchantNotificationResponse notification =
+                    requireMerchantNotification(normalizedNotifyId, transactionDateTime, scope);
             MapSqlParameterSource params = new MapSqlParameterSource()
-                    .addValue("notifyId", notifyId.trim())
+                    .addValue("notifyId", normalizedNotifyId)
                     .addValue("transactionDateTime", transactionDateTime)
+                    .addValue("merchantId", notification.getMerchantId())
                     .addValue("offset", (pageNo - 1) * pageSize)
                     .addValue("limit", pageSize);
-            Long notificationCount = jdbcTemplate.queryForObject("""
-                    SELECT COUNT(1)
-                    FROM transaction_merchant_notification
-                    WHERE notify_id = :notifyId
-                      AND transaction_date_time = :transactionDateTime
-                      AND deleted = 0
-                    """, params, Long.class);
-            if (notificationCount == null || notificationCount == 0L) {
-                throw new ApiException(ApiResultEnum.ORDER_NOT_FOUND);
-            }
             Long total = jdbcTemplate.queryForObject("""
                     SELECT COUNT(1)
                     FROM transaction_merchant_notification_log
                     WHERE notify_id = :notifyId
                       AND transaction_date_time = :transactionDateTime
+                      AND merchant_id = :merchantId
                     """, params, Long.class);
             if (total == null || total == 0L) {
                 return PageResult.of(0L, pageNo, pageSize, List.of());
@@ -1770,6 +1734,7 @@ public class JdbcAdminTransactionQueryService implements AdminTransactionQuerySe
                     FROM transaction_merchant_notification_log
                     WHERE notify_id = :notifyId
                       AND transaction_date_time = :transactionDateTime
+                      AND merchant_id = :merchantId
                     ORDER BY attempt_no DESC, id DESC
                     LIMIT :offset, :limit
                     """.formatted(TRANSACTION_MERCHANT_NOTIFICATION_LOG_ADMIN_PROJECTION),
@@ -1798,58 +1763,47 @@ public class JdbcAdminTransactionQueryService implements AdminTransactionQuerySe
     }
 
     /**
-     * 判断指定交易是否存在可重试的终态商户通知记录。
+     * 在精确交易分片内核对原动作和通知任务的归属，再选择最近的可重发任务。
      */
     @Override
-    public boolean existsRetryableTerminalMerchantNotification(String transactionId,
-                                                               LocalDateTime transactionDateTime) {
-        if (!StringUtils.hasText(transactionId) || transactionDateTime == null) {
-            return false;
+    public RetryableMerchantNotification findRetryableMerchantNotification(
+            String transactionId, LocalDateTime transactionDateTime, AdminMerchantDataScope scope) {
+        if (scope == null || scope.empty() || !StringUtils.hasText(transactionId) || transactionDateTime == null) {
+            return null;
         }
-        return executeRead(true, () -> Boolean.TRUE.equals(jdbcTemplate.queryForObject("""
-                SELECT EXISTS (
-                    SELECT 1
-                    FROM transaction_operation operation_record
-                    JOIN transaction_merchant_notification notification
-                      ON notification.transaction_id = operation_record.transaction_id
-                     AND notification.transaction_date_time = operation_record.transaction_date_time
-                    WHERE operation_record.transaction_id = :transactionId
-                      AND operation_record.transaction_date_time = :transactionDateTime
-                      AND operation_record.transaction_status IN ('SUCCESS', 'FAILED')
-                      AND operation_record.deleted = 0
-                      AND notification.deleted = 0
-                      AND (
-                            notification.notify_status IN ('SUCCESS', 'CLOSED')
-                            OR (notification.notify_status = 'FAILED'
-                                AND notification.next_retry_time IS NULL)
-                          )
-                )
-                """, new MapSqlParameterSource()
+        MapSqlParameterSource params = new MapSqlParameterSource()
                 .addValue("transactionId", transactionId.trim())
-                .addValue("transactionDateTime", transactionDateTime), Boolean.class)));
-    }
-
-    /**
-     * 使用已规范化查询在操作单及支付信息逻辑表上执行分页。
-     *
-     * @param safeQuery 已校验页码并补齐时间范围的查询
-     * @return ShardingSphere 归并后的操作单分页结果
-     */
-    private PageResult<TransactionOperationResponse> pageOperationsNormalized(TransactionPageQuery safeQuery) {
-        long offset = offset(safeQuery);
-        long limit = safeQuery.safePageSize();
-        long total = countOperations(
-                TRANSACTION_OPERATION_TABLE, TRANSACTION_PAYMENT_METHOD_INFO_TABLE, safeQuery);
-        List<TransactionOperationResponse> rows = offset < total
-                ? selectOperations(
-                        TRANSACTION_OPERATION_TABLE,
-                        TRANSACTION_PAYMENT_METHOD_INFO_TABLE,
-                        safeQuery,
-                        offset,
-                        limit)
-                : List.of();
-        enrichOperationLifecycles(rows);
-        return PageResult.of(total, safeQuery.safePageNo(), safeQuery.safePageSize(), rows);
+                .addValue("transactionDateTime", transactionDateTime);
+        String merchantPredicate = scope.allMerchants() ? "" : "AND notification.merchant_id IN (:scopeMerchantIds)";
+        if (!scope.allMerchants()) {
+            params.addValue("scopeMerchantIds", scope.merchantIds());
+        }
+        return executeRead(true, () -> jdbcTemplate.query("""
+                SELECT notification.notify_id, notification.merchant_id
+                FROM transaction_operation operation_record
+                JOIN transaction_merchant_notification notification
+                  ON notification.transaction_id = operation_record.transaction_id
+                 AND notification.transaction_date_time = operation_record.transaction_date_time
+                 AND notification.merchant_id = operation_record.merchant_id
+                WHERE operation_record.transaction_id = :transactionId
+                  AND operation_record.transaction_date_time = :transactionDateTime
+                  AND operation_record.transaction_status IN ('SUCCESS', 'FAILED')
+                  AND operation_record.deleted = 0
+                  AND notification.deleted = 0
+                  AND (
+                        notification.notify_status IN ('SUCCESS', 'CLOSED')
+                        OR (notification.notify_status = 'FAILED'
+                            AND notification.next_retry_time IS NULL)
+                      )
+                  %s
+                ORDER BY notification.id DESC
+                LIMIT 1
+                """.formatted(merchantPredicate), params, (row, rowNum) -> new RetryableMerchantNotification(
+                row.getString("notify_id"), row.getString("merchant_id"))).stream()
+                .filter(target -> StringUtils.hasText(target.notifyId()) && StringUtils.hasText(target.merchantId())
+                        && (scope.allMerchants() || scope.merchantIds().contains(target.merchantId())))
+                .findFirst()
+                .orElse(null));
     }
 
     /**
@@ -2060,27 +2014,6 @@ public class JdbcAdminTransactionQueryService implements AdminTransactionQuerySe
     }
 
     /**
-     * 查询一页交易生命周期主单。
-     *
-     * @param table 交易主单逻辑表
-     * @param query 主单筛选条件
-     * @param offset 分页偏移量
-     * @param limit 单页记录上限
-     * @return 交易生命周期主单
-     */
-    private List<TransactionOrderResponse> selectOrders(String table, TransactionPageQuery query, long offset, long limit) {
-        MapSqlParameterSource params = orderParams(query).addValue("offset", offset).addValue("limit", limit);
-        return jdbcTemplate.query("""
-                SELECT %s
-                FROM %s
-                WHERE deleted = 0
-                %s
-                ORDER BY transaction_date_time DESC, id DESC
-                LIMIT :offset, :limit
-                """.formatted(ORDER_QUERY_COLUMNS, table, orderWhereSql(query)), params, orderMapper());
-    }
-
-    /**
      * 在冻结商户范围内查询一页交易生命周期主单。
      */
     private List<TransactionOrderResponse> selectOrders(String table,
@@ -2101,24 +2034,6 @@ public class JdbcAdminTransactionQueryService implements AdminTransactionQuerySe
     }
 
     /**
-     * 统计符合筛选条件的交易动作数量。
-     *
-     * @param table 交易动作逻辑表
-     * @param paymentTable 支付方式快照逻辑表
-     * @param query 动作筛选条件
-     * @return 命中动作数
-     */
-    private long countOperations(String table, String paymentTable, TransactionPageQuery query) {
-        Long count = jdbcTemplate.queryForObject("""
-                SELECT COUNT(1)
-                FROM %s o
-                WHERE o.deleted = 0
-                %s
-                """.formatted(table, operationWhereSql(query, paymentTable)), operationParams(query), Long.class);
-        return count == null ? 0L : count;
-    }
-
-    /**
      * 在冻结商户范围内统计符合筛选条件的交易操作数量。
      */
     private long countOperations(String table,
@@ -2133,34 +2048,6 @@ public class JdbcAdminTransactionQueryService implements AdminTransactionQuerySe
                 """.formatted(table, operationWhereSql(query, paymentTable, scope)),
                 operationParams(query, scope), Long.class);
         return count == null ? 0L : count;
-    }
-
-    /**
-     * 查询一页交易动作并关联支付方式快照。
-     *
-     * @param table 交易动作逻辑表
-     * @param paymentTable 支付方式快照逻辑表
-     * @param query 动作筛选条件
-     * @param offset 分页偏移量
-     * @param limit 单页记录上限
-     * @return 交易动作记录
-     */
-    private List<TransactionOperationResponse> selectOperations(String table, String paymentTable, TransactionPageQuery query, long offset, long limit) {
-        MapSqlParameterSource params = operationParams(query).addValue("offset", offset).addValue("limit", limit);
-        return jdbcTemplate.query("""
-                SELECT %s,
-                       p.payment_method AS joined_payment_method,
-                       p.payment_brand AS joined_payment_brand,
-                       p.card_bin AS joined_card_bin,
-                       p.card_number_masked AS joined_card_number_masked
-                FROM %s o
-                LEFT JOIN %s p ON p.transaction_id = o.transaction_id AND p.transaction_date_time = o.transaction_date_time
-                WHERE o.deleted = 0
-                %s
-                ORDER BY o.transaction_date_time DESC, o.id DESC
-                LIMIT :offset, :limit
-                """.formatted(OPERATION_QUERY_COLUMNS, table, paymentTable,
-                operationWhereSql(query, paymentTable)), params, operationMapper(true));
     }
 
     /**
@@ -2398,7 +2285,7 @@ public class JdbcAdminTransactionQueryService implements AdminTransactionQuerySe
      * 按标签币种汇总交易操作。标签金额是商户看到的原始金额，不能在 DCC/EDC 场景下
      * 使用交易币种、交易金额或交易币种辅币位替代。
      */
-    private TransactionOperationSummaryResponse operationSummary(TransactionPageQuery query) {
+    private TransactionOperationSummaryResponse operationSummary(TransactionPageQuery query, AdminMerchantDataScope scope) {
         SummaryAccumulator accumulator = new SummaryAccumulator();
         jdbcTemplate.query("""
                     SELECT o.transaction_status AS transaction_status,
@@ -2411,8 +2298,8 @@ public class JdbcAdminTransactionQueryService implements AdminTransactionQuerySe
                     GROUP BY o.transaction_status, COALESCE(NULLIF(TRIM(o.label_currency), ''), 'UNKNOWN')
                     ORDER BY currency ASC
                     """.formatted(TRANSACTION_OPERATION_TABLE,
-                    operationWhereSql(query, TRANSACTION_PAYMENT_METHOD_INFO_TABLE)),
-                    operationParams(query), summaryMapper())
+                    operationWhereSql(query, TRANSACTION_PAYMENT_METHOD_INFO_TABLE, scope)),
+                    operationParams(query, scope), summaryMapper())
                     .forEach(accumulator::addAmount);
         jdbcTemplate.query("""
                     SELECT COALESCE(p.payment_method, 'UNKNOWN') AS payment_method,
@@ -2430,8 +2317,8 @@ public class JdbcAdminTransactionQueryService implements AdminTransactionQuerySe
                     """.formatted(
                     TRANSACTION_OPERATION_TABLE,
                     TRANSACTION_PAYMENT_METHOD_INFO_TABLE,
-                    operationWhereSql(query, TRANSACTION_PAYMENT_METHOD_INFO_TABLE)),
-                    operationParams(query), summaryMapper())
+                    operationWhereSql(query, TRANSACTION_PAYMENT_METHOD_INFO_TABLE, scope)),
+                    operationParams(query, scope), summaryMapper())
                     .forEach(accumulator::addPayment);
         return accumulator.toResponse();
     }
@@ -2439,7 +2326,7 @@ public class JdbcAdminTransactionQueryService implements AdminTransactionQuerySe
     /**
      * 将交易订单转换为管理端摘要。
      */
-    private TransactionOrderSummaryResponse orderSummary(TransactionPageQuery query) {
+    private TransactionOrderSummaryResponse orderSummary(TransactionPageQuery query, AdminMerchantDataScope scope) {
         OrderSummaryAccumulator accumulator = new OrderSummaryAccumulator();
         jdbcTemplate.query("""
                 SELECT COALESCE(transaction_currency, 'UNKNOWN') AS currency,
@@ -2458,8 +2345,8 @@ public class JdbcAdminTransactionQueryService implements AdminTransactionQuerySe
                 %s
                 GROUP BY COALESCE(transaction_currency, 'UNKNOWN'), currency_exponent
                 ORDER BY currency ASC
-                """.formatted(TRANSACTION_ORDER_TABLE, orderWhereSql(query)),
-                orderParams(query),
+                """.formatted(TRANSACTION_ORDER_TABLE, orderWhereSql(query, scope)),
+                orderParams(query, scope),
                 (rs, rowNum) -> new OrderSummaryRow(
                         rs.getString("currency"),
                         nullableInt(rs, "currency_exponent"),
@@ -2656,17 +2543,23 @@ public class JdbcAdminTransactionQueryService implements AdminTransactionQuerySe
     }
 
     /**
-     * 校验异步导出的商户范围对象必须存在。
+     * 校验受限查询必须传入商户范围对象。
      */
-    private AdminMerchantDataScope requireExportScope(AdminMerchantDataScope scope) {
+    private AdminMerchantDataScope requireDataScope(AdminMerchantDataScope scope) {
         if (scope == null) {
             throw new ApiException(ApiResultEnum.PARAM_INVALID, "merchant data scope is required");
         }
         return scope;
     }
 
+    /** 确认查询时间和用户筛选与授权范围有交集。 */
+    private boolean hasScopedRows(LocalDateTime beginTime, LocalDateTime endTime,
+                                  String merchantId, AdminMerchantDataScope scope) {
+        return !isEmptyTimeRange(beginTime, endTime) && !scope.empty() && scopeAllowsMerchantFilter(merchantId, scope);
+    }
+
     /**
-     * 有限范围下显式商户筛选必须属于冻结集合。
+     * 有限范围下显式商户筛选必须属于授权集合。
      */
     private boolean scopeAllowsMerchantFilter(String merchantId, AdminMerchantDataScope scope) {
         return scope.allMerchants() || !StringUtils.hasText(merchantId)
@@ -3569,17 +3462,21 @@ public class JdbcAdminTransactionQueryService implements AdminTransactionQuerySe
      */
     private TransactionOrderResponse selectOrderByOperationId(String table,
                                                                String operationId,
-                                                               LocalDateTime transactionDateTime) {
+                                                               LocalDateTime transactionDateTime,
+                                                               String merchantId) {
+        String merchantPredicate = merchantId == null ? "" : "AND merchant_id = :merchantId";
         List<TransactionOrderResponse> rows = jdbcTemplate.query("""
                 SELECT %s
                 FROM %s
                 WHERE deleted = 0
                   AND operation_id = :operationId
                   AND transaction_date_time = :transactionDateTime
+                  %s
                 LIMIT 1
-                """.formatted(ORDER_QUERY_COLUMNS, table), new MapSqlParameterSource()
+                """.formatted(ORDER_QUERY_COLUMNS, table, merchantPredicate), new MapSqlParameterSource()
                 .addValue("operationId", operationId)
-                .addValue("transactionDateTime", transactionDateTime), orderMapper());
+                .addValue("transactionDateTime", transactionDateTime)
+                .addValue("merchantId", merchantId), orderMapper());
         return rows.isEmpty() ? null : rows.get(0);
     }
 

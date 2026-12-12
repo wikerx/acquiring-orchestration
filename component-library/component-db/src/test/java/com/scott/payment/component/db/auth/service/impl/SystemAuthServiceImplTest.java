@@ -1,5 +1,7 @@
 package com.scott.payment.component.db.auth.service.impl;
 
+import com.baomidou.mybatisplus.core.MybatisConfiguration;
+import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
 import com.scott.payment.component.core.auth.LoginTokenUtils;
 import com.scott.payment.component.core.auth.PasswordHashUtils;
 import com.scott.payment.component.core.enums.ApiResultEnum;
@@ -17,6 +19,11 @@ import com.scott.payment.component.db.auth.entity.SysAccountMfaDO;
 import com.scott.payment.component.db.auth.entity.SysAccountRoleDO;
 import com.scott.payment.component.db.auth.entity.SysAppDO;
 import com.scott.payment.component.db.auth.entity.SysLoginSessionDO;
+import com.scott.payment.component.db.auth.entity.SysMenuDO;
+import com.scott.payment.component.db.auth.entity.SysMerchantUserRoleDO;
+import com.scott.payment.component.db.auth.entity.SysPermissionDO;
+import com.scott.payment.component.db.auth.entity.SysRoleMenuDO;
+import com.scott.payment.component.db.auth.entity.SysRolePermissionDO;
 import com.scott.payment.component.db.auth.entity.SysMerchantUserDO;
 import com.scott.payment.component.db.auth.entity.SysRoleDO;
 import com.scott.payment.component.db.auth.entity.SysUserDO;
@@ -33,8 +40,8 @@ import com.scott.payment.component.db.auth.mapper.SysAppMapper;
 import com.scott.payment.component.db.auth.mapper.SysLoginLogMapper;
 import com.scott.payment.component.db.auth.mapper.SysLoginSessionMapper;
 import com.scott.payment.component.db.auth.mapper.SysMenuMapper;
-import com.scott.payment.component.db.auth.mapper.SysMerchantMenuGrantMapper;
-import com.scott.payment.component.db.auth.mapper.SysMerchantPermissionGrantMapper;
+import com.scott.payment.component.db.auth.mapper.SysMerchantGrantStateMapper;
+import com.scott.payment.component.db.auth.mapper.SysMerchantGrantStateMapper.GrantEntry;
 import com.scott.payment.component.db.auth.mapper.SysMerchantUserMapper;
 import com.scott.payment.component.db.auth.mapper.SysMerchantUserRoleMapper;
 import com.scott.payment.component.db.auth.mapper.SysPermissionMapper;
@@ -47,8 +54,11 @@ import com.scott.payment.component.db.auth.model.MerchantRuntimeProfile;
 import com.scott.payment.component.db.auth.service.MerchantRuntimeProfileCacheService;
 import com.scott.payment.component.db.auth.service.AccountPasswordHistoryService;
 import com.scott.payment.component.db.auth.support.MfaSecretCrypto;
+import org.apache.ibatis.builder.MapperBuilderAssistant;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.context.ApplicationEventPublisher;
 
 import javax.crypto.Mac;
@@ -125,6 +135,11 @@ class SystemAuthServiceImplTest {
      */
     private SysLoginLogMapper sysLoginLogMapper;
     private SystemAuthServiceImpl systemAuthService;
+    private SysMerchantGrantStateMapper merchantGrantStateMapper;
+    private SysRoleMenuMapper sysRoleMenuMapper;
+    private SysRolePermissionMapper sysRolePermissionMapper;
+    private SysMenuMapper sysMenuMapper;
+    private SysPermissionMapper sysPermissionMapper;
 
     /**
      * 构造认证服务的 mapper mock，测试只关注登录会话生命周期。
@@ -137,12 +152,11 @@ class SystemAuthServiceImplTest {
         sysAccountMapper = mock(SysAccountMapper.class);
         sysRoleMapper = mock(SysRoleMapper.class);
         sysAccountRoleMapper = mock(SysAccountRoleMapper.class);
-        SysRoleMenuMapper sysRoleMenuMapper = mock(SysRoleMenuMapper.class);
-        SysRolePermissionMapper sysRolePermissionMapper = mock(SysRolePermissionMapper.class);
-        SysMenuMapper sysMenuMapper = mock(SysMenuMapper.class);
-        SysPermissionMapper sysPermissionMapper = mock(SysPermissionMapper.class);
-        SysMerchantMenuGrantMapper sysMerchantMenuGrantMapper = mock(SysMerchantMenuGrantMapper.class);
-        SysMerchantPermissionGrantMapper sysMerchantPermissionGrantMapper = mock(SysMerchantPermissionGrantMapper.class);
+        sysRoleMenuMapper = mock(SysRoleMenuMapper.class);
+        sysRolePermissionMapper = mock(SysRolePermissionMapper.class);
+        sysMenuMapper = mock(SysMenuMapper.class);
+        sysPermissionMapper = mock(SysPermissionMapper.class);
+        merchantGrantStateMapper = mock(SysMerchantGrantStateMapper.class);
         sysMerchantUserMapper = mock(SysMerchantUserMapper.class);
         sysMerchantUserRoleMapper = mock(SysMerchantUserRoleMapper.class);
         sysLoginLogMapper = mock(SysLoginLogMapper.class);
@@ -166,8 +180,7 @@ class SystemAuthServiceImplTest {
                 sysRolePermissionMapper,
                 sysMenuMapper,
                 sysPermissionMapper,
-                sysMerchantMenuGrantMapper,
-                sysMerchantPermissionGrantMapper,
+                merchantGrantStateMapper,
                 sysMerchantUserMapper,
                 sysMerchantUserRoleMapper,
                 sysLoginSessionMapper,
@@ -492,6 +505,85 @@ class SystemAuthServiceImplTest {
                 .isEqualTo(ApiResultEnum.MERCHANT_FROZEN.getCode());
 
         verifyNoInteractions(sysUserMapper);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"MERCHANT_ADMIN_200045", "MERCHANT_OPERATOR"})
+    void currentSessionHonorsEmptyPlatformGrantsAndRestoredAccess(String roleCode) {
+        String permission = "merchant:transaction:order:list";
+        stubMerchantGrantSession(roleCode, permission);
+        var managed = new GrantEntry("MANAGED", null);
+        var menuGrant = new GrantEntry("MENU", 11L);
+        var apiGrant = new GrantEntry("PERMISSION", 21L);
+        String token = "Bearer " + RAW_TOKEN;
+
+        when(merchantGrantStateMapper.selectEffectiveGrants(2L, "200045")).thenReturn(List.of());
+        assertThat(systemAuthService.check(AuthConstants.APP_MERCHANT, token, "GET", "/merchant/orders", permission))
+                .isNotNull();
+
+        when(merchantGrantStateMapper.selectEffectiveGrants(2L, "200045")).thenReturn(List.of(managed));
+        assertThatThrownBy(() -> systemAuthService.check(
+                AuthConstants.APP_MERCHANT, token, "GET", "/merchant/orders", permission))
+                .isInstanceOf(ServiceException.class).extracting("code").isEqualTo(ApiResultEnum.FORBIDDEN.getCode());
+        AuthLoginResponse revoked = systemAuthService.currentUser(AuthConstants.APP_MERCHANT, token);
+        assertThat(revoked.getMenus()).isEmpty();
+        assertThat(revoked.getPermissions()).isEmpty();
+
+        when(merchantGrantStateMapper.selectEffectiveGrants(2L, "200045")).thenReturn(List.of(managed, menuGrant));
+        assertThat(systemAuthService.currentUser(AuthConstants.APP_MERCHANT, token).getMenus()).hasSize(1);
+        assertThatThrownBy(() -> systemAuthService.check(
+                AuthConstants.APP_MERCHANT, token, "GET", "/merchant/orders", permission))
+                .isInstanceOf(ServiceException.class).extracting("code").isEqualTo(ApiResultEnum.FORBIDDEN.getCode());
+
+        when(merchantGrantStateMapper.selectEffectiveGrants(2L, "200045"))
+                .thenReturn(List.of(managed, menuGrant, apiGrant));
+        assertThat(systemAuthService.currentUser(AuthConstants.APP_MERCHANT, token).getPermissions())
+                .containsExactly(permission);
+        assertThat(systemAuthService.check(AuthConstants.APP_MERCHANT, token, "GET", "/merchant/orders", permission))
+                .isNotNull();
+    }
+
+    private void stubMerchantGrantSession(String roleCode, String permissionCode) {
+        var assistant = new MapperBuilderAssistant(new MybatisConfiguration(), "");
+        assistant.setCurrentNamespace(getClass().getName());
+        TableInfoHelper.initTableInfo(assistant, SysPermissionDO.class);
+        SysLoginSessionDO session = activeSession(LocalDateTime.now().minusMinutes(5));
+        session.setAppId(2L);
+        session.setAccountId(60L);
+        session.setUserId(70L);
+        when(sysAppMapper.selectOne(any())).thenReturn(merchantApp());
+        when(sysLoginSessionMapper.selectOne(any())).thenReturn(session);
+        when(sysAccountMapper.selectById(60L)).thenReturn(merchantAccountWithPassword("test-password"));
+        when(sysUserMapper.selectById(70L)).thenReturn(merchantUser());
+        when(sysMerchantUserMapper.selectOne(any())).thenReturn(merchantAccountUser());
+        when(merchantRuntimeProfileCacheService.findRuntimeProfile("200045")).thenReturn(activeMerchantInfo());
+
+        SysMerchantUserRoleDO userRole = new SysMerchantUserRoleDO();
+        userRole.setRoleId(5L);
+        when(sysMerchantUserRoleMapper.selectList(any())).thenReturn(List.of(userRole));
+        SysRoleDO role = new SysRoleDO();
+        role.setId(5L);
+        role.setRoleCode(roleCode);
+        when(sysRoleMapper.selectList(any())).thenReturn(List.of(role));
+        SysRoleMenuDO roleMenu = new SysRoleMenuDO();
+        roleMenu.setMenuId(11L);
+        when(sysRoleMenuMapper.selectList(any())).thenReturn(List.of(roleMenu));
+        SysRolePermissionDO rolePermission = new SysRolePermissionDO();
+        rolePermission.setPermissionId(21L);
+        when(sysRolePermissionMapper.selectList(any())).thenReturn(List.of(rolePermission));
+
+        SysMenuDO menu = new SysMenuDO();
+        menu.setId(11L);
+        menu.setParentId(0L);
+        menu.setMenuType("MENU");
+        menu.setMenuCode("orders");
+        menu.setRoutePath("/orders");
+        menu.setPermissionCode(permissionCode);
+        when(sysMenuMapper.selectList(any())).thenReturn(List.of(menu));
+        SysPermissionDO permission = new SysPermissionDO();
+        permission.setId(21L);
+        permission.setPermissionCode(permissionCode);
+        when(sysPermissionMapper.selectList(any())).thenReturn(List.of(permission));
     }
 
     /**

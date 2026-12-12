@@ -1,7 +1,11 @@
 package com.scott.payment.admin.application.transaction;
 
 import com.scott.payment.admin.dto.transaction.MerchantNotificationRetryRequest;
+import com.scott.payment.admin.service.AdminMerchantDataScopeResolver;
 import com.scott.payment.admin.service.AdminTransactionQueryService;
+import com.scott.payment.admin.service.AdminTransactionQueryService.RetryableMerchantNotification;
+import com.scott.payment.component.core.auth.InternalAuthAccount;
+import com.scott.payment.component.core.auth.InternalAuthContextHolder;
 import com.scott.payment.component.core.enums.ApiResultEnum;
 import com.scott.payment.component.core.exception.ApiException;
 import com.scott.payment.component.mq.constant.MqTag;
@@ -25,11 +29,6 @@ public class AdminMerchantNotificationRetryApplicationService {
     private static final String EVENT_ID_PREFIX = "MNR-";
 
     /**
-     * 操作人审计摘要最大长度。
-     */
-    private static final int MAX_OPERATOR_LENGTH = 64;
-
-    /**
      * 可靠 MQ Outbox 发布器。
      */
     private final ReliableMqPublisher reliableMqPublisher;
@@ -38,17 +37,21 @@ public class AdminMerchantNotificationRetryApplicationService {
      * 交易逻辑表强一致查询服务，用于人工重发前校验终态和通知任务。
      */
     private final AdminTransactionQueryService transactionQueryService;
+    private final AdminMerchantDataScopeResolver merchantDataScopeResolver;
 
     /**
      * 创建人工重发应用服务。
      *
      * @param reliableMqPublisher 主库可靠消息发布器
      * @param transactionQueryService 交易逻辑表强一致查询服务
+     * @param merchantDataScopeResolver 当前 Admin 账号的商户范围解析器
      */
     public AdminMerchantNotificationRetryApplicationService(ReliableMqPublisher reliableMqPublisher,
-                                                            AdminTransactionQueryService transactionQueryService) {
+                                                            AdminTransactionQueryService transactionQueryService,
+                                                            AdminMerchantDataScopeResolver merchantDataScopeResolver) {
         this.reliableMqPublisher = reliableMqPublisher;
         this.transactionQueryService = transactionQueryService;
+        this.merchantDataScopeResolver = merchantDataScopeResolver;
     }
 
     /**
@@ -58,18 +61,19 @@ public class AdminMerchantNotificationRetryApplicationService {
      * 独立人工回调，以事件号作为回调 JWT eventId/jti 和 Header 事件 ID；该操作不进入自动五次计划。</p>
      *
      * @param request 交易号、真实分片时间和可选请求号
-     * @param operator 当前后台操作人摘要
      * @return 已写入 Outbox 的稳定事件号
      */
-    public String retry(MerchantNotificationRetryRequest request, String operator) {
+    public String retry(MerchantNotificationRetryRequest request) {
         if (request == null
                 || !StringUtils.hasText(request.getTransactionId())
                 || request.getTransactionDateTime() == null) {
             throw new IllegalArgumentException("transactionId and transactionDateTime are required");
         }
         String transactionId = request.getTransactionId().trim();
-        if (!transactionQueryService.existsRetryableTerminalMerchantNotification(
-                transactionId, request.getTransactionDateTime())) {
+        InternalAuthAccount account = InternalAuthContextHolder.get();
+        RetryableMerchantNotification target = transactionQueryService.findRetryableMerchantNotification(
+                transactionId, request.getTransactionDateTime(), merchantDataScopeResolver.resolve(account));
+        if (target == null) {
             throw new ApiException(
                     ApiResultEnum.PARAM_INVALID,
                     "only a terminal transaction with a retryable merchant notification can be resent");
@@ -77,28 +81,20 @@ public class AdminMerchantNotificationRetryApplicationService {
         String requestId = StringUtils.hasText(request.getRequestId())
                 ? request.getRequestId().trim()
                 : UUID.randomUUID().toString();
+        // 沿用已有事件号，Outbox 唯一键及业务快照同时校验目标和操作者，阻止同一请求号改投。
         String eventId = EVENT_ID_PREFIX + requestId;
         MerchantNotificationRetryMessage message = new MerchantNotificationRetryMessage();
         message.setMessageId(eventId);
         message.setEventType(MqTag.MERCHANT_NOTIFICATION_RETRY_REQUESTED);
         message.setTransactionId(transactionId);
+        message.setNotifyId(target.notifyId());
+        message.setMerchantId(target.merchantId());
         message.setTransactionDateTime(request.getTransactionDateTime());
         message.setRequestId(requestId);
-        message.setRequestedBy(safeOperator(operator));
+        message.setRequestedBy("admin:" + account.getAppId() + ":" + account.getAccountId());
         return reliableMqPublisher.publish(
                 MqTopic.PAYMENT_EVENT,
                 MqTag.MERCHANT_NOTIFICATION_RETRY_REQUESTED,
                 message);
-    }
-
-    /**
-     * 返回适合 MQ 审计字段的操作人摘要。
-     */
-    private String safeOperator(String operator) {
-        if (!StringUtils.hasText(operator)) {
-            return "admin";
-        }
-        String value = operator.trim();
-        return value.length() <= MAX_OPERATOR_LENGTH ? value : value.substring(0, MAX_OPERATOR_LENGTH);
     }
 }

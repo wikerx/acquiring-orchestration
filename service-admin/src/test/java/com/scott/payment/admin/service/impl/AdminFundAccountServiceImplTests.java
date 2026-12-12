@@ -20,6 +20,7 @@ import com.scott.payment.admin.mapper.MerchantFundAccountMapper;
 import com.scott.payment.admin.mapper.MerchantFundDeductionMapper;
 import com.scott.payment.admin.mapper.MerchantFundLedgerMapper;
 import com.scott.payment.admin.mapper.MerchantFundRechargeMapper;
+import com.scott.payment.admin.service.AdminMerchantDataScope;
 import com.scott.payment.admin.service.AdminTransactionFundQueryService;
 import com.scott.payment.component.core.exception.ServiceException;
 import com.scott.payment.component.db.auth.entity.BaseMerchantInfoDO;
@@ -33,6 +34,7 @@ import org.springframework.dao.DuplicateKeyException;
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -43,6 +45,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /**
@@ -77,7 +80,7 @@ class AdminFundAccountServiceImplTests {
         when(fixture.accountMapper.selectPage(any(), any())).thenReturn(page);
         when(fixture.merchantInfoMapper.selectList(any())).thenReturn(List.of(merchant()));
 
-        FundAccountResponse response = fixture.service.pageAccounts(new FundAccountQuery()).getRecords().get(0);
+        FundAccountResponse response = fixture.service.pageAccounts(new FundAccountQuery(), AdminMerchantDataScope.all()).getRecords().get(0);
 
         assertThat(response.getMerchantName()).isEqualTo("示例商户");
         assertThat(response.getPendingBalances()).isEmpty();
@@ -101,7 +104,7 @@ class AdminFundAccountServiceImplTests {
         when(fixture.transactionFundQueryService.sumUnsettledReserveBalances("M10001")).thenReturn(List.of(
                 reserve("EUR", "8.75"), reserve("USD", "10.00")));
 
-        FundAccountResponse response = fixture.service.getAccount(100L);
+        FundAccountResponse response = fixture.service.getAccount(100L, AdminMerchantDataScope.all());
 
         assertThat(response.getPendingBalances()).extracting("currency", "amount")
                 .containsExactly(tuple("EUR", new BigDecimal("50")), tuple("USD", new BigDecimal("80")));
@@ -130,14 +133,14 @@ class AdminFundAccountServiceImplTests {
     void shouldRejectIllegalOrRepeatedAccountStatusTransition() {
         Fixture closedFixture = statusFixture("CLOSED");
         assertThatThrownBy(() -> closedFixture.service.changeAccountStatus(
-                100L, 3L, "FROZEN", "错误流转", 8L, "操作人"))
+                100L, 3L, "FROZEN", "错误流转", 8L, "操作人", AdminMerchantDataScope.all()))
                 .isInstanceOf(ServiceException.class)
                 .hasMessageContaining("不允许");
         verify(closedFixture.accountMapper, never()).updateById(any(MerchantFundAccountDO.class));
 
         Fixture normalFixture = statusFixture("NORMAL");
         assertThatThrownBy(() -> normalFixture.service.changeAccountStatus(
-                100L, 3L, "NORMAL", "重复操作", 8L, "操作人"))
+                100L, 3L, "NORMAL", "重复操作", 8L, "操作人", AdminMerchantDataScope.all()))
                 .isInstanceOf(ServiceException.class)
                 .hasMessageContaining("已经处于目标状态");
         verify(normalFixture.accountMapper, never()).updateById(any(MerchantFundAccountDO.class));
@@ -151,7 +154,7 @@ class AdminFundAccountServiceImplTests {
         Fixture fixture = statusFixture("NORMAL");
 
         assertThatThrownBy(() -> fixture.service.changeAccountStatus(
-                100L, 2L, "FROZEN", "并发操作", 8L, "操作人"))
+                100L, 2L, "FROZEN", "并发操作", 8L, "操作人", AdminMerchantDataScope.all()))
                 .isInstanceOf(ServiceException.class)
                 .hasMessageContaining("请刷新后重试");
 
@@ -171,7 +174,7 @@ class AdminFundAccountServiceImplTests {
         when(fixture.transactionFundQueryService.sumPendingBalances("M10001")).thenReturn(List.of());
         when(fixture.transactionFundQueryService.sumUnsettledReserveBalances("M10001")).thenReturn(List.of());
 
-        FundAccountResponse response = fixture.service.getAccount(100L);
+        FundAccountResponse response = fixture.service.getAccount(100L, AdminMerchantDataScope.all());
 
         assertThat(response.getCreditAllowed()).isTrue();
         assertThat(response.getDebitAllowed()).isTrue();
@@ -193,7 +196,7 @@ class AdminFundAccountServiceImplTests {
         when(fixture.transactionFundQueryService.sumPendingBalances("M10001")).thenReturn(List.of());
         when(fixture.transactionFundQueryService.sumUnsettledReserveBalances("M10001")).thenReturn(List.of());
 
-        FundAccountResponse response = fixture.service.getAccount(100L);
+        FundAccountResponse response = fixture.service.getAccount(100L, AdminMerchantDataScope.all());
 
         assertThat(response.getCreditAllowed()).isTrue();
         assertThat(response.getDebitAllowed()).isFalse();
@@ -231,7 +234,7 @@ class AdminFundAccountServiceImplTests {
         query.setPostedStartTime(start);
         query.setPostedEndTime(end);
 
-        fixture.service.pageAllLedgers(query);
+        fixture.service.pageAllLedgers(query, AdminMerchantDataScope.all());
 
         assertThat(hasParams(accountQuery.get(), "FA10001", 0L)).isTrue();
         assertThat(hasParams(ledgerQuery.get(), "M10001", 100L, "USD", "RECHARGE",
@@ -248,7 +251,7 @@ class AdminFundAccountServiceImplTests {
         query.setPostedStartTime(LocalDateTime.of(2026, 8, 18, 0, 0));
         query.setPostedEndTime(LocalDateTime.of(2026, 8, 1, 0, 0));
 
-        assertThatThrownBy(() -> fixture.service.pageAllLedgers(query))
+        assertThatThrownBy(() -> fixture.service.pageAllLedgers(query, AdminMerchantDataScope.all()))
                 .isInstanceOf(ServiceException.class)
                 .hasMessageContaining("入账结束时间不能早于开始时间");
         verify(fixture.ledgerMapper, never()).selectPage(any(), any());
@@ -272,7 +275,7 @@ class AdminFundAccountServiceImplTests {
                 new Page<MerchantFundLedgerDO>(1, 10).setRecords(List.of(ledger)).setTotal(1));
         when(fixture.rechargeMapper.selectList(any())).thenReturn(List.of(recharge));
 
-        var response = fixture.service.pageLedgers(100L, new FundDetailQuery()).getRecords().get(0);
+        var response = fixture.service.pageLedgers(100L, new FundDetailQuery(), AdminMerchantDataScope.all()).getRecords().get(0);
 
         assertThat(response.getRechargeDetail()).isNotNull();
         assertThat(response.getRechargeDetail().getRechargeNo()).isEqualTo("RC10001");
@@ -297,7 +300,7 @@ class AdminFundAccountServiceImplTests {
                 .when(fixture.rechargeMapper).insert(any(MerchantFundRechargeDO.class));
 
         var response = fixture.service.createRecharge(rechargeRequest("120.00"), 10L,
-                "提交人", "maker");
+                "提交人", "maker", AdminMerchantDataScope.all());
 
         assertThat(response.getRechargeNo()).isEqualTo("RC10001");
         assertThat(response.getAmount()).isEqualByComparingTo("120.00");
@@ -319,7 +322,7 @@ class AdminFundAccountServiceImplTests {
                 .when(fixture.rechargeMapper).insert(any(MerchantFundRechargeDO.class));
 
         assertThatThrownBy(() -> fixture.service.createRecharge(rechargeRequest("130.00"), 10L,
-                "提交人", "maker"))
+                "提交人", "maker", AdminMerchantDataScope.all()))
                 .isInstanceOf(ServiceException.class)
                 .hasMessageContaining("请求号已被其他充值申请使用");
     }
@@ -333,7 +336,7 @@ class AdminFundAccountServiceImplTests {
         MerchantFundRechargeDO recharge = recharge("PENDING_AUDIT", 10L, null);
         when(fixture.rechargeMapper.selectByIdForUpdate(1L)).thenReturn(recharge);
 
-        assertThatThrownBy(() -> fixture.service.auditRecharge(1L, "同意", 10L, "提交人", "maker"))
+        assertThatThrownBy(() -> fixture.service.auditRecharge(1L, "同意", 10L, "提交人", "maker", AdminMerchantDataScope.all()))
                 .isInstanceOf(ServiceException.class)
                 .hasMessageContaining("提交人不能审核");
         verify(fixture.rechargeMapper, never()).updateById(any(MerchantFundRechargeDO.class));
@@ -348,7 +351,7 @@ class AdminFundAccountServiceImplTests {
         MerchantFundRechargeDO recharge = recharge("PENDING_RECHECK", 10L, 20L);
         when(fixture.rechargeMapper.selectByIdForUpdate(1L)).thenReturn(recharge);
 
-        assertThatThrownBy(() -> fixture.service.recheckRecharge(1L, "同意", 10L, "提交人", "maker"))
+        assertThatThrownBy(() -> fixture.service.recheckRecharge(1L, "同意", 10L, "提交人", "maker", AdminMerchantDataScope.all()))
                 .isInstanceOf(ServiceException.class)
                 .hasMessageContaining("提交人不能复核");
         verify(fixture.accountMapper, never()).selectByIdForUpdate(any());
@@ -363,7 +366,7 @@ class AdminFundAccountServiceImplTests {
         MerchantFundRechargeDO recharge = recharge("PENDING_RECHECK", 10L, 20L);
         when(fixture.rechargeMapper.selectByIdForUpdate(1L)).thenReturn(recharge);
 
-        assertThatThrownBy(() -> fixture.service.recheckRecharge(1L, "同意", 20L, "审核人", "reviewer"))
+        assertThatThrownBy(() -> fixture.service.recheckRecharge(1L, "同意", 20L, "审核人", "reviewer", AdminMerchantDataScope.all()))
                 .isInstanceOf(ServiceException.class)
                 .hasMessageContaining("三个人");
         verify(fixture.accountMapper, never()).selectByIdForUpdate(any());
@@ -383,8 +386,8 @@ class AdminFundAccountServiceImplTests {
         when(fixture.ledgerMapper.selectMaxAccountSequence(100L)).thenReturn(7L);
         when(fixture.merchantInfoMapper.selectList(any())).thenReturn(List.of(merchant()));
 
-        fixture.service.auditRecharge(1L, "审核通过", 10L, "管理员", "admin");
-        fixture.service.recheckRecharge(1L, "复核通过", 10L, "管理员", "admin");
+        fixture.service.auditRecharge(1L, "审核通过", 10L, "管理员", "admin", AdminMerchantDataScope.all());
+        fixture.service.recheckRecharge(1L, "复核通过", 10L, "管理员", "admin", AdminMerchantDataScope.all());
 
         assertThat(account.getAvailableBalance()).isEqualByComparingTo("1120.00");
         assertThat(account.getAccountVersion()).isEqualTo(4L);
@@ -417,8 +420,8 @@ class AdminFundAccountServiceImplTests {
         when(fixture.ledgerMapper.selectMaxAccountSequence(100L)).thenReturn(7L);
         when(fixture.merchantInfoMapper.selectList(any())).thenReturn(List.of(merchant()));
 
-        fixture.service.recheckRecharge(1L, "首次复核", 30L, "复核人", "checker");
-        assertThatThrownBy(() -> fixture.service.recheckRecharge(1L, "重复复核", 30L, "复核人", "checker"))
+        fixture.service.recheckRecharge(1L, "首次复核", 30L, "复核人", "checker", AdminMerchantDataScope.all());
+        assertThatThrownBy(() -> fixture.service.recheckRecharge(1L, "重复复核", 30L, "复核人", "checker", AdminMerchantDataScope.all()))
                 .isInstanceOf(ServiceException.class)
                 .hasMessageContaining("状态已变化");
 
@@ -440,8 +443,8 @@ class AdminFundAccountServiceImplTests {
         when(fixture.ledgerMapper.selectMaxAccountSequence(100L)).thenReturn(7L);
         when(fixture.merchantInfoMapper.selectList(any())).thenReturn(List.of(merchant()));
 
-        fixture.service.auditDeduction(1L, "审核通过", 10L, "管理员", "admin");
-        fixture.service.recheckDeduction(1L, "复核通过", 10L, "管理员", "admin");
+        fixture.service.auditDeduction(1L, "审核通过", 10L, "管理员", "admin", AdminMerchantDataScope.all());
+        fixture.service.recheckDeduction(1L, "复核通过", 10L, "管理员", "admin", AdminMerchantDataScope.all());
 
         assertThat(account.getAvailableBalance()).isEqualByComparingTo("-200.00");
         assertThat(account.getAccountVersion()).isEqualTo(4L);
@@ -472,7 +475,7 @@ class AdminFundAccountServiceImplTests {
         when(fixture.accountMapper.selectByIdForUpdate(100L)).thenReturn(account);
 
         assertThatThrownBy(() -> fixture.service.recheckDeduction(
-                1L, "复核通过", 30L, "复核人", "checker"))
+                1L, "复核通过", 30L, "复核人", "checker", AdminMerchantDataScope.all()))
                 .isInstanceOf(ServiceException.class)
                 .hasMessageContaining("已关闭");
 
@@ -484,7 +487,7 @@ class AdminFundAccountServiceImplTests {
         Fixture fixture = statusFixture(currentStatus);
 
         FundAccountResponse response = fixture.service.changeAccountStatus(
-                100L, 3L, targetStatus, "状态调整", 8L, "操作人");
+                100L, 3L, targetStatus, "状态调整", 8L, "操作人", AdminMerchantDataScope.all());
 
         assertThat(response.getAccountStatus()).isEqualTo(targetStatus);
         assertThat(response.getAccountVersion()).isEqualTo(4L);
@@ -498,6 +501,74 @@ class AdminFundAccountServiceImplTests {
         when(fixture.accountMapper.selectByIdForUpdate(100L)).thenReturn(account);
         when(fixture.merchantInfoMapper.selectList(any())).thenReturn(List.of(merchant()));
         return fixture;
+    }
+
+    @Test
+    void outOfScopeAccountCannotBeReadOrUsedForNewFundRequests() {
+        var fixture = statusFixture("NORMAL");
+        when(fixture.accountMapper.selectOne(any())).thenReturn(account());
+        var scope = AdminMerchantDataScope.limited(Set.of("M10002"));
+
+        assertThatThrownBy(() -> fixture.service.getAccount(100L, scope)).hasMessage("资金账户不存在");
+        assertThat(fixture.service.pageLedgers(100L, new FundDetailQuery(), scope).getTotal()).isZero();
+        assertThatThrownBy(() -> fixture.service.createRecharge(
+                rechargeRequest("120.00"), 10L, "操作人", "operator", scope)).hasMessage("资金账户不存在");
+        assertThatThrownBy(() -> fixture.service.createDeduction(
+                deductionRequest("120.00"), 10L, "操作人", "operator", scope)).hasMessage("资金账户不存在");
+        assertThatThrownBy(() -> fixture.service.changeAccountStatus(
+                100L, 3L, "FROZEN", "隔离验收", 10L, "操作人", scope)).hasMessage("资金账户不存在");
+
+        verifyNoInteractions(fixture.ledgerMapper, fixture.rechargeMapper, fixture.deductionMapper,
+                fixture.transactionFundQueryService);
+        verify(fixture.accountMapper, never()).updateById(any(MerchantFundAccountDO.class));
+    }
+
+    @Test
+    void outOfScopeRechargeAndDeductionCannotBeApprovedOrRejected() {
+        var fixture = new Fixture();
+        var recharge = recharge("PENDING_RECHECK", 10L, 20L);
+        var deduction = deduction("PENDING_RECHECK", 10L, 20L);
+        when(fixture.rechargeMapper.selectByIdForUpdate(1L)).thenReturn(recharge);
+        when(fixture.deductionMapper.selectByIdForUpdate(1L)).thenReturn(deduction);
+        when(fixture.deductionMapper.selectOne(any())).thenReturn(deduction);
+        var scope = AdminMerchantDataScope.limited(Set.of("M10002"));
+
+        assertThatThrownBy(() -> fixture.service.auditRecharge(1L, "批准", 30L, "操作人", "admin", scope))
+                .hasMessage("充值申请不存在");
+        assertThatThrownBy(() -> fixture.service.recheckRecharge(1L, "复核", 30L, "操作人", "admin", scope))
+                .hasMessage("充值申请不存在");
+        assertThatThrownBy(() -> fixture.service.rejectRecharge(1L, "驳回", 30L, "操作人", "admin", scope))
+                .hasMessage("充值申请不存在");
+        assertThatThrownBy(() -> fixture.service.getDeduction(1L, scope)).hasMessage("扣减申请不存在");
+        assertThatThrownBy(() -> fixture.service.auditDeduction(1L, "批准", 30L, "操作人", "admin", scope))
+                .hasMessage("扣减申请不存在");
+        assertThatThrownBy(() -> fixture.service.recheckDeduction(1L, "复核", 30L, "操作人", "admin", scope))
+                .hasMessage("扣减申请不存在");
+        assertThatThrownBy(() -> fixture.service.rejectDeduction(1L, "驳回", 30L, "操作人", "admin", scope))
+                .hasMessage("扣减申请不存在");
+
+        verify(fixture.rechargeMapper, never()).updateById(any(MerchantFundRechargeDO.class));
+        verify(fixture.deductionMapper, never()).updateById(any(MerchantFundDeductionDO.class));
+        verifyNoInteractions(fixture.accountMapper, fixture.ledgerMapper);
+        assertThat(recharge.getRechargeStatus()).isEqualTo("PENDING_RECHECK");
+        assertThat(deduction.getDeductionStatus()).isEqualTo("PENDING_RECHECK");
+    }
+
+    @Test
+    void blankAccountFilterUsesBothAssignedMerchantsAndEmptyScopeSkipsReads() {
+        var fixture = new Fixture();
+        var none = AdminMerchantDataScope.limited(Set.of());
+        assertThat(fixture.service.pageAccounts(null, none).getTotal()).isZero();
+        assertThat(fixture.service.pageAllLedgers(null, none).getTotal()).isZero();
+        assertThat(fixture.service.pageLedgers(100L, null, none).getTotal()).isZero();
+        assertThat(fixture.service.pageRecharges(null, none).getTotal()).isZero();
+        assertThat(fixture.service.pageDeductions(null, none).getTotal()).isZero();
+        verifyNoInteractions(fixture.accountMapper, fixture.ledgerMapper, fixture.rechargeMapper, fixture.deductionMapper);
+
+        when(fixture.accountMapper.selectPage(any(), any())).thenReturn(new Page<MerchantFundAccountDO>(1L, 20L));
+        fixture.service.pageAccounts(null, AdminMerchantDataScope.limited(Set.of("M10001", "M10003")));
+        verify(fixture.accountMapper).selectPage(any(), org.mockito.ArgumentMatchers.argThat(
+                wrapper -> hasParams(wrapper, "M10001", "M10003")));
     }
 
     private static boolean hasParams(Wrapper<?> wrapper, Object... expectedValues) {

@@ -29,8 +29,6 @@ import com.scott.payment.component.db.auth.entity.SysAccountMfaTokenDO;
 import com.scott.payment.component.db.auth.entity.SysAccountRoleDO;
 import com.scott.payment.component.db.auth.entity.SysAppDO;
 import com.scott.payment.component.db.auth.entity.SysLoginSessionDO;
-import com.scott.payment.component.db.auth.entity.SysMerchantMenuGrantDO;
-import com.scott.payment.component.db.auth.entity.SysMerchantPermissionGrantDO;
 import com.scott.payment.component.db.auth.entity.SysMerchantUserDO;
 import com.scott.payment.component.db.auth.entity.SysMerchantUserRoleDO;
 import com.scott.payment.component.db.auth.entity.SysMenuDO;
@@ -50,8 +48,8 @@ import com.scott.payment.component.db.auth.mapper.SysAppMapper;
 import com.scott.payment.component.db.auth.event.LoginAuditEvent;
 import com.scott.payment.component.db.auth.event.AccountEmailChangedEvent;
 import com.scott.payment.component.db.auth.mapper.SysLoginSessionMapper;
-import com.scott.payment.component.db.auth.mapper.SysMerchantMenuGrantMapper;
-import com.scott.payment.component.db.auth.mapper.SysMerchantPermissionGrantMapper;
+import com.scott.payment.component.db.auth.mapper.SysMerchantGrantStateMapper;
+import com.scott.payment.component.db.auth.mapper.SysMerchantGrantStateMapper.GrantEntry;
 import com.scott.payment.component.db.auth.mapper.SysMerchantUserMapper;
 import com.scott.payment.component.db.auth.mapper.SysMerchantUserRoleMapper;
 import com.scott.payment.component.db.auth.mapper.SysMenuMapper;
@@ -68,7 +66,6 @@ import com.scott.payment.component.db.auth.service.SystemAuthService;
 import com.scott.payment.component.db.auth.support.MfaSecretCrypto;
 import com.scott.payment.component.db.auth.support.TotpUtils;
 import com.scott.payment.component.db.constant.DataSourceName;
-import org.springframework.jdbc.BadSqlGrammarException;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -90,7 +87,7 @@ import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Comparator;
-import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -266,8 +263,7 @@ public class SystemAuthServiceImpl implements SystemAuthService {
     private final SysRolePermissionMapper sysRolePermissionMapper;
     private final SysMenuMapper sysMenuMapper;
     private final SysPermissionMapper sysPermissionMapper;
-    private final SysMerchantMenuGrantMapper sysMerchantMenuGrantMapper;
-    private final SysMerchantPermissionGrantMapper sysMerchantPermissionGrantMapper;
+    private final SysMerchantGrantStateMapper merchantGrantStateMapper;
     private final SysMerchantUserMapper sysMerchantUserMapper;
     private final SysMerchantUserRoleMapper sysMerchantUserRoleMapper;
     private final SysLoginSessionMapper sysLoginSessionMapper;
@@ -309,8 +305,7 @@ public class SystemAuthServiceImpl implements SystemAuthService {
      * @param sysRolePermissionMapper 角色权限 Mapper
      * @param sysMenuMapper           菜单 Mapper
      * @param sysPermissionMapper     权限 Mapper
-     * @param sysMerchantMenuGrantMapper 商户菜单授权 Mapper
-     * @param sysMerchantPermissionGrantMapper 商户权限授权 Mapper
+     * @param merchantGrantStateMapper 商户授权状态和关系查询 Mapper
      * @param sysMerchantUserMapper   商户端登录用户 Mapper
      * @param sysMerchantUserRoleMapper 商户端用户角色 Mapper
      * @param sysLoginSessionMapper   登录会话 Mapper
@@ -331,8 +326,7 @@ public class SystemAuthServiceImpl implements SystemAuthService {
                                  SysRolePermissionMapper sysRolePermissionMapper,
                                  SysMenuMapper sysMenuMapper,
                                  SysPermissionMapper sysPermissionMapper,
-                                 SysMerchantMenuGrantMapper sysMerchantMenuGrantMapper,
-                                 SysMerchantPermissionGrantMapper sysMerchantPermissionGrantMapper,
+                                 SysMerchantGrantStateMapper merchantGrantStateMapper,
                                  SysMerchantUserMapper sysMerchantUserMapper,
                                  SysMerchantUserRoleMapper sysMerchantUserRoleMapper,
                                  SysLoginSessionMapper sysLoginSessionMapper,
@@ -353,8 +347,7 @@ public class SystemAuthServiceImpl implements SystemAuthService {
         this.sysRolePermissionMapper = sysRolePermissionMapper;
         this.sysMenuMapper = sysMenuMapper;
         this.sysPermissionMapper = sysPermissionMapper;
-        this.sysMerchantMenuGrantMapper = sysMerchantMenuGrantMapper;
-        this.sysMerchantPermissionGrantMapper = sysMerchantPermissionGrantMapper;
+        this.merchantGrantStateMapper = merchantGrantStateMapper;
         this.sysMerchantUserMapper = sysMerchantUserMapper;
         this.sysMerchantUserRoleMapper = sysMerchantUserRoleMapper;
         this.sysLoginSessionMapper = sysLoginSessionMapper;
@@ -2183,14 +2176,15 @@ public class SystemAuthServiceImpl implements SystemAuthService {
                                                  String token,
                                                  LocalDateTime expireAt) {
         List<Long> roleIds = queryRoleIds(app, account);
+        MerchantGrants grants = loadMerchantGrants(app, account);
         AuthLoginResponse response = new AuthLoginResponse();
         response.setAccessToken(token);
         response.setExpiresIn(AuthConstants.DEFAULT_TOKEN_TTL_SECONDS);
         response.setExpireAt(expireAt);
         response.setAccount(toAccountDTO(app, user, account, roleIds));
-        response.setMenus(queryMenuTree(app, account, roleIds));
+        response.setMenus(queryMenuTree(app, account, roleIds, grants));
         response.setRoles(queryRoleCodes(app, roleIds));
-        response.setPermissions(queryPermissionCodes(app, account, roleIds));
+        response.setPermissions(queryPermissionCodes(app, account, roleIds, grants));
         SysAccountMfaDO mfa = loadMfa(app.getId(), account.getId());
         response.setLoginStatus(AuthConstants.LOGIN_STATUS_SUCCESS);
         response.setMfaRequired(Boolean.FALSE);
@@ -2422,12 +2416,13 @@ public class SystemAuthServiceImpl implements SystemAuthService {
      * @param roleIds 角色ID集合
      * @return 菜单树
      */
-    private List<AuthMenuDTO> queryMenuTree(SysAppDO app, SysAccountDO account, List<Long> roleIds) {
+    private List<AuthMenuDTO> queryMenuTree(
+            SysAppDO app, SysAccountDO account, List<Long> roleIds, MerchantGrants grants) {
         Long appId = app.getId();
         if (roleIds.isEmpty()) {
             return List.of();
         }
-        Set<Long> menuIds = resolveEffectiveMenuIds(app, account, roleIds);
+        Set<Long> menuIds = resolveEffectiveMenuIds(app, account, roleIds, grants);
         if (menuIds.isEmpty()) {
             return List.of();
         }
@@ -2458,7 +2453,8 @@ public class SystemAuthServiceImpl implements SystemAuthService {
      * @param roleIds 角色ID集合
      * @return 最终菜单ID集合
      */
-    private Set<Long> resolveEffectiveMenuIds(SysAppDO app, SysAccountDO account, List<Long> roleIds) {
+    private Set<Long> resolveEffectiveMenuIds(
+            SysAppDO app, SysAccountDO account, List<Long> roleIds, MerchantGrants grants) {
         Set<Long> roleMenuIds = sysRoleMenuMapper.selectList(
                         Wrappers.<SysRoleMenuDO>lambdaQuery()
                                 .eq(SysRoleMenuDO::getAppId, app.getId())
@@ -2468,11 +2464,11 @@ public class SystemAuthServiceImpl implements SystemAuthService {
                 .map(SysRoleMenuDO::getMenuId)
                 .filter(Objects::nonNull)
                 .collect(Collectors.toSet());
-        if (!AuthConstants.APP_MERCHANT.equals(app.getAppCode()) || !StringUtils.hasText(account.getMerchantId())) {
+        if (grants == null) {
             return roleMenuIds;
         }
-        Set<Long> platformMenuIds = queryMerchantGrantMenuIds(app.getId(), account.getMerchantId());
-        if (platformMenuIds.isEmpty()) {
+        Set<Long> platformMenuIds = grants.menuIds();
+        if (!grants.adminManaged() && platformMenuIds.isEmpty()) {
             return roleMenuIds;
         }
         if (isMerchantSuperAdmin(app, account, roleIds)) {
@@ -2490,7 +2486,7 @@ public class SystemAuthServiceImpl implements SystemAuthService {
      * @return 权限编码集合
      */
     private List<String> queryPermissionCodes(SysAppDO app, SysAccountDO account) {
-        return queryPermissionCodes(app, account, queryRoleIds(app, account));
+        return queryPermissionCodes(app, account, queryRoleIds(app, account), loadMerchantGrants(app, account));
     }
 
     /**
@@ -2501,108 +2497,82 @@ public class SystemAuthServiceImpl implements SystemAuthService {
      * @param roleIds 角色ID集合
      * @return 权限编码集合
      */
-    private List<String> queryPermissionCodes(SysAppDO app, SysAccountDO account, List<Long> roleIds) {
+    private List<String> queryPermissionCodes(
+            SysAppDO app, SysAccountDO account, List<Long> roleIds, MerchantGrants grants) {
         Long appId = app.getId();
         if (roleIds.isEmpty()) {
             return List.of();
         }
-        Set<String> permissionCodes = new java.util.TreeSet<>();
-        if (isMerchantSuperAdmin(app, account, roleIds)) {
-            List<String> platformCodes = queryMerchantGrantPermissionCodes(appId, account.getMerchantId());
-            if (!platformCodes.isEmpty()) {
-                permissionCodes.addAll(platformCodes);
-                permissionCodes.addAll(queryMerchantGrantMenuPermissionCodes(appId, account.getMerchantId()));
-                return List.copyOf(permissionCodes);
-            }
+        if (grants == null) {
+            return mergePermissionCodes(queryMenuPermissionCodes(appId, roleIds), queryApiPermissionCodes(appId, roleIds));
+        }
+
+        List<String> platformMenuCodes = queryMerchantGrantMenuPermissionCodes(appId, grants.menuIds());
+        List<String> platformApiCodes = queryMerchantGrantPermissionCodes(appId, grants.permissionIds());
+        boolean superAdmin = isMerchantSuperAdmin(app, account, roleIds);
+        if (grants.adminManaged()) {
+            List<String> menuCodes = superAdmin ? platformMenuCodes
+                    : intersectCodes(queryMenuPermissionCodes(appId, roleIds), platformMenuCodes);
+            List<String> apiCodes = superAdmin ? platformApiCodes
+                    : intersectCodes(queryApiPermissionCodes(appId, roleIds), platformApiCodes);
+            return mergePermissionCodes(menuCodesWithoutResourceAuthority(appId, menuCodes), apiCodes).stream()
+                    .filter(code -> !"*:*:*".equals(code))
+                    .toList();
+        }
+
+        if (superAdmin && !platformApiCodes.isEmpty()) {
+            return mergePermissionCodes(platformMenuCodes, platformApiCodes);
         }
         List<String> roleMenuCodes = queryMenuPermissionCodes(appId, roleIds);
         List<String> roleApiCodes = queryApiPermissionCodes(appId, roleIds);
-        if (AuthConstants.APP_MERCHANT.equals(app.getAppCode()) && StringUtils.hasText(account.getMerchantId())) {
-            List<String> platformMenuCodes = queryMerchantGrantMenuPermissionCodes(appId, account.getMerchantId());
-            if (!platformMenuCodes.isEmpty()) {
-                roleMenuCodes = intersectCodes(roleMenuCodes, platformMenuCodes);
-            }
-            List<String> platformApiCodes = queryMerchantGrantPermissionCodes(appId, account.getMerchantId());
-            if (!platformApiCodes.isEmpty()) {
-                roleApiCodes = intersectCodes(roleApiCodes, platformApiCodes);
+        return mergePermissionCodes(
+                platformMenuCodes.isEmpty() ? roleMenuCodes : intersectCodes(roleMenuCodes, platformMenuCodes),
+                platformApiCodes.isEmpty() ? roleApiCodes : intersectCodes(roleApiCodes, platformApiCodes));
+    }
+
+    /** 在同一数据库快照中区分历史未配置和管理端明确保存为空。 */
+    private MerchantGrants loadMerchantGrants(SysAppDO app, SysAccountDO account) {
+        if (!AuthConstants.APP_MERCHANT.equals(app.getAppCode()) || !StringUtils.hasText(account.getMerchantId())) {
+            return null;
+        }
+        List<GrantEntry> entries = merchantGrantStateMapper.selectEffectiveGrants(app.getId(), account.getMerchantId());
+        Set<Long> menus = new HashSet<>();
+        Set<Long> permissions = new HashSet<>();
+        boolean adminManaged = false;
+        for (GrantEntry entry : entries) {
+            switch (entry.kind()) {
+                case "MENU" -> menus.add(entry.resourceId());
+                case "PERMISSION" -> permissions.add(entry.resourceId());
+                case "MANAGED" -> adminManaged = true;
+                default -> throw new IllegalStateException("unknown merchant grant entry");
             }
         }
-        permissionCodes.addAll(roleMenuCodes);
-        permissionCodes.addAll(roleApiCodes);
+        return new MerchantGrants(adminManaged, menus, permissions);
+    }
+
+    /** 同名资源编码由资源权限决定，菜单授权不能恢复已撤的接口权限。 */
+    private List<String> menuCodesWithoutResourceAuthority(Long appId, List<String> menuCodes) {
+        if (menuCodes.isEmpty()) {
+            return List.of();
+        }
+        Set<String> resourceCodes = sysPermissionMapper.selectList(Wrappers.<SysPermissionDO>lambdaQuery()
+                        .select(SysPermissionDO::getPermissionCode)
+                        .eq(SysPermissionDO::getAppId, appId)
+                        .in(SysPermissionDO::getPermissionCode, menuCodes)
+                        .eq(SysPermissionDO::getDeleted, AuthConstants.NOT_DELETED))
+                .stream().map(SysPermissionDO::getPermissionCode).collect(Collectors.toSet());
+        return menuCodes.stream().filter(code -> !resourceCodes.contains(code)).toList();
+    }
+
+    /** 合并去重后按编码排序，保持鉴权响应稳定。 */
+    private List<String> mergePermissionCodes(List<String> menuCodes, List<String> apiCodes) {
+        Set<String> permissionCodes = new java.util.TreeSet<>(menuCodes);
+        permissionCodes.addAll(apiCodes);
         return List.copyOf(permissionCodes);
     }
 
-    /**
-     * 查询平台给商户开放的菜单ID集合。
-     *
-     * @param appId      应用ID
-     * @param merchantId 商户号
-     * @return 菜单ID集合
-     */
-    private Set<Long> queryMerchantGrantMenuIds(Long appId, String merchantId) {
-        if (!StringUtils.hasText(merchantId)) {
-            return Collections.emptySet();
-        }
-        try {
-            return sysMerchantMenuGrantMapper.selectList(
-                            Wrappers.<SysMerchantMenuGrantDO>lambdaQuery()
-                                    .eq(SysMerchantMenuGrantDO::getAppId, appId)
-                                    .eq(SysMerchantMenuGrantDO::getMerchantId, merchantId)
-                                    .eq(SysMerchantMenuGrantDO::getStatus, AuthConstants.ENABLED)
-                                    .eq(SysMerchantMenuGrantDO::getDeleted, AuthConstants.NOT_DELETED)
-                    ).stream()
-                    .map(SysMerchantMenuGrantDO::getMenuId)
-                    .filter(Objects::nonNull)
-                    .collect(Collectors.toSet());
-        } catch (BadSqlGrammarException ex) {
-            if (isMissingMerchantGrantTable(ex)) {
-                return Collections.emptySet();
-            }
-            throw ex;
-        }
-    }
-
-    /**
-     * 查询平台给商户开放的资源权限ID集合。
-     *
-     * @param appId      应用ID
-     * @param merchantId 商户号
-     * @return 权限ID集合
-     */
-    private Set<Long> queryMerchantGrantPermissionIds(Long appId, String merchantId) {
-        if (!StringUtils.hasText(merchantId)) {
-            return Collections.emptySet();
-        }
-        try {
-            return sysMerchantPermissionGrantMapper.selectList(
-                            Wrappers.<SysMerchantPermissionGrantDO>lambdaQuery()
-                                    .eq(SysMerchantPermissionGrantDO::getAppId, appId)
-                                    .eq(SysMerchantPermissionGrantDO::getMerchantId, merchantId)
-                                    .eq(SysMerchantPermissionGrantDO::getStatus, AuthConstants.ENABLED)
-                                    .eq(SysMerchantPermissionGrantDO::getDeleted, AuthConstants.NOT_DELETED)
-                    ).stream()
-                    .map(SysMerchantPermissionGrantDO::getPermissionId)
-                    .filter(Objects::nonNull)
-                    .collect(Collectors.toSet());
-        } catch (BadSqlGrammarException ex) {
-            if (isMissingMerchantGrantTable(ex)) {
-                return Collections.emptySet();
-            }
-            throw ex;
-        }
-    }
-
-    /**
-     * 判断是否为商户授权迁移表尚未创建导致的查询异常。
-     *
-     * @param ex SQL 语法异常
-     * @return true 表示可按“未配置平台授权”兼容处理
-     */
-    private boolean isMissingMerchantGrantTable(BadSqlGrammarException ex) {
-        String message = ex.getMostSpecificCause() == null ? ex.getMessage() : ex.getMostSpecificCause().getMessage();
-        return message != null
-                && (message.contains("sys_merchant_menu_grant") || message.contains("sys_merchant_permission_grant"))
-                && (message.contains("doesn't exist") || message.contains("does not exist"));
+    /** 同一次读取的商户平台授权及其配置状态。 */
+    private record MerchantGrants(boolean adminManaged, Set<Long> menuIds, Set<Long> permissionIds) {
     }
 
     /**
@@ -2635,11 +2605,10 @@ public class SystemAuthServiceImpl implements SystemAuthService {
      * 查询平台给商户开放菜单自身携带的权限编码。
      *
      * @param appId      应用ID
-     * @param merchantId 商户号
+     * @param menuIds 商户授权菜单主键
      * @return 菜单权限编码
      */
-    private List<String> queryMerchantGrantMenuPermissionCodes(Long appId, String merchantId) {
-        Set<Long> menuIds = queryMerchantGrantMenuIds(appId, merchantId);
+    private List<String> queryMerchantGrantMenuPermissionCodes(Long appId, Set<Long> menuIds) {
         if (menuIds.isEmpty()) {
             return List.of();
         }
@@ -2662,11 +2631,10 @@ public class SystemAuthServiceImpl implements SystemAuthService {
      * 查询平台给商户开放的资源权限编码。
      *
      * @param appId      应用ID
-     * @param merchantId 商户号
+     * @param permissionIds 商户授权资源主键
      * @return 权限编码集合
      */
-    private List<String> queryMerchantGrantPermissionCodes(Long appId, String merchantId) {
-        Set<Long> permissionIds = queryMerchantGrantPermissionIds(appId, merchantId);
+    private List<String> queryMerchantGrantPermissionCodes(Long appId, Set<Long> permissionIds) {
         if (permissionIds.isEmpty()) {
             return List.of();
         }

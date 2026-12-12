@@ -41,7 +41,7 @@ public interface AdminTransactionQueryService {
      * @param query 查询条件对象，包含筛选字段、时间范围、分页参数和数据范围
      * @return 查询得到的业务对象、分页结果或空结果
      */
-    PageResult<TransactionOrderResponse> pageOrders(TransactionPageQuery query);
+    PageResult<TransactionOrderResponse> pageOrders(TransactionPageQuery query, AdminMerchantDataScope scope);
 
     /**
      * 按异步任务冻结的管理端商户范围分页查询交易主单。
@@ -59,10 +59,10 @@ public interface AdminTransactionQueryService {
      * @param query 查询条件对象，包含筛选字段、时间范围、分页参数和数据范围
      * @return 主单分页和全量统计
      */
-    TransactionOrderSearchResponse searchOrders(TransactionPageQuery query);
+    TransactionOrderSearchResponse searchOrders(TransactionPageQuery query, AdminMerchantDataScope scope);
 
     /** 查询交易主单全量统计。 */
-    TransactionOrderSummaryResponse summarizeOrders(TransactionPageQuery query);
+    TransactionOrderSummaryResponse summarizeOrders(TransactionPageQuery query, AdminMerchantDataScope scope);
 
     /**
      * 查询交易动作；筛选条件、分页上限和数据范围由方法参数共同限定。
@@ -72,7 +72,7 @@ public interface AdminTransactionQueryService {
      * @param query 查询条件对象，包含筛选字段、时间范围、分页参数和数据范围
      * @return 查询得到的业务对象、分页结果或空结果
      */
-    PageResult<TransactionOperationResponse> pageOperations(TransactionPageQuery query);
+    PageResult<TransactionOperationResponse> pageOperations(TransactionPageQuery query, AdminMerchantDataScope scope);
 
     /**
      * 按异步任务冻结的管理端商户范围分页查询交易操作流水。
@@ -92,13 +92,13 @@ public interface AdminTransactionQueryService {
      * @param query 查询条件对象，包含筛选字段、时间范围、分页参数和数据范围
      * @return 查询得到的业务对象、分页结果或空结果
      */
-    TransactionOperationSearchResponse searchOperations(TransactionPageQuery query);
+    TransactionOperationSearchResponse searchOperations(TransactionPageQuery query, AdminMerchantDataScope scope);
 
     /** 查询交易动作全量统计。 */
-    TransactionOperationSummaryResponse summarizeOperations(TransactionPageQuery query);
+    TransactionOperationSummaryResponse summarizeOperations(TransactionPageQuery query, AdminMerchantDataScope scope);
 
     /**
-     * 查询指定业务单据详情，并执行调用方数据范围校验。
+     * 为已定位业务对象的内部聚合查询交易详情。
      * @param transactionId 平台交易号，用于定位主单、动作单、渠道请求和回调记录
      * @param transactionDateTime 时间值，使用系统约定时区或调用方传入的业务时区解释
      * @param rootTransactionDateTime 时间值，使用系统约定时区或调用方传入的业务时区解释
@@ -107,6 +107,12 @@ public interface AdminTransactionQueryService {
     TransactionDetailResponse detail(String transactionId,
                                      LocalDateTime transactionDateTime,
                                      LocalDateTime rootTransactionDateTime);
+
+    /** 按当前操作员的可信商户范围查询完整交易详情。 */
+    TransactionDetailResponse detail(String transactionId,
+                                     LocalDateTime transactionDateTime,
+                                     LocalDateTime rootTransactionDateTime,
+                                     AdminMerchantDataScope scope);
 
     /**
      * 按可信商户范围读取后台资金动作需要的原交易事实，范围外动作不装配聚合详情。
@@ -126,7 +132,8 @@ public interface AdminTransactionQueryService {
      */
     TransactionDetailResponse detailSummary(String transactionId,
                                             LocalDateTime transactionDateTime,
-                                            LocalDateTime rootTransactionDateTime);
+                                            LocalDateTime rootTransactionDateTime,
+                                            AdminMerchantDataScope scope);
 
     /**
      * 分页查询交易详情指定板块的脱敏摘要记录。
@@ -145,7 +152,8 @@ public interface AdminTransactionQueryService {
             LocalDateTime rootTransactionDateTime,
             String section,
             long pageNo,
-            long pageSize);
+            long pageSize,
+            AdminMerchantDataScope scope);
 
     /**
      * 按业务号读取单条日志的完整脱敏正文。
@@ -162,7 +170,8 @@ public interface AdminTransactionQueryService {
             LocalDateTime transactionDateTime,
             LocalDateTime rootTransactionDateTime,
             String recordType,
-            String recordId);
+            String recordId,
+            AdminMerchantDataScope scope);
 
     /**
      * 查询渠道日志；筛选条件、分页上限和数据范围由方法参数共同限定。
@@ -197,7 +206,8 @@ public interface AdminTransactionQueryService {
      * @param query 查询条件对象，包含筛选字段、时间范围、分页参数和数据范围
      * @return 查询得到的业务对象、分页结果或空结果
      */
-    PageResult<MerchantNotificationResponse> pageMerchantNotifications(MerchantNotificationQuery query);
+    PageResult<MerchantNotificationResponse> pageMerchantNotifications(
+            MerchantNotificationQuery query, AdminMerchantDataScope scope);
 
     /**
      * 按异步任务冻结的管理端商户范围分页查询商户通知记录。
@@ -217,7 +227,8 @@ public interface AdminTransactionQueryService {
      * @return 通知任务详情；兼容字段 deliveryLogs 固定为空，投递记录使用独立分页接口查询
      */
     MerchantNotificationDetailResponse merchantNotificationDetail(String notifyId,
-                                                                   LocalDateTime transactionDateTime);
+                                                                   LocalDateTime transactionDateTime,
+                                                                   AdminMerchantDataScope scope);
 
     /**
      * 分页查询单个商户通知任务的投递尝试日志，最新尝试优先。
@@ -232,15 +243,16 @@ public interface AdminTransactionQueryService {
             String notifyId,
             LocalDateTime transactionDateTime,
             long pageNo,
-            long pageSize);
+            long pageSize,
+            AdminMerchantDataScope scope);
 
     /**
-     * 判断精确交易分片中是否存在允许人工重发的终态商户通知。
-     *
-     * @param transactionId 平台交易号
-     * @param transactionDateTime 页面查询得到的真实交易分片时间
-     * @return true 表示交易为成功或失败终态，且通知任务当前允许人工重发
+     * 按当前操作员的数据权限定位可重发的确切终态通知任务。
      */
-    boolean existsRetryableTerminalMerchantNotification(String transactionId,
-                                                         LocalDateTime transactionDateTime);
+    RetryableMerchantNotification findRetryableMerchantNotification(
+            String transactionId, LocalDateTime transactionDateTime, AdminMerchantDataScope scope);
+
+    /** 人工重发命令使用的真实通知任务号及归属商户。 */
+    record RetryableMerchantNotification(String notifyId, String merchantId) {
+    }
 }

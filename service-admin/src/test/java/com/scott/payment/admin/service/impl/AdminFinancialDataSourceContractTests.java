@@ -7,6 +7,7 @@ import com.scott.payment.admin.dto.fee.AdminFeeDTOs.FeeSimulationRequest;
 import com.scott.payment.admin.dto.fee.AdminFeeDTOs.FeeTemplateCreateRequest;
 import com.scott.payment.admin.dto.fee.AdminFeeDTOs.FeeVersionSaveRequest;
 import com.scott.payment.admin.dto.fee.AdminFeeDTOs.MerchantFeeVersionSaveRequest;
+import com.scott.payment.admin.service.AdminMerchantDataScope;
 import com.scott.payment.admin.dto.fund.AdminFundAccountDTOs.FundAccountQuery;
 import com.scott.payment.admin.dto.fund.AdminFundAccountDTOs.FundDetailQuery;
 import com.scott.payment.admin.dto.fund.AdminFundAccountDTOs.FundDeductionCreateRequest;
@@ -81,13 +82,13 @@ class AdminFinancialDataSourceContractTests {
                 method(AdminFeeServiceImpl.class, "getMerchantFee", String.class),
                 method(AdminFeeServiceImpl.class, "pageReviews", FeePlanQuery.class),
                 method(AdminFeeServiceImpl.class, "pageSimulationRecords", FeeSimulationRecordQuery.class),
-                method(AdminFundAccountServiceImpl.class, "pageAccounts", FundAccountQuery.class),
-                method(AdminFundAccountServiceImpl.class, "getAccount", Long.class),
-                method(AdminFundAccountServiceImpl.class, "pageLedgers", Long.class, FundDetailQuery.class),
-                method(AdminFundAccountServiceImpl.class, "pageAllLedgers", FundDetailQuery.class),
-                method(AdminFundAccountServiceImpl.class, "pageRecharges", FundRechargeQuery.class),
-                method(AdminFundAccountServiceImpl.class, "pageDeductions", FundDeductionQuery.class),
-                method(AdminFundAccountServiceImpl.class, "getDeduction", Long.class),
+                method(AdminFundAccountServiceImpl.class, "pageAccounts", FundAccountQuery.class, AdminMerchantDataScope.class),
+                method(AdminFundAccountServiceImpl.class, "getAccount", Long.class, AdminMerchantDataScope.class),
+                method(AdminFundAccountServiceImpl.class, "pageLedgers", Long.class, FundDetailQuery.class, AdminMerchantDataScope.class),
+                method(AdminFundAccountServiceImpl.class, "pageAllLedgers", FundDetailQuery.class, AdminMerchantDataScope.class),
+                method(AdminFundAccountServiceImpl.class, "pageRecharges", FundRechargeQuery.class, AdminMerchantDataScope.class),
+                method(AdminFundAccountServiceImpl.class, "pageDeductions", FundDeductionQuery.class, AdminMerchantDataScope.class),
+                method(AdminFundAccountServiceImpl.class, "getDeduction", Long.class, AdminMerchantDataScope.class),
                 method(AdminHolidayCalendarServiceImpl.class, "isWorkingDay", LocalDate.class)
         ));
     }
@@ -131,19 +132,19 @@ class AdminFinancialDataSourceContractTests {
                 method(AdminFeeServiceImpl.class, "simulate", FeeSimulationRequest.class,
                         Long.class, String.class),
                 method(AdminFundAccountServiceImpl.class, "createRecharge", FundRechargeCreateRequest.class,
-                        Long.class, String.class, String.class),
+                        Long.class, String.class, String.class, AdminMerchantDataScope.class),
                 method(AdminFundAccountServiceImpl.class, "recheckRecharge", Long.class, String.class,
-                        Long.class, String.class, String.class),
+                        Long.class, String.class, String.class, AdminMerchantDataScope.class),
                 method(AdminFundAccountServiceImpl.class, "createDeduction", FundDeductionCreateRequest.class,
-                        Long.class, String.class, String.class),
+                        Long.class, String.class, String.class, AdminMerchantDataScope.class),
                 method(AdminFundAccountServiceImpl.class, "auditDeduction", Long.class, String.class,
-                        Long.class, String.class, String.class),
+                        Long.class, String.class, String.class, AdminMerchantDataScope.class),
                 method(AdminFundAccountServiceImpl.class, "recheckDeduction", Long.class, String.class,
-                        Long.class, String.class, String.class),
+                        Long.class, String.class, String.class, AdminMerchantDataScope.class),
                 method(AdminFundAccountServiceImpl.class, "rejectDeduction", Long.class, String.class,
-                        Long.class, String.class, String.class),
+                        Long.class, String.class, String.class, AdminMerchantDataScope.class),
                 method(AdminFundAccountServiceImpl.class, "changeAccountStatus", Long.class, Long.class,
-                        String.class, String.class, Long.class, String.class),
+                        String.class, String.class, Long.class, String.class, AdminMerchantDataScope.class),
                 method(AdminHolidayCalendarServiceImpl.class, "initializeYear", int.class, String.class),
                 method(AdminHolidayCalendarServiceImpl.class, "saveDays", CalendarBatchSaveRequest.class,
                         String.class),

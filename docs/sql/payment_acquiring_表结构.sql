@@ -7254,6 +7254,17 @@ CREATE TABLE `sys_merchant_dept` (
 ) ENGINE=InnoDB AUTO_INCREMENT=3 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='商户部门表';
 
 -- ----------------------------
+-- Table structure for sys_merchant_grant_state
+-- ----------------------------
+DROP TABLE IF EXISTS `sys_merchant_grant_state`;
+CREATE TABLE `sys_merchant_grant_state` (
+    app_id BIGINT NOT NULL COMMENT '商户系统应用主键',
+    merchant_id VARCHAR(64) NOT NULL COMMENT '平台商户号',
+    admin_managed TINYINT NOT NULL DEFAULT 0 COMMENT '人工覆盖保存状态，1 表示平台已明确保存过菜单和资源授权，0 表示仍由系统默认授权管理',
+    PRIMARY KEY (app_id, merchant_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='商户平台授权配置状态及并发写入锁';
+
+-- ----------------------------
 -- Table structure for sys_merchant_menu_grant
 -- ----------------------------
 DROP TABLE IF EXISTS `sys_merchant_menu_grant`;

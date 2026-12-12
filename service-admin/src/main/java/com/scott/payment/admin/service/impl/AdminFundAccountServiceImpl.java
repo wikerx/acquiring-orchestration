@@ -44,6 +44,7 @@ import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Function;
@@ -100,8 +101,8 @@ public class AdminFundAccountServiceImpl implements AdminFundAccountService {
      */
     @Override
     @DS(DataSourceName.SLAVE)
-    public PageResult<FundAccountResponse> pageAccounts(FundAccountQuery request) {
-        return pageAccountsForExport(request, AdminMerchantDataScope.all());
+    public PageResult<FundAccountResponse> pageAccounts(FundAccountQuery request, AdminMerchantDataScope scope) {
+        return pageAccountsForExport(request, scope);
     }
 
     /**
@@ -155,8 +156,8 @@ public class AdminFundAccountServiceImpl implements AdminFundAccountService {
      */
     @Override
     @DS(DataSourceName.SLAVE)
-    public FundAccountResponse getAccount(Long id) {
-        MerchantFundAccountDO account = requireAccount(id);
+    public FundAccountResponse getAccount(Long id, AdminMerchantDataScope scope) {
+        MerchantFundAccountDO account = requireAccount(findAccount(id), scope);
         return toAccount(account, merchantNames(Set.of(account.getMerchantId())).get(account.getMerchantId()),
                 transactionFundQueryService.sumPendingBalances(account.getMerchantId()).stream()
                         .map(this::toCurrencyBalance).toList(),
@@ -169,8 +170,8 @@ public class AdminFundAccountServiceImpl implements AdminFundAccountService {
      */
     @Override
     @DS(DataSourceName.SLAVE)
-    public PageResult<FundLedgerResponse> pageLedgers(Long accountId, FundDetailQuery request) {
-        return pageLedgersForExport(accountId, request, AdminMerchantDataScope.all());
+    public PageResult<FundLedgerResponse> pageLedgers(Long accountId, FundDetailQuery request, AdminMerchantDataScope scope) {
+        return pageLedgersForExport(accountId, request, scope);
     }
 
     /**
@@ -180,9 +181,16 @@ public class AdminFundAccountServiceImpl implements AdminFundAccountService {
     @DS(DataSourceName.SLAVE)
     public PageResult<FundLedgerResponse> pageLedgersForExport(
             Long accountId, FundDetailQuery request, AdminMerchantDataScope scope) {
-        MerchantFundAccountDO account = requireAccount(accountId);
         FundDetailQuery query = request == null ? new FundDetailQuery() : request;
-        if (!allowsMerchant(requireScope(scope), account.getMerchantId())) {
+        AdminMerchantDataScope safeScope = requireScope(scope);
+        if (safeScope.empty()) {
+            return emptyPage(query.safePageNo(), query.safePageSize());
+        }
+        MerchantFundAccountDO account = findAccount(accountId);
+        if (account == null && safeScope.allMerchants()) {
+            throw new ServiceException(ApiResultEnum.NOT_FOUND.getCode(), "资金账户不存在");
+        }
+        if (account == null || !allowsMerchant(safeScope, account.getMerchantId())) {
             return emptyPage(query.safePageNo(), query.safePageSize());
         }
         if (requestsUnsupportedBalanceType(query.getBalanceType())) {
@@ -223,8 +231,8 @@ public class AdminFundAccountServiceImpl implements AdminFundAccountService {
      */
     @Override
     @DS(DataSourceName.SLAVE)
-    public PageResult<FundLedgerResponse> pageAllLedgers(FundDetailQuery request) {
-        return pageAllLedgersForExport(request, AdminMerchantDataScope.all());
+    public PageResult<FundLedgerResponse> pageAllLedgers(FundDetailQuery request, AdminMerchantDataScope scope) {
+        return pageAllLedgersForExport(request, scope);
     }
 
     /**
@@ -301,8 +309,8 @@ public class AdminFundAccountServiceImpl implements AdminFundAccountService {
      */
     @Override
     @DS(DataSourceName.SLAVE)
-    public PageResult<FundRechargeResponse> pageRecharges(FundRechargeQuery request) {
-        return pageRechargesForExport(request, AdminMerchantDataScope.all());
+    public PageResult<FundRechargeResponse> pageRecharges(FundRechargeQuery request, AdminMerchantDataScope scope) {
+        return pageRechargesForExport(request, scope);
     }
 
     /**
@@ -355,8 +363,9 @@ public class AdminFundAccountServiceImpl implements AdminFundAccountService {
     public FundRechargeResponse createRecharge(FundRechargeCreateRequest request,
                                                Long operatorId,
                                                String operatorName,
-                                               String loginAccount) {
-        MerchantFundAccountDO account = requireAccount(request.getAccountId());
+                                               String loginAccount,
+                                               AdminMerchantDataScope scope) {
+        MerchantFundAccountDO account = requireAccount(findAccount(request.getAccountId()), scope);
         String requestId = request.getRequestId().trim();
         MerchantFundRechargeDO existing = findRechargeByRequestId(requestId);
         if (existing != null) {
@@ -403,7 +412,9 @@ public class AdminFundAccountServiceImpl implements AdminFundAccountService {
     private FundRechargeResponse resolveIdempotentRecharge(MerchantFundRechargeDO existing,
                                                             MerchantFundAccountDO account,
                                                             BigDecimal amount) {
-        if (!existing.getAccountId().equals(account.getId()) || existing.getAmount().compareTo(amount) != 0) {
+        if (!Objects.equals(existing.getMerchantId(), account.getMerchantId())
+                || !existing.getAccountId().equals(account.getId())
+                || existing.getAmount().compareTo(amount) != 0) {
             throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(), "请求号已被其他充值申请使用");
         }
         return rechargeResponse(existing);
@@ -432,8 +443,9 @@ public class AdminFundAccountServiceImpl implements AdminFundAccountService {
                                               String comment,
                                               Long operatorId,
                                               String operatorName,
-                                              String loginAccount) {
-        MerchantFundRechargeDO recharge = requireLockedRecharge(id);
+                                              String loginAccount,
+                                               AdminMerchantDataScope scope) {
+        MerchantFundRechargeDO recharge = requireLockedRecharge(id, scope);
         requireStatus(recharge, PENDING_AUDIT);
         if (!isBuiltinAdmin(loginAccount) && sameOperator(recharge.getSubmitById(), operatorId)) {
             throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(), "提交人不能审核自己提交的充值申请");
@@ -459,8 +471,9 @@ public class AdminFundAccountServiceImpl implements AdminFundAccountService {
                                                 String comment,
                                                 Long operatorId,
                                                 String operatorName,
-                                                String loginAccount) {
-        MerchantFundRechargeDO recharge = requireLockedRecharge(id);
+                                                String loginAccount,
+                                               AdminMerchantDataScope scope) {
+        MerchantFundRechargeDO recharge = requireLockedRecharge(id, scope);
         requireStatus(recharge, PENDING_RECHECK);
         if (!isBuiltinAdmin(loginAccount) && sameOperator(recharge.getSubmitById(), operatorId)) {
             throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(), "提交人不能复核自己提交的充值申请");
@@ -507,8 +520,9 @@ public class AdminFundAccountServiceImpl implements AdminFundAccountService {
                                                String comment,
                                                Long operatorId,
                                                String operatorName,
-                                               String loginAccount) {
-        MerchantFundRechargeDO recharge = requireLockedRecharge(id);
+                                               String loginAccount,
+                                               AdminMerchantDataScope scope) {
+        MerchantFundRechargeDO recharge = requireLockedRecharge(id, scope);
         if (!Set.of(PENDING_AUDIT, PENDING_RECHECK).contains(recharge.getRechargeStatus())) {
             throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(), "当前充值状态不允许驳回");
         }
@@ -531,8 +545,8 @@ public class AdminFundAccountServiceImpl implements AdminFundAccountService {
      */
     @Override
     @DS(DataSourceName.SLAVE)
-    public PageResult<FundDeductionResponse> pageDeductions(FundDeductionQuery request) {
-        return pageDeductionsForExport(request, AdminMerchantDataScope.all());
+    public PageResult<FundDeductionResponse> pageDeductions(FundDeductionQuery request, AdminMerchantDataScope scope) {
+        return pageDeductionsForExport(request, scope);
     }
 
     /**
@@ -583,13 +597,13 @@ public class AdminFundAccountServiceImpl implements AdminFundAccountService {
      */
     @Override
     @DS(DataSourceName.SLAVE)
-    public FundDeductionResponse getDeduction(Long id) {
+    public FundDeductionResponse getDeduction(Long id, AdminMerchantDataScope scope) {
         MerchantFundDeductionDO deduction = deductionMapper.selectOne(
                 Wrappers.<MerchantFundDeductionDO>lambdaQuery()
                         .eq(MerchantFundDeductionDO::getId, id)
                         .eq(MerchantFundDeductionDO::getDeleted, 0L)
                         .last("LIMIT 1"));
-        if (deduction == null) {
+        if (deduction == null || !allowsMerchant(requireScope(scope), deduction.getMerchantId())) {
             throw new ServiceException(ApiResultEnum.NOT_FOUND.getCode(), "扣减申请不存在");
         }
         return deductionResponse(deduction);
@@ -604,8 +618,9 @@ public class AdminFundAccountServiceImpl implements AdminFundAccountService {
     public FundDeductionResponse createDeduction(FundDeductionCreateRequest request,
                                                  Long operatorId,
                                                  String operatorName,
-                                                 String loginAccount) {
-        MerchantFundAccountDO account = requireAccount(request.getAccountId());
+                                                 String loginAccount,
+                                               AdminMerchantDataScope scope) {
+        MerchantFundAccountDO account = requireAccount(findAccount(request.getAccountId()), scope);
         if (CLOSED.equals(normalizeManualStatus(account.getAccountStatus()))) {
             throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(), "已关闭的资金账户不允许扣减余额");
         }
@@ -656,8 +671,9 @@ public class AdminFundAccountServiceImpl implements AdminFundAccountService {
                                                 String comment,
                                                 Long operatorId,
                                                 String operatorName,
-                                                String loginAccount) {
-        MerchantFundDeductionDO deduction = requireLockedDeduction(id);
+                                                String loginAccount,
+                                               AdminMerchantDataScope scope) {
+        MerchantFundDeductionDO deduction = requireLockedDeduction(id, scope);
         requireDeductionStatus(deduction, PENDING_AUDIT);
         if (!isBuiltinAdmin(loginAccount) && sameOperator(deduction.getSubmitById(), operatorId)) {
             throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(), "提交人不能审核自己提交的扣减申请");
@@ -683,8 +699,9 @@ public class AdminFundAccountServiceImpl implements AdminFundAccountService {
                                                   String comment,
                                                   Long operatorId,
                                                   String operatorName,
-                                                  String loginAccount) {
-        MerchantFundDeductionDO deduction = requireLockedDeduction(id);
+                                                  String loginAccount,
+                                               AdminMerchantDataScope scope) {
+        MerchantFundDeductionDO deduction = requireLockedDeduction(id, scope);
         requireDeductionStatus(deduction, PENDING_RECHECK);
         if (!isBuiltinAdmin(loginAccount) && sameOperator(deduction.getSubmitById(), operatorId)) {
             throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(), "提交人不能复核自己提交的扣减申请");
@@ -734,8 +751,9 @@ public class AdminFundAccountServiceImpl implements AdminFundAccountService {
                                                  String comment,
                                                  Long operatorId,
                                                  String operatorName,
-                                                 String loginAccount) {
-        MerchantFundDeductionDO deduction = requireLockedDeduction(id);
+                                                 String loginAccount,
+                                               AdminMerchantDataScope scope) {
+        MerchantFundDeductionDO deduction = requireLockedDeduction(id, scope);
         if (!Set.of(PENDING_AUDIT, PENDING_RECHECK).contains(deduction.getDeductionStatus())) {
             throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(), "当前扣减状态不允许驳回");
         }
@@ -764,11 +782,9 @@ public class AdminFundAccountServiceImpl implements AdminFundAccountService {
                                                    String targetStatus,
                                                    String reason,
                                                    Long operatorId,
-                                                   String operatorName) {
-        MerchantFundAccountDO account = accountMapper.selectByIdForUpdate(id);
-        if (account == null) {
-            throw new ServiceException(ApiResultEnum.NOT_FOUND.getCode(), "资金账户不存在");
-        }
+                                                   String operatorName,
+                                               AdminMerchantDataScope scope) {
+        MerchantFundAccountDO account = requireAccount(accountMapper.selectByIdForUpdate(id), scope);
         if (!account.getAccountVersion().equals(expectedVersion)) {
             throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(), "账户状态已发生变化，请刷新后重试");
         }
@@ -1049,7 +1065,8 @@ public class AdminFundAccountServiceImpl implements AdminFundAccountService {
      * 将人工充值记录转换为管理端响应。
      */
     private FundRechargeResponse rechargeResponse(MerchantFundRechargeDO recharge) {
-        MerchantFundAccountDO account = requireAccount(recharge.getAccountId());
+        MerchantFundAccountDO account = requireAccount(findAccount(recharge.getAccountId()),
+                AdminMerchantDataScope.limited(Set.of(recharge.getMerchantId())));
         return toRecharge(recharge, account, merchantName(recharge.getMerchantId()));
     }
 
@@ -1097,7 +1114,8 @@ public class AdminFundAccountServiceImpl implements AdminFundAccountService {
      * 按申请关联账户和商户名称构造扣减响应。
      */
     private FundDeductionResponse deductionResponse(MerchantFundDeductionDO deduction) {
-        MerchantFundAccountDO account = requireAccount(deduction.getAccountId());
+        MerchantFundAccountDO account = requireAccount(findAccount(deduction.getAccountId()),
+                AdminMerchantDataScope.limited(Set.of(deduction.getMerchantId())));
         return toDeduction(deduction, account, merchantName(deduction.getMerchantId()));
     }
 
@@ -1149,7 +1167,8 @@ public class AdminFundAccountServiceImpl implements AdminFundAccountService {
                                                               MerchantFundAccountDO account,
                                                               BigDecimal amount,
                                                               String category) {
-        if (!existing.getAccountId().equals(account.getId())
+        if (!Objects.equals(existing.getMerchantId(), account.getMerchantId())
+                || !existing.getAccountId().equals(account.getId())
                 || existing.getAmount().compareTo(amount) != 0
                 || !existing.getDeductionCategory().equals(category)) {
             throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(), "请求号已被其他扣减申请使用");
@@ -1170,9 +1189,9 @@ public class AdminFundAccountServiceImpl implements AdminFundAccountService {
     /**
      * 通过主库排他锁读取扣减申请，串行化审批状态变更和最终入账。
      */
-    private MerchantFundDeductionDO requireLockedDeduction(Long id) {
+    private MerchantFundDeductionDO requireLockedDeduction(Long id, AdminMerchantDataScope scope) {
         MerchantFundDeductionDO deduction = deductionMapper.selectByIdForUpdate(id);
-        if (deduction == null) {
+        if (deduction == null || !allowsMerchant(requireScope(scope), deduction.getMerchantId())) {
             throw new ServiceException(ApiResultEnum.NOT_FOUND.getCode(), "扣减申请不存在");
         }
         return deduction;
@@ -1226,9 +1245,9 @@ public class AdminFundAccountServiceImpl implements AdminFundAccountService {
      * @return 已持有数据库行锁的充值申请
      * @throws ServiceException 充值申请不存在或已逻辑删除时抛出
      */
-    private MerchantFundRechargeDO requireLockedRecharge(Long id) {
+    private MerchantFundRechargeDO requireLockedRecharge(Long id, AdminMerchantDataScope scope) {
         MerchantFundRechargeDO recharge = rechargeMapper.selectByIdForUpdate(id);
-        if (recharge == null) {
+        if (recharge == null || !allowsMerchant(requireScope(scope), recharge.getMerchantId())) {
             throw new ServiceException(ApiResultEnum.NOT_FOUND.getCode(), "充值申请不存在");
         }
         return recharge;
@@ -1304,22 +1323,24 @@ public class AdminFundAccountServiceImpl implements AdminFundAccountService {
         return merchantNames(Set.of(merchantId)).get(merchantId);
     }
 
-    /**
-     * 校验并获取账户。
-     */
-    private MerchantFundAccountDO requireAccount(Long id) {
-        MerchantFundAccountDO account = accountMapper.selectOne(Wrappers.<MerchantFundAccountDO>lambdaQuery()
+    /** 读取仍有效的资金账户，授权使用账户实际归属。 */
+    private MerchantFundAccountDO findAccount(Long id) {
+        return accountMapper.selectOne(Wrappers.<MerchantFundAccountDO>lambdaQuery()
                 .eq(MerchantFundAccountDO::getId, id)
                 .eq(MerchantFundAccountDO::getDeleted, 0L)
                 .last("LIMIT 1"));
-        if (account == null) {
+    }
+
+    /** 缺失和范围外账户统一按不可见处理。 */
+    private MerchantFundAccountDO requireAccount(MerchantFundAccountDO account, AdminMerchantDataScope scope) {
+        if (account == null || !allowsMerchant(requireScope(scope), account.getMerchantId())) {
             throw new ServiceException(ApiResultEnum.NOT_FOUND.getCode(), "资金账户不存在");
         }
         return account;
     }
 
     /**
-     * 校验异步导出来源必须携带显式商户范围，禁止空对象隐式解释为全量。
+     * 资金操作和导出读取都需要显式商户范围。
      */
     private AdminMerchantDataScope requireScope(AdminMerchantDataScope scope) {
         if (scope == null) {
@@ -1332,7 +1353,7 @@ public class AdminFundAccountServiceImpl implements AdminFundAccountService {
      * 判断商户是否位于冻结范围内；有限空集合始终拒绝访问。
      */
     private boolean allowsMerchant(AdminMerchantDataScope scope, String merchantId) {
-        return scope.allMerchants() || scope.merchantIds().contains(merchantId);
+        return scope.allMerchants() || (StringUtils.hasText(merchantId) && scope.merchantIds().contains(merchantId));
     }
 
     /**

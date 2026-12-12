@@ -22,7 +22,7 @@ public interface AdminFundAccountService {
      * @param query 账户筛选和分页条件
      * @return 资金账户分页结果
      */
-    PageResult<FundAccountResponse> pageAccounts(FundAccountQuery query);
+    PageResult<FundAccountResponse> pageAccounts(FundAccountQuery query, AdminMerchantDataScope scope);
 
     /**
      * 按冻结商户范围分页读取资金账户，专供异步导出来源使用。
@@ -39,7 +39,7 @@ public interface AdminFundAccountService {
      * @param id 资金账户主键
      * @return 账户详情和动态余额汇总
      */
-    FundAccountResponse getAccount(Long id);
+    FundAccountResponse getAccount(Long id, AdminMerchantDataScope scope);
     /**
      * 分页查询指定账户的不可变余额流水。
      *
@@ -47,7 +47,7 @@ public interface AdminFundAccountService {
      * @param query 流水筛选和分页条件
      * @return 指定账户的余额流水分页结果
      */
-    PageResult<FundLedgerResponse> pageLedgers(Long accountId, FundDetailQuery query);
+    PageResult<FundLedgerResponse> pageLedgers(Long accountId, FundDetailQuery query, AdminMerchantDataScope scope);
 
     /**
      * 校验账户归属后分页读取指定账户余额流水，专供异步导出来源使用。
@@ -65,7 +65,7 @@ public interface AdminFundAccountService {
      * @param query 全局流水筛选和分页条件
      * @return 全局余额流水分页结果
      */
-    PageResult<FundLedgerResponse> pageAllLedgers(FundDetailQuery query);
+    PageResult<FundLedgerResponse> pageAllLedgers(FundDetailQuery query, AdminMerchantDataScope scope);
 
     /**
      * 按冻结商户范围分页读取全局余额流水，专供异步导出来源使用。
@@ -82,7 +82,7 @@ public interface AdminFundAccountService {
      * @param query 充值单号、商户号、状态和分页条件
      * @return 充值申请分页结果
      */
-    PageResult<FundRechargeResponse> pageRecharges(FundRechargeQuery query);
+    PageResult<FundRechargeResponse> pageRecharges(FundRechargeQuery query, AdminMerchantDataScope scope);
 
     /**
      * 按冻结商户范围分页读取充值申请，专供异步导出来源使用。
@@ -103,7 +103,7 @@ public interface AdminFundAccountService {
      * @return 已创建或幂等命中的充值申请
      */
     FundRechargeResponse createRecharge(FundRechargeCreateRequest request, Long operatorId,
-                                        String operatorName, String loginAccount);
+                                        String operatorName, String loginAccount, AdminMerchantDataScope scope);
     /**
      * 审核充值申请并转入待复核；仅内置 admin 可审核自己提交的申请。
      *
@@ -115,7 +115,7 @@ public interface AdminFundAccountService {
      * @return 待复核充值申请
      */
     FundRechargeResponse auditRecharge(Long id, String comment, Long operatorId,
-                                       String operatorName, String loginAccount);
+                                       String operatorName, String loginAccount, AdminMerchantDataScope scope);
     /**
      * 复核充值申请并原子增加可用余额、写入不可变流水。
      *
@@ -127,7 +127,7 @@ public interface AdminFundAccountService {
      * @return 已入账充值申请
      */
     FundRechargeResponse recheckRecharge(Long id, String comment, Long operatorId,
-                                         String operatorName, String loginAccount);
+                                         String operatorName, String loginAccount, AdminMerchantDataScope scope);
     /**
      * 在审核或复核阶段驳回充值申请，不产生余额变动。
      *
@@ -139,7 +139,7 @@ public interface AdminFundAccountService {
      * @return 已驳回充值申请
      */
     FundRechargeResponse rejectRecharge(Long id, String comment, Long operatorId,
-                                        String operatorName, String loginAccount);
+                                        String operatorName, String loginAccount, AdminMerchantDataScope scope);
 
     /**
      * 分页查询账户扣减申请及完整审批状态。
@@ -147,7 +147,7 @@ public interface AdminFundAccountService {
      * @param query 商户号、扣减类型、状态和分页条件
      * @return 账户扣减申请分页结果
      */
-    PageResult<FundDeductionResponse> pageDeductions(FundDeductionQuery query);
+    PageResult<FundDeductionResponse> pageDeductions(FundDeductionQuery query, AdminMerchantDataScope scope);
 
     /**
      * 按冻结商户范围分页读取扣减申请，专供异步导出来源使用。
@@ -165,7 +165,7 @@ public interface AdminFundAccountService {
      * @param id 扣减申请主键
      * @return 完整扣减审批快照
      */
-    FundDeductionResponse getDeduction(Long id);
+    FundDeductionResponse getDeduction(Long id, AdminMerchantDataScope scope);
 
     /**
      * 创建待审核账户扣减申请，同一请求号、账户、类型和金额的重试返回原申请。
@@ -177,7 +177,7 @@ public interface AdminFundAccountService {
      * @return 已创建或幂等命中的扣减申请
      */
     FundDeductionResponse createDeduction(FundDeductionCreateRequest request, Long operatorId,
-                                          String operatorName, String loginAccount);
+                                          String operatorName, String loginAccount, AdminMerchantDataScope scope);
 
     /**
      * 审核扣减申请并转入待复核；仅内置 admin 可审核自己提交的申请。
@@ -190,7 +190,7 @@ public interface AdminFundAccountService {
      * @return 待复核扣减申请
      */
     FundDeductionResponse auditDeduction(Long id, String comment, Long operatorId,
-                                         String operatorName, String loginAccount);
+                                         String operatorName, String loginAccount, AdminMerchantDataScope scope);
 
     /**
      * 复核扣减申请并原子减少可用余额、写入不可变流水。
@@ -203,7 +203,7 @@ public interface AdminFundAccountService {
      * @return 已入账扣减申请
      */
     FundDeductionResponse recheckDeduction(Long id, String comment, Long operatorId,
-                                           String operatorName, String loginAccount);
+                                           String operatorName, String loginAccount, AdminMerchantDataScope scope);
 
     /**
      * 在审核或复核阶段驳回扣减申请，不产生余额变动。
@@ -216,7 +216,7 @@ public interface AdminFundAccountService {
      * @return 已驳回扣减申请
      */
     FundDeductionResponse rejectDeduction(Long id, String comment, Long operatorId,
-                                          String operatorName, String loginAccount);
+                                          String operatorName, String loginAccount, AdminMerchantDataScope scope);
 
     /**
      * 在账户行锁和期望版本保护下变更人工账户状态。
@@ -230,5 +230,5 @@ public interface AdminFundAccountService {
      * @return 状态变更后的账户详情
      */
     FundAccountResponse changeAccountStatus(Long id, Long expectedVersion, String targetStatus,
-                                            String reason, Long operatorId, String operatorName);
+                                            String reason, Long operatorId, String operatorName, AdminMerchantDataScope scope);
 }

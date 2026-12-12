@@ -440,7 +440,7 @@ class JdbcAdminTransactionQueryServiceTest {
 
         ZoneId storageZone = ZoneId.of("Asia/Shanghai");
         LocalDateTime beforeQuery = LocalDateTime.now(storageZone);
-        service.pageOrders(query);
+        service.pageOrders(query, AdminMerchantDataScope.all());
         LocalDateTime afterQuery = LocalDateTime.now(storageZone);
 
         assertThat(query.getBeginTime()).isEqualTo(LocalDateTime.of(2026, 7, 1, 0, 0));
@@ -461,7 +461,7 @@ class JdbcAdminTransactionQueryServiceTest {
         query.setBeginTime(LocalDateTime.of(2026, 4, 1, 0, 0));
         query.setEndTime(LocalDateTime.of(2026, 6, 30, 23, 59, 59));
 
-        assertThat(service.pageOrders(query).getRecords()).isEmpty();
+        assertThat(service.pageOrders(query, AdminMerchantDataScope.all()).getRecords()).isEmpty();
 
         verify(jdbcTemplate, never()).queryForObject(anyString(), any(MapSqlParameterSource.class), eq(Long.class));
     }
@@ -481,7 +481,7 @@ class JdbcAdminTransactionQueryServiceTest {
         query.setBeginTime(LocalDateTime.of(2026, 4, 1, 0, 0));
         query.setEndTime(LocalDateTime.of(2026, 7, 31, 23, 59));
 
-        service.pageOrders(query);
+        service.pageOrders(query, AdminMerchantDataScope.all());
 
         ArgumentCaptor<String> sqlCaptor = ArgumentCaptor.forClass(String.class);
         verify(jdbcTemplate).queryForObject(
@@ -511,7 +511,7 @@ class JdbcAdminTransactionQueryServiceTest {
         TransactionPageQuery query = new TransactionPageQuery();
         query.setPageSize(500);
 
-        service.pageOrders(query);
+        service.pageOrders(query, AdminMerchantDataScope.all());
 
         assertThat(query.getPageSize()).isEqualTo(7);
     }
@@ -541,7 +541,7 @@ class JdbcAdminTransactionQueryServiceTest {
         query.setBeginTime(LocalDateTime.of(2026, 10, 17, 0, 0));
         query.setEndTime(LocalDateTime.of(2026, 10, 18, 0, 0));
 
-        TransactionOperationSummaryResponse response = ReflectionTestUtils.invokeMethod(service, "operationSummary", query);
+        TransactionOperationSummaryResponse response = service.summarizeOperations(query, AdminMerchantDataScope.all());
 
         assertThat(response).isNotNull();
         assertThat(response.getTotalCount()).isEqualTo(3L);
@@ -599,8 +599,8 @@ class JdbcAdminTransactionQueryServiceTest {
         operationQuery.setMerchantId("merchant-a");
         operationQuery.setPageNo(3);
 
-        service.summarizeOrders(orderQuery);
-        service.summarizeOperations(operationQuery);
+        service.summarizeOrders(orderQuery, AdminMerchantDataScope.all());
+        service.summarizeOperations(operationQuery, AdminMerchantDataScope.all());
 
         ArgumentCaptor<String> sql = ArgumentCaptor.forClass(String.class);
         ArgumentCaptor<MapSqlParameterSource> params = ArgumentCaptor.forClass(MapSqlParameterSource.class);
@@ -637,7 +637,7 @@ class JdbcAdminTransactionQueryServiceTest {
         query.setBeginTime(LocalDateTime.of(2026, 10, 17, 0, 0));
         query.setEndTime(LocalDateTime.of(2026, 10, 18, 0, 0));
 
-        TransactionOrderSearchResponse response = service.searchOrders(query);
+        TransactionOrderSearchResponse response = service.searchOrders(query, AdminMerchantDataScope.all());
 
         assertThat(response.getPage().getTotal()).isEqualTo(10L);
         assertThat(response.getSummary().getTotalCount()).isEqualTo(10L);
@@ -891,32 +891,44 @@ class JdbcAdminTransactionQueryServiceTest {
      * 人工重发资格查询必须同时限定真实分片时间、交易终态和通知可重发状态。
      */
     @Test
-    void callbackRetryEligibilityShouldUseExactShardAndTerminalStatus() {
+    void callbackRetryEligibilityShouldUseExactShardTenantAndTerminalStatus() {
         NamedParameterJdbcTemplate jdbcTemplate = mock(NamedParameterJdbcTemplate.class);
         LocalDateTime transactionTime = LocalDateTime.of(2026, 8, 4, 12, 30, 0, 125_000_000);
-        when(jdbcTemplate.queryForObject(anyString(), any(MapSqlParameterSource.class), eq(Boolean.class)))
-                .thenReturn(Boolean.TRUE);
-        JdbcAdminTransactionQueryService service = new JdbcAdminTransactionQueryService(
-                jdbcTemplate, mock(AdminRiskTimelineQueryService.class));
+        var scope = AdminMerchantDataScope.limited(Set.of("M10001"));
+        var target = new com.scott.payment.admin.service.AdminTransactionQueryService
+                .RetryableMerchantNotification("notification-a", "M10001");
+        when(jdbcTemplate.query(anyString(), any(MapSqlParameterSource.class), any(RowMapper.class)))
+                .thenReturn(List.of(target));
+        var service = buildService(jdbcTemplate);
 
-        assertThat(service.existsRetryableTerminalMerchantNotification("transaction-a", transactionTime)).isTrue();
+        assertThat(service.findRetryableMerchantNotification("transaction-a", transactionTime, scope)).isEqualTo(target);
 
         ArgumentCaptor<String> sqlCaptor = ArgumentCaptor.forClass(String.class);
         ArgumentCaptor<MapSqlParameterSource> paramsCaptor = ArgumentCaptor.forClass(MapSqlParameterSource.class);
-        verify(jdbcTemplate).queryForObject(
-                sqlCaptor.capture(), paramsCaptor.capture(), eq(Boolean.class));
+        verify(jdbcTemplate).query(sqlCaptor.capture(), paramsCaptor.capture(), any(RowMapper.class));
         assertThat(sqlCaptor.getValue())
                 .contains("FROM transaction_operation operation_record")
                 .contains("JOIN transaction_merchant_notification notification")
                 .contains("operation_record.transaction_date_time = :transactionDateTime")
                 .contains("notification.transaction_date_time = operation_record.transaction_date_time")
+                .contains("notification.merchant_id = operation_record.merchant_id")
+                .contains("notification.merchant_id IN (:scopeMerchantIds)")
                 .contains("operation_record.transaction_status IN ('SUCCESS', 'FAILED')")
                 .contains("notification.notify_status IN ('SUCCESS', 'CLOSED')")
                 .contains("notification.notify_status = 'FAILED'")
                 .contains("notification.next_retry_time IS NULL")
-                .doesNotContain("notification.notify_status = 'INIT'")
-                .doesNotContain("${");
+                .contains("ORDER BY notification.id DESC")
+                .doesNotContain("notification.notify_status = 'INIT'");
         assertThat(paramsCaptor.getValue().getValue("transactionDateTime")).isEqualTo(transactionTime);
+        assertThat(paramsCaptor.getValue().getValue("scopeMerchantIds")).isEqualTo(Set.of("M10001"));
+    }
+
+    @Test
+    void callbackRetrySkipsAnEmptyScopeBeforeAnyLookup() {
+        var jdbc = mock(NamedParameterJdbcTemplate.class);
+        assertThat(buildService(jdbc).findRetryableMerchantNotification(
+                "transaction-a", LocalDateTime.of(2026, 8, 4, 12, 30), AdminMerchantDataScope.limited(Set.of()))).isNull();
+        verifyNoInteractions(jdbc);
     }
 
     /**
@@ -928,13 +940,14 @@ class JdbcAdminTransactionQueryServiceTest {
         LocalDateTime transactionTime = LocalDateTime.of(2026, 8, 4, 18, 29, 44, 988_000_000);
         MerchantNotificationResponse notification = new MerchantNotificationResponse();
         notification.setNotifyId("notification-a");
+        notification.setMerchantId("M10001");
         when(jdbcTemplate.query(anyString(), any(MapSqlParameterSource.class), any(RowMapper.class)))
                 .thenReturn(List.of(notification));
         JdbcAdminTransactionQueryService service = new JdbcAdminTransactionQueryService(
                 jdbcTemplate, mock(AdminRiskTimelineQueryService.class));
 
         MerchantNotificationDetailResponse detail =
-                service.merchantNotificationDetail("notification-a", transactionTime);
+                service.merchantNotificationDetail("notification-a", transactionTime, AdminMerchantDataScope.all());
 
         assertThat(detail.getNotification()).isEqualTo(notification);
         assertThat(detail.getDeliveryLogs()).isEmpty();
@@ -958,27 +971,40 @@ class JdbcAdminTransactionQueryServiceTest {
         LocalDateTime transactionTime = LocalDateTime.of(2026, 8, 4, 18, 29, 44, 988_000_000);
         MerchantNotificationDeliveryLogResponse latestAttempt = new MerchantNotificationDeliveryLogResponse();
         latestAttempt.setAttemptNo(12);
+        MerchantNotificationResponse notification = new MerchantNotificationResponse();
+        notification.setMerchantId("M10001");
         when(jdbcTemplate.queryForObject(
                 anyString(), any(MapSqlParameterSource.class), eq(Long.class)))
-                .thenReturn(1L, 27L);
+                .thenReturn(27L);
         when(jdbcTemplate.query(anyString(), any(MapSqlParameterSource.class), any(RowMapper.class)))
-                .thenReturn(List.of(latestAttempt));
+                .thenReturn(List.of(notification), List.of(latestAttempt));
         JdbcAdminTransactionQueryService service = new JdbcAdminTransactionQueryService(
                 jdbcTemplate, mock(AdminRiskTimelineQueryService.class));
 
         PageResult<MerchantNotificationDeliveryLogResponse> page =
                 service.pageMerchantNotificationDeliveryLogs(
-                        "notification-a", transactionTime, 2L, 10L);
+                        "notification-a", transactionTime, 2L, 10L,
+                        AdminMerchantDataScope.limited(Set.of("M10001")));
 
         assertThat(page.getTotal()).isEqualTo(27L);
         assertThat(page.getPageNo()).isEqualTo(2L);
         assertThat(page.getRecords()).containsExactly(latestAttempt);
         ArgumentCaptor<String> sqlCaptor = ArgumentCaptor.forClass(String.class);
         ArgumentCaptor<MapSqlParameterSource> paramsCaptor = ArgumentCaptor.forClass(MapSqlParameterSource.class);
-        verify(jdbcTemplate).query(
+        var calls = org.mockito.Mockito.inOrder(jdbcTemplate);
+        calls.verify(jdbcTemplate).query(
+                sqlCaptor.capture(), paramsCaptor.capture(), any(RowMapper.class));
+        assertThat(sqlCaptor.getValue()).contains("merchant_id IN (:scopeMerchantIds)");
+        assertThat(paramsCaptor.getValue().getValue("scopeMerchantIds")).isEqualTo(Set.of("M10001"));
+        calls.verify(jdbcTemplate).queryForObject(
+                sqlCaptor.capture(), paramsCaptor.capture(), eq(Long.class));
+        assertThat(sqlCaptor.getValue()).contains("merchant_id = :merchantId");
+        assertThat(paramsCaptor.getValue().getValue("merchantId")).isEqualTo("M10001");
+        calls.verify(jdbcTemplate).query(
                 sqlCaptor.capture(), paramsCaptor.capture(), any(RowMapper.class));
         assertThat(sqlCaptor.getValue())
-                .contains("ORDER BY attempt_no DESC, id DESC", "LIMIT :offset, :limit");
+                .contains("merchant_id = :merchantId", "ORDER BY attempt_no DESC, id DESC", "LIMIT :offset, :limit");
+        assertThat(paramsCaptor.getValue().getValue("merchantId")).isEqualTo("M10001");
         assertThat(paramsCaptor.getValue().getValue("offset")).isEqualTo(10L);
         assertThat(paramsCaptor.getValue().getValue("limit")).isEqualTo(10L);
     }
@@ -1060,7 +1086,7 @@ class JdbcAdminTransactionQueryServiceTest {
         query.setBeginTime(LocalDateTime.of(2026, 7, 1, 0, 0));
         query.setEndTime(LocalDateTime.of(2026, 7, 31, 23, 59));
 
-        List<TransactionOperationResponse> rows = service.pageOperations(query).getRecords();
+        List<TransactionOperationResponse> rows = service.pageOperations(query, AdminMerchantDataScope.all()).getRecords();
 
         assertThat(rows)
                 .extracting(TransactionOperationResponse::getRootTransactionDateTime)
@@ -1131,7 +1157,7 @@ class JdbcAdminTransactionQueryServiceTest {
         query.setBeginTime(LocalDateTime.of(2026, 8, 17, 0, 0));
         query.setEndTime(LocalDateTime.of(2026, 8, 17, 23, 59, 59));
 
-        List<TransactionOperationResponse> rows = service.pageOperations(query).getRecords();
+        List<TransactionOperationResponse> rows = service.pageOperations(query, AdminMerchantDataScope.all()).getRecords();
 
         assertThat(rows)
                 .extracting(TransactionOperationResponse::getMerchantNotificationStatus)
@@ -1316,7 +1342,7 @@ class JdbcAdminTransactionQueryServiceTest {
         query.setBeginTime(LocalDateTime.of(2026, 7, 21, 0, 0));
         query.setEndTime(LocalDateTime.of(2026, 7, 22, 0, 0));
 
-        assertThat(service.pageMerchantNotifications(query).getRecords())
+        assertThat(service.pageMerchantNotifications(query, AdminMerchantDataScope.all()).getRecords())
                 .containsExactly(notification);
 
         ArgumentCaptor<String> sqlCaptor = ArgumentCaptor.forClass(String.class);
@@ -1349,13 +1375,94 @@ class JdbcAdminTransactionQueryServiceTest {
     }
 
     @Test
+    void limitedReadScopeAppliesToCountsPagesAndEveryAggregate() {
+        var jdbc = mock(NamedParameterJdbcTemplate.class);
+        var scope = AdminMerchantDataScope.limited(Set.of("M10001"));
+        var query = new TransactionPageQuery();
+        var notificationQuery = new MerchantNotificationQuery();
+        var time = LocalDateTime.of(2026, 11, 8, 12, 0);
+        query.setBeginTime(time.minusDays(1));
+        query.setEndTime(time);
+        notificationQuery.setBeginTime(query.getBeginTime());
+        notificationQuery.setEndTime(query.getEndTime());
+        when(jdbc.queryForObject(anyString(), any(MapSqlParameterSource.class), eq(Long.class))).thenReturn(1L);
+        when(jdbc.query(anyString(), any(MapSqlParameterSource.class), any(RowMapper.class))).thenReturn(List.of());
+        var service = buildService(jdbc);
+
+        service.pageOrders(query, scope);
+        service.searchOrders(query, scope);
+        service.summarizeOrders(query, scope);
+        service.pageOperations(query, scope);
+        service.searchOperations(query, scope);
+        service.summarizeOperations(query, scope);
+        service.pageMerchantNotifications(notificationQuery, scope);
+
+        var sql = ArgumentCaptor.forClass(String.class);
+        var params = ArgumentCaptor.forClass(MapSqlParameterSource.class);
+        verify(jdbc, org.mockito.Mockito.times(4)).queryForObject(sql.capture(), params.capture(), eq(Long.class));
+        verify(jdbc, org.mockito.Mockito.times(10)).query(sql.capture(), params.capture(), any(RowMapper.class));
+        assertThat(sql.getAllValues()).allSatisfy(statement -> assertThat(statement).contains("merchant_id IN (:scopeMerchantIds)"));
+        assertThat(params.getAllValues()).allSatisfy(value -> assertThat(value.getValue("scopeMerchantIds")).isEqualTo(Set.of("M10001")));
+    }
+
+    @Test
+    void emptyOrDisjointScopeReturnsEmptyDataWithoutReadingJdbc() {
+        var jdbc = mock(NamedParameterJdbcTemplate.class);
+        var service = buildService(jdbc);
+        var query = new TransactionPageQuery();
+        var notificationQuery = new MerchantNotificationQuery();
+        var time = LocalDateTime.of(2026, 11, 8, 12, 0);
+        query.setBeginTime(time.minusDays(1));
+        query.setEndTime(time);
+        notificationQuery.setBeginTime(query.getBeginTime());
+        notificationQuery.setEndTime(query.getEndTime());
+        query.setMerchantId("M10002");
+        notificationQuery.setMerchantId("M10002");
+
+        for (var scope : List.of(AdminMerchantDataScope.limited(Set.of()), AdminMerchantDataScope.limited(Set.of("M10001")))) {
+            assertThat(service.searchOrders(query, scope).getPage().getTotal()).isZero();
+            assertThat(service.summarizeOrders(query, scope).getAmountSummaries()).isEmpty();
+            assertThat(service.searchOperations(query, scope).getPage().getTotal()).isZero();
+            assertThat(service.summarizeOperations(query, scope).getPaymentMethodSummaries()).isEmpty();
+            assertThat(service.pageMerchantNotifications(notificationQuery, scope).getRecords()).isEmpty();
+        }
+        verifyNoInteractions(jdbc);
+    }
+
+    @Test
+    void lifecyclePagesAndPayloadResolveTheSameScopedTransactionBeforeReadingChildTables() {
+        var jdbc = mock(NamedParameterJdbcTemplate.class);
+        var service = buildService(jdbc);
+        var scope = AdminMerchantDataScope.limited(Set.of("M10001"));
+        var time = LocalDateTime.of(2026, 11, 8, 12, 0);
+        when(jdbc.query(anyString(), any(MapSqlParameterSource.class), any(RowMapper.class))).thenReturn(List.of());
+
+        assertThatThrownBy(() -> service.detailSummary("TX-A", time, time, scope))
+                .isInstanceOfSatisfying(ApiException.class,
+                        error -> assertThat(error.getCode()).isEqualTo(ApiResultEnum.ORDER_NOT_FOUND.getCode()));
+        assertThatThrownBy(() -> service.pageDetailRecords("TX-A", time, time, "NOTIFICATION", 1, 10, scope))
+                .isInstanceOfSatisfying(ApiException.class,
+                        error -> assertThat(error.getCode()).isEqualTo(ApiResultEnum.ORDER_NOT_FOUND.getCode()));
+        assertThatThrownBy(() -> service.detailRecordPayload("TX-A", time, time, "MERCHANT_API", "LOG-A", scope))
+                .isInstanceOfSatisfying(ApiException.class,
+                        error -> assertThat(error.getCode()).isEqualTo(ApiResultEnum.ORDER_NOT_FOUND.getCode()));
+
+        var sql = ArgumentCaptor.forClass(String.class);
+        var params = ArgumentCaptor.forClass(MapSqlParameterSource.class);
+        verify(jdbc, org.mockito.Mockito.times(3)).query(sql.capture(), params.capture(), any(RowMapper.class));
+        assertThat(sql.getAllValues()).allSatisfy(statement -> assertThat(statement)
+                .contains("FROM transaction_operation", "o.merchant_id IN (:actionMerchantIds)"));
+        assertThat(params.getAllValues()).allSatisfy(value -> assertThat(value.getValue("actionMerchantIds")).isEqualTo(Set.of("M10001")));
+    }
+
+    @Test
     void detailRecordPageShouldRejectUnknownSectionBeforeQueryingDatabase() {
         NamedParameterJdbcTemplate jdbcTemplate = mock(NamedParameterJdbcTemplate.class);
         JdbcAdminTransactionQueryService service = buildService(jdbcTemplate);
         LocalDateTime transactionTime = LocalDateTime.of(2026, 11, 8, 12, 0);
 
         assertThatThrownBy(() -> service.pageDetailRecords(
-                "transaction-a", transactionTime, transactionTime, "UNKNOWN", 1L, 10L))
+                "transaction-a", transactionTime, transactionTime, "UNKNOWN", 1L, 10L, AdminMerchantDataScope.all()))
                 .isInstanceOf(ApiException.class);
 
         verify(jdbcTemplate, never()).query(anyString(), any(MapSqlParameterSource.class), any(RowMapper.class));
@@ -1368,7 +1475,7 @@ class JdbcAdminTransactionQueryServiceTest {
         LocalDateTime transactionTime = LocalDateTime.of(2026, 11, 8, 12, 0);
 
         assertThatThrownBy(() -> service.pageDetailRecords(
-                "transaction-a", transactionTime, transactionTime, "CHANNEL", 1L, 101L))
+                "transaction-a", transactionTime, transactionTime, "CHANNEL", 1L, 101L, AdminMerchantDataScope.all()))
                 .isInstanceOf(ApiException.class);
 
         verify(jdbcTemplate, never()).query(anyString(), any(MapSqlParameterSource.class), any(RowMapper.class));
@@ -1381,7 +1488,7 @@ class JdbcAdminTransactionQueryServiceTest {
         LocalDateTime transactionTime = LocalDateTime.of(2026, 11, 8, 12, 0);
 
         assertThatThrownBy(() -> service.detailRecordPayload(
-                "transaction-a", transactionTime, transactionTime, "CHANNEL_REQUEST", "request-a"))
+                "transaction-a", transactionTime, transactionTime, "CHANNEL_REQUEST", "request-a", AdminMerchantDataScope.all()))
                 .isInstanceOf(ApiException.class);
 
         verify(jdbcTemplate, never()).query(anyString(), any(MapSqlParameterSource.class), any(RowMapper.class));

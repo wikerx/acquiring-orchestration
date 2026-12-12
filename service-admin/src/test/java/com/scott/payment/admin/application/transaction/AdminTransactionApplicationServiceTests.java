@@ -9,6 +9,7 @@ import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.ChannelMatch
 import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.TransactionDetailResponse;
 import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.TransactionOperationResponse;
 import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.TransactionPageQuery;
+import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.MerchantNotificationQuery;
 import com.scott.payment.admin.service.AdminTransactionQueryService;
 import com.scott.payment.admin.service.AdminMerchantDataScope;
 import com.scott.payment.admin.service.AdminMerchantDataScopeResolver;
@@ -43,6 +44,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.verifyNoInteractions;
 
@@ -149,7 +151,8 @@ class AdminTransactionApplicationServiceTests {
         processing.setLabelAmount(new BigDecimal("6.23"));
         detail.setOperations(List.of(source, pending, processing,
                 refundOperation("SUCCESS", "10.00"), refundOperation("FAILED", "50.00")));
-        when(query.detail("TX-REFUND", TRANSACTION_DATE_TIME, ROOT_TRANSACTION_DATE_TIME)).thenReturn(detail);
+        when(query.detail("TX-REFUND", TRANSACTION_DATE_TIME, ROOT_TRANSACTION_DATE_TIME,
+                AdminMerchantDataScope.limited(Set.of("M10001")))).thenReturn(detail);
         var context = service.refundContext("TX-REFUND", actionRequest());
         assertThat(context.currency()).isEqualTo("HKD");
         assertThat(context.currencyExponent()).isEqualTo(2);
@@ -175,7 +178,8 @@ class AdminTransactionApplicationServiceTests {
         source.setLabelCurrency("KWD");
         source.setTransactionCurrency("USD");
         source.setLabelAvailableRefundAmount(new BigDecimal("12.345"));
-        when(query.detail("TX-REFUND", TRANSACTION_DATE_TIME, ROOT_TRANSACTION_DATE_TIME)).thenReturn(detail);
+        when(query.detail("TX-REFUND", TRANSACTION_DATE_TIME, ROOT_TRANSACTION_DATE_TIME,
+                AdminMerchantDataScope.limited(Set.of("M10001")))).thenReturn(detail);
         assertThat(service.refundContext("TX-REFUND", actionRequest()).availableRefundAmount()).isEqualByComparingTo("12.345");
         source.setLabelCurrency("JPY");
         source.setLabelAvailableRefundAmount(new BigDecimal("12.345"));
@@ -468,23 +472,38 @@ class AdminTransactionApplicationServiceTests {
                     invocation.getArgument(5, Runnable.class).run();
                     return true;
                 });
-        when(queryService.pageOrders(any(TransactionPageQuery.class)))
+        AdminMerchantDataScope scope = AdminMerchantDataScope.limited(Set.of("M10001"));
+        AdminMerchantDataScopeResolver resolver = mock(AdminMerchantDataScopeResolver.class);
+        when(resolver.resolve(operator)).thenReturn(scope);
+        when(queryService.pageOrders(any(TransactionPageQuery.class), eq(scope)))
+                .thenReturn(PageResult.of(2L, 1L, 1L, List.of()));
+        when(queryService.pageOperations(any(TransactionPageQuery.class), eq(scope)))
+                .thenReturn(PageResult.of(2L, 1L, 1L, List.of()));
+        when(queryService.pageMerchantNotifications(any(MerchantNotificationQuery.class), eq(scope)))
                 .thenReturn(PageResult.of(2L, 1L, 1L, List.of()));
         when(localeResolver.resolveCurrentLocale()).thenReturn(Locale.ENGLISH);
         AdminTransactionApplicationService service = new AdminTransactionApplicationService(
                 mock(PaymentInternalClient.class), queryService, excelExportService,
-                mock(ExcelI18nMessageResolver.class), localeResolver, properties, limiter,
-                mock(AdminMerchantDataScopeResolver.class));
+                mock(ExcelI18nMessageResolver.class), localeResolver, properties, limiter, resolver);
+        HttpServletResponse response = mock(HttpServletResponse.class);
 
-        service.exportOrders(new TransactionPageQuery(), "operator", mock(HttpServletResponse.class));
+        service.exportOrders(new TransactionPageQuery(), "operator", response);
+        service.exportOperations(new TransactionPageQuery(), "operator", response);
+        service.exportMerchantNotifications(new MerchantNotificationQuery(), "operator", response);
 
         @SuppressWarnings("rawtypes")
         ArgumentCaptor<ExcelPagedExportRequest> requestCaptor =
                 ArgumentCaptor.forClass(ExcelPagedExportRequest.class);
-        verify(excelExportService).exportPaged(requestCaptor.capture(), any(HttpServletResponse.class));
-        ExcelPagedExportRequest<?> request = requestCaptor.getValue();
-        assertThat(request.getPageSize()).isEqualTo(500);
-        assertThat(request.getPageLoader().apply(1)).isEmpty();
+        verify(excelExportService, times(3)).exportPaged(requestCaptor.capture(), eq(response));
+        for (ExcelPagedExportRequest<?> request : requestCaptor.getAllValues()) {
+            assertThat(request.getPageSize()).isEqualTo(500);
+            assertThat(request.getPageLoader().apply(1)).isEmpty();
+            assertThat(request.getPageLoader().apply(2)).isEmpty();
+        }
+        verify(resolver, times(3)).resolve(operator);
+        verify(queryService, times(2)).pageOrders(any(TransactionPageQuery.class), eq(scope));
+        verify(queryService, times(2)).pageOperations(any(TransactionPageQuery.class), eq(scope));
+        verify(queryService, times(2)).pageMerchantNotifications(any(MerchantNotificationQuery.class), eq(scope));
     }
 
     private AdminTransactionApplicationService buildService(PaymentInternalClient paymentInternalClient) {
