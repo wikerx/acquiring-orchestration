@@ -5,9 +5,12 @@ import com.scott.payment.admin.dto.transaction.AdminTransactionAnalyticsDTOs.Cha
 import com.scott.payment.admin.dto.transaction.AdminTransactionAnalyticsDTOs.FailureResponse;
 import com.scott.payment.admin.dto.transaction.AdminTransactionAnalyticsDTOs.OverviewResponse;
 import com.scott.payment.admin.dto.transaction.AdminTransactionAnalyticsDTOs.ThreeDsResponse;
+import com.scott.payment.admin.service.AdminMerchantDataScope;
 import com.scott.payment.component.core.exception.ApiException;
 import lombok.extern.slf4j.Slf4j;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
@@ -17,15 +20,18 @@ import java.sql.ResultSet;
 import java.time.LocalDateTime;
 import java.util.Collections;
 import java.util.List;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockingDetails;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /**
@@ -57,7 +63,7 @@ class JdbcAdminTransactionAnalyticsQueryServiceTests {
         AnalyticsQuery query = query(LocalDateTime.of(2026, 8, 1, 0, 0),
                 LocalDateTime.of(2026, 8, 8, 0, 0));
 
-        OverviewResponse response = service.overview(query);
+        OverviewResponse response = service.overview(query, AdminMerchantDataScope.all());
 
         assertThat(response.getSuccessRate()).isEqualByComparingTo("80.00");
         assertThat(response.getPendingCount()).isEqualTo(1L);
@@ -105,7 +111,7 @@ class JdbcAdminTransactionAnalyticsQueryServiceTests {
         query.setPaymentBrand("visa");
         query.setQueryTimeZone("UTC");
 
-        service.overview(query);
+        service.overview(query, AdminMerchantDataScope.all());
 
         ArgumentCaptor<String> sqlCaptor = ArgumentCaptor.forClass(String.class);
         ArgumentCaptor<MapSqlParameterSource> paramsCaptor = ArgumentCaptor.forClass(MapSqlParameterSource.class);
@@ -154,7 +160,7 @@ class JdbcAdminTransactionAnalyticsQueryServiceTests {
                 new JdbcAdminTransactionAnalyticsQueryService(jdbcTemplate);
 
         FailureResponse response = service.failures(query(
-                LocalDateTime.of(2026, 8, 1, 0, 0), LocalDateTime.of(2026, 8, 8, 0, 0)));
+                LocalDateTime.of(2026, 8, 1, 0, 0), LocalDateTime.of(2026, 8, 8, 0, 0)), AdminMerchantDataScope.all());
 
         assertThat(response.getTerminalCount()).isEqualTo(10L);
         assertThat(response.getFailureRate()).isEqualByComparingTo("20.00");
@@ -225,7 +231,7 @@ class JdbcAdminTransactionAnalyticsQueryServiceTests {
                 new JdbcAdminTransactionAnalyticsQueryService(jdbcTemplate);
 
         ThreeDsResponse response = service.threeDs(query(
-                LocalDateTime.of(2026, 8, 1, 0, 0), LocalDateTime.of(2026, 8, 8, 0, 0)));
+                LocalDateTime.of(2026, 8, 1, 0, 0), LocalDateTime.of(2026, 8, 8, 0, 0)), AdminMerchantDataScope.all());
 
         assertThat(response.getCoverageRate()).isEqualByComparingTo("50.00");
         assertThat(response.getAuthenticationSuccessRate()).isEqualByComparingTo("75.00");
@@ -256,7 +262,7 @@ class JdbcAdminTransactionAnalyticsQueryServiceTests {
                     LocalDateTime.of(2026, 8, 8, 0, 0));
             query.setTransactionType(transactionType);
 
-            assertThatThrownBy(() -> service.threeDs(query))
+            assertThatThrownBy(() -> service.threeDs(query, AdminMerchantDataScope.all()))
                     .isInstanceOf(ApiException.class)
                     .hasMessageContaining("unsupported analytics transaction type");
             verify(jdbcTemplate, never()).queryForObject(
@@ -276,7 +282,7 @@ class JdbcAdminTransactionAnalyticsQueryServiceTests {
         AnalyticsQuery query = query(LocalDateTime.of(2026, 6, 1, 0, 0),
                 LocalDateTime.of(2026, 7, 3, 0, 0));
 
-        assertThatThrownBy(() -> service.overview(query)).isInstanceOf(ApiException.class);
+        assertThatThrownBy(() -> service.overview(query, AdminMerchantDataScope.all())).isInstanceOf(ApiException.class);
 
         verify(jdbcTemplate, never()).queryForObject(
                 anyString(), any(MapSqlParameterSource.class), any(RowMapper.class));
@@ -296,11 +302,56 @@ class JdbcAdminTransactionAnalyticsQueryServiceTests {
                 LocalDateTime.of(2026, 8, 8, 0, 0));
         query.setQueryTimeZone("Not/A-Timezone");
 
-        assertThatThrownBy(() -> service.overview(query)).isInstanceOf(ApiException.class);
+        assertThatThrownBy(() -> service.overview(query, AdminMerchantDataScope.all())).isInstanceOf(ApiException.class);
 
         verify(jdbcTemplate, never()).queryForObject(
                 anyString(), any(MapSqlParameterSource.class), any(RowMapper.class));
         log.info("结果：非法查询时区未触发数据库访问");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void allAnalyticsQueriesAggregateOnlyAuthorizedMerchants(boolean filterMerchants) throws Exception {
+        var jdbc = mock(NamedParameterJdbcTemplate.class);
+        var row = mock(ResultSet.class);
+        when(jdbc.queryForObject(anyString(), any(MapSqlParameterSource.class), any(RowMapper.class)))
+                .thenAnswer(invocation -> invocation.<RowMapper<?>>getArgument(2).mapRow(row, 0));
+        var service = new JdbcAdminTransactionAnalyticsQueryService(jdbc);
+        var scope = AdminMerchantDataScope.limited(Set.of("M1001", "M1002"));
+        var query = new AnalyticsQuery();
+        var requestedMerchants = filterMerchants ? List.of("M1001", "M2001") : List.<String>of();
+        query.setMerchantIds(requestedMerchants);
+
+        service.overview(query, scope);
+        service.merchantPerformance(query, scope);
+        service.failures(query, scope);
+        service.threeDs(query, scope);
+
+        assertThat(query.getMerchantIds()).isEqualTo(requestedMerchants);
+        Set<String> expected = filterMerchants ? Set.of("M1001") : scope.merchantIds();
+        assertThat(mockingDetails(jdbc).getInvocations()).isNotEmpty().allSatisfy(invocation -> {
+            assertThat(invocation.<String>getArgument(0)).contains("o.merchant_id IN (:merchantIds)");
+            var params = invocation.<MapSqlParameterSource>getArgument(1);
+            assertThat(Set.copyOf((List<?>) params.getValue("merchantIds"))).isEqualTo(expected);
+        });
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void emptyEffectiveScopeReturnsEmptyAnalyticsWithoutReadingData(boolean filterOutsideScope) {
+        var jdbc = mock(NamedParameterJdbcTemplate.class);
+        var service = new JdbcAdminTransactionAnalyticsQueryService(jdbc);
+        var query = new AnalyticsQuery();
+        if (filterOutsideScope) {
+            query.setMerchantId("M2001");
+        }
+        var scope = AdminMerchantDataScope.limited(filterOutsideScope ? Set.of("M1001") : Set.of());
+
+        assertThat(service.overview(query, scope).getTotalCount()).isZero();
+        assertThat(service.merchantPerformance(query, scope).getMerchants()).isEmpty();
+        assertThat(service.failures(query, scope).getFailedCount()).isZero();
+        assertThat(service.threeDs(query, scope).getEligibleCardTransactionCount()).isZero();
+        verifyNoInteractions(jdbc);
     }
 
     private AnalyticsQuery query(LocalDateTime beginTime, LocalDateTime endTime) {

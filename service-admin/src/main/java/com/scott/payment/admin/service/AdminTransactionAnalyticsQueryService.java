@@ -21,25 +21,28 @@ public interface AdminTransactionAnalyticsQueryService {
      * 查询管理端交易总览。
      *
      * @param query 已校验并限制在 31 天内的分析条件
+     * @param scope 服务端解析的当前操作员商户范围，空范围返回空统计
      * @return 交易总览指标和图表序列
      */
-    OverviewResponse overview(AnalyticsQuery query);
+    OverviewResponse overview(AnalyticsQuery query, AdminMerchantDataScope scope);
 
     /**
      * 查询管理端商户表现。
      *
      * @param query 已校验并限制在 31 天内的分析条件
+     * @param scope 服务端解析的当前操作员商户范围，空范围返回空统计
      * @return 按交易笔数排序的商户表现
      */
-    MerchantPerformanceResponse merchantPerformance(AnalyticsQuery query);
+    MerchantPerformanceResponse merchantPerformance(AnalyticsQuery query, AdminMerchantDataScope scope);
 
     /**
      * 查询管理端失败分析。
      *
      * @param query 已校验并限制在31天内的分析条件
+     * @param scope 服务端解析的当前操作员商户范围，空范围返回空统计
      * @return 后台可见失败分析
      */
-    FailureResponse failures(AnalyticsQuery query);
+    FailureResponse failures(AnalyticsQuery query, AdminMerchantDataScope scope);
 
     /**
      * 查询渠道请求及最终交易表现。
@@ -62,7 +65,8 @@ public interface AdminTransactionAnalyticsQueryService {
      * 查询按交易去重的3DS认证分析。
      *
      * @param query 已校验并限制在31天内的分析条件
+     * @param scope 服务端解析的当前操作员商户范围，空范围返回空统计
      * @return 3DS认证分析
      */
-    ThreeDsResponse threeDs(AnalyticsQuery query);
+    ThreeDsResponse threeDs(AnalyticsQuery query, AdminMerchantDataScope scope);
 }

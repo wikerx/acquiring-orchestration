@@ -32,11 +32,11 @@ public final class AdminTransactionAnalyticsDTOs {
          */
         private LocalDateTime endTime;
         /**
-         * 平台商户号，非敏感筛选字段，允许为空表示全部商户。
+         * 平台商户号。与商户号集合均为空时，查询当前操作员可见的全部商户。
          */
         private String merchantId;
         /**
-         * 平台商户号集合，最多 50 个；用于管理端远程搜索多选，允许为空表示全部商户。
+         * 平台商户号集合，最多 50 个，用于管理端多选筛选。查询结果受当前操作员商户范围约束。
          */
         private List<String> merchantIds = new ArrayList<>();
         /**

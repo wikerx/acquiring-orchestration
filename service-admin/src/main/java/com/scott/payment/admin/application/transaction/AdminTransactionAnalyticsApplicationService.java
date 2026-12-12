@@ -51,7 +51,7 @@ public class AdminTransactionAnalyticsApplicationService {
      * @return 总览指标和图表序列
      */
     public OverviewResponse overview(AnalyticsQuery query) {
-        return analyticsQueryService.overview(query);
+        return analyticsQueryService.overview(query, currentMerchantScope());
     }
 
     /**
@@ -61,7 +61,7 @@ public class AdminTransactionAnalyticsApplicationService {
      * @return 商户表现列表
      */
     public MerchantPerformanceResponse merchantPerformance(AnalyticsQuery query) {
-        return analyticsQueryService.merchantPerformance(query);
+        return analyticsQueryService.merchantPerformance(query, currentMerchantScope());
     }
 
     /**
@@ -71,7 +71,7 @@ public class AdminTransactionAnalyticsApplicationService {
      * @return 后台可见失败分析
      */
     public FailureResponse failures(AnalyticsQuery query) {
-        return analyticsQueryService.failures(query);
+        return analyticsQueryService.failures(query, currentMerchantScope());
     }
 
     /**
@@ -122,6 +122,10 @@ public class AdminTransactionAnalyticsApplicationService {
      * @return 3DS认证分析
      */
     public ThreeDsResponse threeDs(AnalyticsQuery query) {
-        return analyticsQueryService.threeDs(query);
+        return analyticsQueryService.threeDs(query, currentMerchantScope());
+    }
+
+    private AdminMerchantDataScope currentMerchantScope() {
+        return merchantDataScopeResolver.resolve(InternalAuthContextHolder.get());
     }
 }

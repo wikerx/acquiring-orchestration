@@ -51,6 +51,24 @@ class AdminTransactionAnalyticsScopeTests {
         verify(queries).channelFailedTransactions(query, scope);
     }
 
+    @Test
+    void allFourAnalysesUseTheCurrentOperatorsMerchantScope() {
+        var account = setAccount("transaction:analytics:overview");
+        var scope = AdminMerchantDataScope.limited(Set.of("M_A"));
+        when(scopes.resolve(account)).thenReturn(scope);
+        var query = new AnalyticsQuery();
+
+        service.overview(query);
+        service.merchantPerformance(query);
+        service.failures(query);
+        service.threeDs(query);
+
+        verify(queries).overview(query, scope);
+        verify(queries).merchantPerformance(query, scope);
+        verify(queries).failures(query, scope);
+        verify(queries).threeDs(query, scope);
+    }
+
     private InternalAuthAccount setAccount(String... permissions) {
         var account = new InternalAuthAccount();
         account.setAppCode("ADMIN");

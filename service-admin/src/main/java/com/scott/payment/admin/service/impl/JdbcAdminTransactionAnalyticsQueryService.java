@@ -31,6 +31,7 @@ import com.scott.payment.component.core.model.PageResult;
 import com.scott.payment.component.db.sharding.TransactionLogicalReadExecutor;
 import com.scott.payment.component.db.sharding.TransactionQueryJdbcTemplateFactory;
 import com.scott.payment.component.db.sharding.TransactionShardingProperties;
+import org.springframework.beans.BeanUtils;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
@@ -196,11 +197,18 @@ public class JdbcAdminTransactionAnalyticsQueryService implements AdminTransacti
      * 查询管理端交易总览。
      *
      * @param query 页面分析条件
+     * @param scope 服务端解析的当前操作员商户范围，空范围返回空统计
      * @return 交易总览指标和图表序列
      */
     @Override
-    public OverviewResponse overview(AnalyticsQuery query) {
-        AnalyticsQuery safeQuery = normalize(query);
+    public OverviewResponse overview(AnalyticsQuery query, AdminMerchantDataScope scope) {
+        AnalyticsQuery safeQuery = applyMerchantScope(query, scope);
+        if (!scope.allMerchants() && safeQuery.getMerchantIds().isEmpty()) {
+            OverviewResponse response = new OverviewResponse();
+            response.setGeneratedAt(LocalDateTime.now(resolveQueryZone(safeQuery.getQueryTimeZone())));
+            response.setTrend(fillTrendDates(safeQuery, List.of()));
+            return response;
+        }
         return transactionLogicalReadExecutor.read(() -> overviewNormalized(safeQuery));
     }
 
@@ -208,11 +216,17 @@ public class JdbcAdminTransactionAnalyticsQueryService implements AdminTransacti
      * 查询管理端商户表现。
      *
      * @param query 页面分析条件
+     * @param scope 服务端解析的当前操作员商户范围，空范围返回空统计
      * @return 商户表现列表
      */
     @Override
-    public MerchantPerformanceResponse merchantPerformance(AnalyticsQuery query) {
-        AnalyticsQuery safeQuery = normalize(query);
+    public MerchantPerformanceResponse merchantPerformance(AnalyticsQuery query, AdminMerchantDataScope scope) {
+        AnalyticsQuery safeQuery = applyMerchantScope(query, scope);
+        if (!scope.allMerchants() && safeQuery.getMerchantIds().isEmpty()) {
+            MerchantPerformanceResponse response = new MerchantPerformanceResponse();
+            response.setGeneratedAt(LocalDateTime.now(resolveQueryZone(safeQuery.getQueryTimeZone())));
+            return response;
+        }
         return transactionLogicalReadExecutor.read(() -> merchantPerformanceNormalized(safeQuery));
     }
 
@@ -220,11 +234,18 @@ public class JdbcAdminTransactionAnalyticsQueryService implements AdminTransacti
      * 查询管理端失败分析。
      *
      * @param query 页面分析条件
+     * @param scope 服务端解析的当前操作员商户范围，空范围返回空统计
      * @return 后台可见失败原因、趋势和渠道分布
      */
     @Override
-    public FailureResponse failures(AnalyticsQuery query) {
-        AnalyticsQuery safeQuery = normalize(query);
+    public FailureResponse failures(AnalyticsQuery query, AdminMerchantDataScope scope) {
+        AnalyticsQuery safeQuery = applyMerchantScope(query, scope);
+        if (!scope.allMerchants() && safeQuery.getMerchantIds().isEmpty()) {
+            FailureResponse response = new FailureResponse();
+            response.setGeneratedAt(LocalDateTime.now(resolveQueryZone(safeQuery.getQueryTimeZone())));
+            response.setTrend(fillTrendDates(safeQuery, List.of()));
+            return response;
+        }
         return transactionLogicalReadExecutor.read(() -> failuresNormalized(safeQuery));
     }
 
@@ -312,12 +333,36 @@ public class JdbcAdminTransactionAnalyticsQueryService implements AdminTransacti
      * 查询按交易去重的3DS认证分析。
      *
      * @param query 页面分析条件
+     * @param scope 服务端解析的当前操作员商户范围，空范围返回空统计
      * @return 3DS覆盖率、认证、挑战和责任转移指标
      */
     @Override
-    public ThreeDsResponse threeDs(AnalyticsQuery query) {
-        AnalyticsQuery safeQuery = normalize(query);
+    public ThreeDsResponse threeDs(AnalyticsQuery query, AdminMerchantDataScope scope) {
+        AnalyticsQuery safeQuery = applyMerchantScope(query, scope);
+        if (!scope.allMerchants() && safeQuery.getMerchantIds().isEmpty()) {
+            ThreeDsResponse response = new ThreeDsResponse();
+            response.setGeneratedAt(LocalDateTime.now(resolveQueryZone(safeQuery.getQueryTimeZone())));
+            response.setTrend(fillThreeDsTrendDates(safeQuery, List.of()));
+            return response;
+        }
         return transactionLogicalReadExecutor.read(() -> threeDsNormalized(safeQuery));
+    }
+
+    /** 聚合前求交，查询条件为空时使用当前账号全部授权商户。 */
+    private AnalyticsQuery applyMerchantScope(AnalyticsQuery source, AdminMerchantDataScope scope) {
+        AnalyticsQuery query = new AnalyticsQuery();
+        if (source != null) {
+            BeanUtils.copyProperties(source, query);
+        }
+        normalize(query);
+        if (!scope.allMerchants()) {
+            if (query.getMerchantIds().isEmpty()) {
+                query.setMerchantIds(List.copyOf(scope.merchantIds()));
+            } else {
+                query.setMerchantIds(query.getMerchantIds().stream().filter(scope.merchantIds()::contains).toList());
+            }
+        }
+        return query;
     }
 
     /**
