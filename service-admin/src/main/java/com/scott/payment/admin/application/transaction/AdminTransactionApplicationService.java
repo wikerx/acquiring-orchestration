@@ -30,6 +30,7 @@ import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.TransactionO
 import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.TransactionOrderResponse;
 import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.TransactionPageQuery;
 import com.scott.payment.admin.service.AdminTransactionQueryService;
+import com.scott.payment.admin.service.AdminMerchantDataScope;
 import com.scott.payment.admin.service.AdminMerchantDataScopeResolver;
 import com.scott.payment.component.core.enums.ApiResultEnum;
 import com.scott.payment.component.core.enums.RefundReasonEnum;
@@ -298,9 +299,7 @@ public class AdminTransactionApplicationService {
      * @return 请款动作结果
      */
     public TransactionActionResponse capture(String transactionId, TransactionActionRequest request) {
-        TransactionDetailResponse detailResponse = detail(
-                transactionId, requiredTransactionDateTime(request), requiredRootTransactionDateTime(request));
-        TransactionOperationResponse sourceOperation = resolveSourceOperation(detailResponse, transactionId);
+        TransactionOperationResponse sourceOperation = requireActionSource(transactionId, request);
         if (!"SUCCESS".equals(sourceOperation.getTransactionStatus())) {
             throw new ApiException(ApiResultEnum.TRANSACTION_TYPE_NOT_SUPPORTED, "only successful authorizations can be captured");
         }
@@ -337,9 +336,7 @@ public class AdminTransactionApplicationService {
      * @return 预授权完成动作结果
      */
     public TransactionActionResponse preAuthCompletion(String transactionId, TransactionActionRequest request) {
-        TransactionDetailResponse detailResponse = detail(
-                transactionId, requiredTransactionDateTime(request), requiredRootTransactionDateTime(request));
-        TransactionOperationResponse sourceOperation = resolveSourceOperation(detailResponse, transactionId);
+        TransactionOperationResponse sourceOperation = requireActionSource(transactionId, request);
         if (!"SUCCESS".equals(sourceOperation.getTransactionStatus())) {
             throw new ApiException(ApiResultEnum.TRANSACTION_TYPE_NOT_SUPPORTED,
                     "only successful pre-authorizations can be completed");
@@ -377,9 +374,7 @@ public class AdminTransactionApplicationService {
      * @return 退款动作结果
      */
     public TransactionActionResponse refund(String transactionId, TransactionActionRequest request) {
-        TransactionDetailResponse detailResponse = detail(
-                transactionId, requiredTransactionDateTime(request), requiredRootTransactionDateTime(request));
-        TransactionOperationResponse sourceOperation = resolveSourceOperation(detailResponse, transactionId);
+        TransactionOperationResponse sourceOperation = requireActionSource(transactionId, request);
         if (!"SUCCESS".equals(sourceOperation.getTransactionStatus())) {
             throw new ApiException(ApiResultEnum.TRANSACTION_TYPE_NOT_SUPPORTED, "only successful transactions can be refunded");
         }
@@ -411,9 +406,7 @@ public class AdminTransactionApplicationService {
      * @return 撤销动作结果
      */
     public TransactionActionResponse voidPayment(String transactionId, TransactionActionRequest request) {
-        TransactionDetailResponse detailResponse = detail(
-                transactionId, requiredTransactionDateTime(request), requiredRootTransactionDateTime(request));
-        TransactionOperationResponse sourceOperation = resolveSourceOperation(detailResponse, transactionId);
+        TransactionOperationResponse sourceOperation = requireActionSource(transactionId, request);
         if (!"SUCCESS".equals(sourceOperation.getTransactionStatus())) {
             throw new ApiException(ApiResultEnum.TRANSACTION_TYPE_NOT_SUPPORTED, "only successful authorizations can be voided");
         }
@@ -976,6 +969,26 @@ public class AdminTransactionApplicationService {
             return account.getRealName();
         }
         return StringUtils.hasText(account.getLoginAccount()) ? account.getLoginAccount() : fallback;
+    }
+
+    /**
+     * 使用当前操作员的商户范围校验用于构造支付命令的原交易动作。
+     */
+    private TransactionOperationResponse requireActionSource(String transactionId, TransactionActionRequest request) {
+        LocalDateTime transactionDateTime = requiredTransactionDateTime(request);
+        LocalDateTime rootTransactionDateTime = requiredRootTransactionDateTime(request);
+        AdminMerchantDataScope scope = merchantDataScopeResolver.resolve(InternalAuthContextHolder.get());
+        if (scope.empty()) {
+            throw new ApiException(ApiResultEnum.ORDER_NOT_FOUND);
+        }
+        TransactionOperationResponse source = resolveSourceOperation(
+                transactionQueryService.detailForAction(transactionId, transactionDateTime, rootTransactionDateTime, scope),
+                transactionId);
+        String merchantId = source.getMerchantId();
+        if (!StringUtils.hasText(merchantId) || (!scope.allMerchants() && !scope.merchantIds().contains(merchantId))) {
+            throw new ApiException(ApiResultEnum.ORDER_NOT_FOUND);
+        }
+        return source;
     }
 
     /**

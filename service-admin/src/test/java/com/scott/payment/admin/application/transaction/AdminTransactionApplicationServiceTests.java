@@ -10,7 +10,11 @@ import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.TransactionD
 import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.TransactionOperationResponse;
 import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.TransactionPageQuery;
 import com.scott.payment.admin.service.AdminTransactionQueryService;
+import com.scott.payment.admin.service.AdminMerchantDataScope;
 import com.scott.payment.admin.service.AdminMerchantDataScopeResolver;
+import com.scott.payment.component.core.auth.InternalAuthAccount;
+import com.scott.payment.component.core.auth.InternalAuthContextHolder;
+import com.scott.payment.component.core.enums.ApiResultEnum;
 import com.scott.payment.component.core.exception.ApiException;
 import com.scott.payment.component.excel.service.ExcelExportService;
 import com.scott.payment.component.excel.model.ExcelPagedExportRequest;
@@ -20,6 +24,8 @@ import com.scott.payment.component.db.sharding.TransactionShardingProperties;
 import com.scott.payment.component.redis.concurrency.RedisConcurrencyLimiter;
 import com.scott.payment.component.core.model.PageResult;
 import jakarta.servlet.http.HttpServletResponse;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 
@@ -27,12 +33,14 @@ import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -47,6 +55,75 @@ class AdminTransactionApplicationServiceTests {
             LocalDateTime.of(2026, 7, 14, 12, 30, 45);
     private static final LocalDateTime ROOT_TRANSACTION_DATE_TIME =
             LocalDateTime.of(2026, 4, 10, 9, 15, 30);
+
+    private final InternalAuthAccount operator = new InternalAuthAccount();
+
+    @BeforeEach
+    void setOperator() {
+        operator.setAppId(1L);
+        operator.setAppCode("ADMIN");
+        operator.setAccountId(100L);
+        InternalAuthContextHolder.set(operator);
+    }
+
+    @AfterEach
+    void clearOperator() {
+        InternalAuthContextHolder.clear();
+    }
+
+    @Test
+    void actionsShouldRejectThePersistedMerchantOutsideOperatorScopeWithoutCallingPayment() {
+        AdminTransactionQueryService query = mock(AdminTransactionQueryService.class);
+        PaymentInternalClient payment = mock(PaymentInternalClient.class);
+        AdminTransactionApplicationService service =
+                buildActionService(payment, query, AdminMerchantDataScope.limited(Set.of("M10002")));
+        when(query.detail("TX-ACTION", TRANSACTION_DATE_TIME, ROOT_TRANSACTION_DATE_TIME))
+                .thenReturn(detail("TX-ACTION", "AUTHORIZATION"));
+        TransactionActionRequest request = actionRequest();
+
+        assertOrderNotFound(() -> service.capture("TX-ACTION", request));
+        assertOrderNotFound(() -> service.preAuthCompletion("TX-ACTION", request));
+        assertOrderNotFound(() -> service.refund("TX-ACTION", request));
+        assertOrderNotFound(() -> service.voidPayment("TX-ACTION", request));
+        verifyNoInteractions(payment);
+    }
+
+    @Test
+    void actionsShouldRejectEmptyScopeBeforeLoadingTransaction() {
+        AdminTransactionQueryService query = mock(AdminTransactionQueryService.class);
+        PaymentInternalClient payment = mock(PaymentInternalClient.class);
+        AdminTransactionApplicationService service =
+                buildActionService(payment, query, AdminMerchantDataScope.limited(Set.of()));
+
+        assertOrderNotFound(() -> service.refund("TX-ACTION", actionRequest()));
+        verifyNoInteractions(query, payment);
+    }
+
+    @Test
+    void allMerchantScopeShouldForwardTheAuthorizedSourceIdentity() {
+        AdminTransactionQueryService query = mock(AdminTransactionQueryService.class);
+        PaymentInternalClient payment = mock(PaymentInternalClient.class);
+        AdminTransactionApplicationService service = buildActionService(payment, query, AdminMerchantDataScope.all());
+        when(query.detail("TX-ACTION", TRANSACTION_DATE_TIME, ROOT_TRANSACTION_DATE_TIME))
+                .thenReturn(detail("TX-ACTION", "PAYMENT"));
+
+        TransactionActionRequest request = actionRequest();
+        request.setReasonCode("OTHER");
+        request.setRefundDescription("Return one item");
+        service.refund("TX-ACTION", request);
+
+        ArgumentCaptor<PaymentTransactionActionClientRequestDTO> captor =
+                ArgumentCaptor.forClass(PaymentTransactionActionClientRequestDTO.class);
+        verify(payment).refund(captor.capture());
+        assertThat(captor.getValue().getMerchantId()).isEqualTo("M10001");
+        assertThat(captor.getValue().getApplicantId()).isEqualTo("100");
+        assertThat(captor.getValue().getTransactionInfo().getSourceTransactionId()).isEqualTo("TX-ACTION");
+    }
+
+    private void assertOrderNotFound(org.assertj.core.api.ThrowableAssert.ThrowingCallable action) {
+        assertThatThrownBy(action).isInstanceOfSatisfying(ApiException.class,
+                exception -> assertThat(exception.getCode()).isEqualTo(ApiResultEnum.ORDER_NOT_FOUND.getCode()));
+    }
 
     /**
      * 弹窗额度必须扣除处理中退款，失败和已成功动作不得重复扣减。
@@ -430,6 +507,28 @@ class AdminTransactionApplicationServiceTests {
                                                             TransactionShardingProperties properties,
                                                             RedisConcurrencyLimiter limiter,
                                                             PaymentInternalClient paymentInternalClient) {
+        return buildService(transactionQueryService, properties, limiter, paymentInternalClient,
+                AdminMerchantDataScope.limited(Set.of("M10001")));
+    }
+
+    private AdminTransactionApplicationService buildActionService(PaymentInternalClient paymentInternalClient,
+                                                                  AdminTransactionQueryService transactionQueryService,
+                                                                  AdminMerchantDataScope scope) {
+        return buildService(transactionQueryService, new TransactionShardingProperties(),
+                mock(RedisConcurrencyLimiter.class), paymentInternalClient, scope);
+    }
+
+    private AdminTransactionApplicationService buildService(AdminTransactionQueryService transactionQueryService,
+                                                            TransactionShardingProperties properties,
+                                                            RedisConcurrencyLimiter limiter,
+                                                            PaymentInternalClient paymentInternalClient,
+                                                            AdminMerchantDataScope scope) {
+        AdminMerchantDataScopeResolver resolver = mock(AdminMerchantDataScopeResolver.class);
+        when(resolver.resolve(operator)).thenReturn(scope);
+        when(transactionQueryService.detailForAction(anyString(), any(LocalDateTime.class),
+                any(LocalDateTime.class), eq(scope))).thenAnswer(invocation ->
+                transactionQueryService.detail(invocation.getArgument(0), invocation.getArgument(1),
+                        invocation.getArgument(2)));
         return new AdminTransactionApplicationService(
                 paymentInternalClient, transactionQueryService,
                 mock(ExcelExportService.class),
@@ -437,7 +536,7 @@ class AdminTransactionApplicationServiceTests {
                 mock(ExcelLocaleResolver.class),
                 properties,
                 limiter,
-                mock(AdminMerchantDataScopeResolver.class)
+                resolver
         );
     }
 

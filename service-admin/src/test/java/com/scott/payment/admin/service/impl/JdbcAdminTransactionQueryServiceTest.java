@@ -20,6 +20,7 @@ import com.scott.payment.component.db.sharding.TransactionLogicalReadExecutor;
 import com.scott.payment.component.db.sharding.TransactionShardingProperties;
 import com.scott.payment.component.core.exception.TransactionDataUnavailableException;
 import com.scott.payment.component.core.exception.ApiException;
+import com.scott.payment.component.core.enums.ApiResultEnum;
 import com.scott.payment.component.core.openapi.result.OpenApiResultCode;
 import com.scott.payment.admin.service.AdminRiskTimelineQueryService;
 import com.scott.payment.admin.service.AdminMerchantDataScope;
@@ -731,6 +732,30 @@ class JdbcAdminTransactionQueryServiceTest {
         assertThat(sqlCaptor.getValue()).doesNotContain("transactionDateTimeEnd");
         assertThat(paramsCaptor.getValue().getValue("transactionDateTime")).isEqualTo(transactionTime);
         assertThat(paramsCaptor.getValue().hasValue("transactionDateTimeEnd")).isFalse();
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void actionLookupShouldUseMerchantScopeBeforeLoadingTransactionDetails() {
+        var jdbc = mock(NamedParameterJdbcTemplate.class);
+        LocalDateTime time = LocalDateTime.of(2026, 7, 21, 19, 53, 50, 233_000_000);
+        var source = new TransactionOperationResponse();
+        source.setMerchantId("M2002");
+        when(jdbc.query(anyString(), any(MapSqlParameterSource.class), any(RowMapper.class)))
+                .thenReturn(List.of(source));
+
+        assertThatThrownBy(() -> buildService(jdbc).detailForAction(
+                "TX-ACTION", time, time.minusMonths(3), AdminMerchantDataScope.limited(Set.of("M1001"))))
+                .isInstanceOfSatisfying(ApiException.class,
+                        exception -> assertThat(exception.getCode()).isEqualTo(ApiResultEnum.ORDER_NOT_FOUND.getCode()));
+
+        ArgumentCaptor<String> sql = ArgumentCaptor.forClass(String.class);
+        ArgumentCaptor<MapSqlParameterSource> params = ArgumentCaptor.forClass(MapSqlParameterSource.class);
+        verify(jdbc).query(sql.capture(), params.capture(), any(RowMapper.class));
+        assertThat(sql.getValue()).contains("FROM transaction_operation", "o.merchant_id IN (:actionMerchantIds)");
+        assertThat(params.getValue().getValue("actionMerchantIds")).isEqualTo(Set.of("M1001"));
+        assertThat(params.getValue().getValue("transactionDateTime")).isEqualTo(time);
+        org.mockito.Mockito.verifyNoMoreInteractions(jdbc);
     }
 
     /**

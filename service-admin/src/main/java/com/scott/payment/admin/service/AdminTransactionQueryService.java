@@ -109,6 +109,14 @@ public interface AdminTransactionQueryService {
                                      LocalDateTime rootTransactionDateTime);
 
     /**
+     * 按可信商户范围读取后台资金动作需要的原交易事实，范围外动作不装配聚合详情。
+     */
+    TransactionDetailResponse detailForAction(String transactionId,
+                                              LocalDateTime transactionDateTime,
+                                              LocalDateTime rootTransactionDateTime,
+                                              AdminMerchantDataScope scope);
+
+    /**
      * 查询管理端页面首屏所需的交易核心详情，不装配高量日志集合。
      *
      * @param transactionId 平台交易号

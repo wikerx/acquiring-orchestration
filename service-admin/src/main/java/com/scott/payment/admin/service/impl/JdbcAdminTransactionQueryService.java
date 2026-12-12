@@ -803,7 +803,21 @@ public class JdbcAdminTransactionQueryService implements AdminTransactionQuerySe
             throw new ApiException(ApiResultEnum.PARAM_INVALID);
         }
         return executeRead(true,
-                () -> detailNormalized(transactionId, transactionDateTime, rootTransactionDateTime, true));
+                () -> detailNormalized(transactionId, transactionDateTime, rootTransactionDateTime,
+                        true, AdminMerchantDataScope.all()));
+    }
+
+    @Override
+    public TransactionDetailResponse detailForAction(String transactionId,
+                                                     LocalDateTime transactionDateTime,
+                                                     LocalDateTime rootTransactionDateTime,
+                                                     AdminMerchantDataScope scope) {
+        validateDetailLocator(transactionId, transactionDateTime, rootTransactionDateTime);
+        if (scope == null || scope.empty()) {
+            throw new ApiException(ApiResultEnum.ORDER_NOT_FOUND);
+        }
+        return executeRead(true,
+                () -> detailNormalized(transactionId, transactionDateTime, rootTransactionDateTime, true, scope));
     }
 
     /**
@@ -815,7 +829,8 @@ public class JdbcAdminTransactionQueryService implements AdminTransactionQuerySe
                                                    LocalDateTime rootTransactionDateTime) {
         validateDetailLocator(transactionId, transactionDateTime, rootTransactionDateTime);
         return executeRead(true,
-                () -> detailNormalized(transactionId, transactionDateTime, rootTransactionDateTime, false));
+                () -> detailNormalized(transactionId, transactionDateTime, rootTransactionDateTime,
+                        false, AdminMerchantDataScope.all()));
     }
 
     /**
@@ -828,10 +843,13 @@ public class JdbcAdminTransactionQueryService implements AdminTransactionQuerySe
     private TransactionDetailResponse detailNormalized(String transactionId,
                                                        LocalDateTime transactionDateTime,
                                                        LocalDateTime rootTransactionDateTime,
-                                                       boolean includeHighVolumeRecords) {
+                                                       boolean includeHighVolumeRecords,
+                                                       AdminMerchantDataScope scope) {
         TransactionOperationResponse sourceOperation = selectOperationByTransactionId(
-                TRANSACTION_OPERATION_TABLE, transactionId, transactionDateTime);
-        if (sourceOperation == null) {
+                TRANSACTION_OPERATION_TABLE, transactionId, transactionDateTime, scope);
+        if (sourceOperation == null
+                || (!scope.allMerchants() && (!StringUtils.hasText(sourceOperation.getMerchantId())
+                    || !scope.merchantIds().contains(sourceOperation.getMerchantId())))) {
             throw new ApiException(ApiResultEnum.ORDER_NOT_FOUND);
         }
         TransactionOrderResponse order = selectOrderByOperationId(
@@ -3508,6 +3526,21 @@ public class JdbcAdminTransactionQueryService implements AdminTransactionQuerySe
     private TransactionOperationResponse selectOperationByTransactionId(String table,
                                                                          String transactionId,
                                                                          LocalDateTime transactionDateTime) {
+        return selectOperationByTransactionId(table, transactionId, transactionDateTime, AdminMerchantDataScope.all());
+    }
+
+    private TransactionOperationResponse selectOperationByTransactionId(String table,
+                                                                         String transactionId,
+                                                                         LocalDateTime transactionDateTime,
+                                                                         AdminMerchantDataScope scope) {
+        MapSqlParameterSource params = new MapSqlParameterSource()
+                .addValue("transactionId", transactionId)
+                .addValue("transactionDateTime", transactionDateTime);
+        String merchantPredicate = "";
+        if (!scope.allMerchants()) {
+            params.addValue("actionMerchantIds", scope.merchantIds());
+            merchantPredicate = "AND o.merchant_id IN (:actionMerchantIds)";
+        }
         List<TransactionOperationResponse> rows = jdbcTemplate.query("""
                 SELECT %s,
                        p.payment_method AS joined_payment_method,
@@ -3519,12 +3552,10 @@ public class JdbcAdminTransactionQueryService implements AdminTransactionQuerySe
                 WHERE o.deleted = 0
                   AND o.transaction_id = :transactionId
                   AND o.transaction_date_time = :transactionDateTime
+                  %s
                 LIMIT 1
-                """.formatted(OPERATION_QUERY_COLUMNS, table, TRANSACTION_PAYMENT_METHOD_INFO_TABLE),
-                new MapSqlParameterSource()
-                        .addValue("transactionId", transactionId)
-                        .addValue("transactionDateTime", transactionDateTime),
-                operationMapper(true));
+                """.formatted(OPERATION_QUERY_COLUMNS, table, TRANSACTION_PAYMENT_METHOD_INFO_TABLE, merchantPredicate),
+                params, operationMapper(true));
         return rows.isEmpty() ? null : rows.get(0);
     }
 
