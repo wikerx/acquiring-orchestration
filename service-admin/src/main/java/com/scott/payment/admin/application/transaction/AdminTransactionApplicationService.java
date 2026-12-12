@@ -535,7 +535,7 @@ public class AdminTransactionApplicationService {
      * @return 渠道回调分页结果
      */
     public PageResult<ChannelCallbackResponse> pageChannelCallbacks(ChannelCallbackQuery query) {
-        return transactionQueryService.pageChannelCallbacks(query);
+        return transactionQueryService.pageChannelCallbacks(query, currentMerchantScope());
     }
 
     /** 使用当前操作员的商户权限读取渠道回调详情。 */

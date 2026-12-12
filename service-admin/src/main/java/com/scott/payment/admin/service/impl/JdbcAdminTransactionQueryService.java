@@ -1493,20 +1493,23 @@ public class JdbcAdminTransactionQueryService implements AdminTransactionQuerySe
      * 分页查询渠道回调记录。
      *
      * @param query 渠道回调筛选和分页条件
+     * @param dataScope 当前操作员的商户数据范围
      * @return ShardingSphere 归并后的渠道回调分页结果
      */
     @Override
-    public PageResult<ChannelCallbackResponse> pageChannelCallbacks(ChannelCallbackQuery query) {
+    public PageResult<ChannelCallbackResponse> pageChannelCallbacks(ChannelCallbackQuery query,
+                                                                    AdminMerchantDataScope dataScope) {
+        AdminMerchantDataScope scope = requireDataScope(dataScope);
         ChannelCallbackQuery safeQuery = normalize(query);
-        if (isEmptyTimeRange(safeQuery.getBeginTime(), safeQuery.getEndTime())) {
+        if (scope.empty() || isEmptyTimeRange(safeQuery.getBeginTime(), safeQuery.getEndTime())) {
             return emptyPage(safeQuery);
         }
         return executeRead(false, () -> {
             PageResult<ChannelCallbackResponse> page = pageRecords(
                     TRANSACTION_CHANNEL_CALLBACK_TABLE,
                     TRANSACTION_CHANNEL_CALLBACK_ADMIN_PROJECTION,
-                    channelCallbackWhereSql(safeQuery),
-                    channelCallbackParams(safeQuery),
+                    channelCallbackWhereSql(safeQuery, scope),
+                    channelCallbackParams(safeQuery).addValue("scopeMerchantIds", scope.merchantIds()),
                     safeQuery,
                     channelCallbackMapper());
             loadCallbackDeliverySummaries(page.getRecords());
@@ -2469,7 +2472,7 @@ public class JdbcAdminTransactionQueryService implements AdminTransactionQuerySe
     /**
      * 构建渠道回调查询条件 SQL。
      */
-    private String channelCallbackWhereSql(ChannelCallbackQuery query) {
+    private String channelCallbackWhereSql(ChannelCallbackQuery query, AdminMerchantDataScope scope) {
         StringBuilder sql = new StringBuilder(" AND transaction_date_time >= :beginTime AND transaction_date_time < :endTime");
         append(sql, query.getChannelCode(), "AND channel_code = :channelCode");
         append(sql, query.getTransactionId(), "AND transaction_id = :transactionId");
@@ -2481,6 +2484,21 @@ public class JdbcAdminTransactionQueryService implements AdminTransactionQuerySe
                 """);
         append(sql, query.getChannelTransactionId(), "AND channel_transaction_id = :channelTransactionId");
         append(sql, query.getCallbackStatus(), "AND callback_status = :callbackStatus");
+        if (!scope.allMerchants()) {
+            // 回调表未保存商户归属，沿用详情的原交易号和精确分片时间定位动作。
+            // 两侧都保留时间区间，让 ShardingSphere 分别裁剪季度分片。
+            sql.append("""
+                     AND EXISTS (
+                         SELECT 1 FROM transaction_operation scoped_action
+                         WHERE scoped_action.transaction_id = transaction_channel_callback.transaction_id
+                           AND scoped_action.transaction_date_time = transaction_channel_callback.transaction_date_time
+                           AND scoped_action.transaction_date_time >= :beginTime
+                           AND scoped_action.transaction_date_time < :endTime
+                           AND scoped_action.deleted = 0
+                           AND scoped_action.merchant_id IN (:scopeMerchantIds)
+                     )
+                    """);
+        }
         return sql.toString();
     }
 

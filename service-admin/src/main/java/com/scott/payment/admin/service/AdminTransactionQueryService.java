@@ -188,10 +188,12 @@ public interface AdminTransactionQueryService {
      * <p>
      * 只读操作；实现必须沿用 运营后台服务 既有权限、数据范围和空结果约定。
      * </p>
-     * @param query 查询条件对象，包含筛选字段、时间范围、分页参数和数据范围
+     * @param query 筛选字段、时间范围和分页参数
+     * @param dataScope 当前操作员的商户数据范围
      * @return 查询得到的业务对象、分页结果或空结果
      */
-    PageResult<ChannelCallbackResponse> pageChannelCallbacks(ChannelCallbackQuery query);
+    PageResult<ChannelCallbackResponse> pageChannelCallbacks(ChannelCallbackQuery query,
+                                                            AdminMerchantDataScope dataScope);
 
     /** 按回调业务号、分片时间和操作员商户范围查询单条脱敏记录。 */
     ChannelCallbackDetailResponse channelCallbackDetail(String callbackId, LocalDateTime transactionDateTime,

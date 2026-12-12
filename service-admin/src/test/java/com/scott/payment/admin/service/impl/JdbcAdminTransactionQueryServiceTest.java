@@ -1,6 +1,7 @@
 package com.scott.payment.admin.service.impl;
 
 import com.baomidou.dynamic.datasource.annotation.DS;
+import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.ChannelCallbackQuery;
 import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.ChannelInteractionLogResponse;
 import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.MerchantNotificationDeliveryLogResponse;
 import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.MerchantNotificationDetailResponse;
@@ -59,6 +60,52 @@ import static org.mockito.Mockito.when;
  * 管理后台交易 JDBC 查询服务单元测试，验证交易详情聚合日志查询按表结构生成 SQL，避免无软删字段日志表拼接 deleted 条件。
  */
 class JdbcAdminTransactionQueryServiceTest {
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void channelCallbackCountAndPageUseTheSameMerchantScope(boolean allMerchants) {
+        var jdbc = mock(NamedParameterJdbcTemplate.class);
+        when(jdbc.queryForObject(anyString(), any(MapSqlParameterSource.class), eq(Long.class))).thenReturn(1L);
+        var service = buildService(jdbc);
+        var query = new ChannelCallbackQuery();
+        query.setChannelCode("QA_CHANNEL");
+        var scope = allMerchants ? AdminMerchantDataScope.all() : AdminMerchantDataScope.limited(Set.of("M1001"));
+
+        assertThat(service.pageChannelCallbacks(query, scope).getTotal()).isEqualTo(1L);
+
+        var countSql = ArgumentCaptor.forClass(String.class);
+        var countParams = ArgumentCaptor.forClass(MapSqlParameterSource.class);
+        var pageSql = ArgumentCaptor.forClass(String.class);
+        var pageParams = ArgumentCaptor.forClass(MapSqlParameterSource.class);
+        verify(jdbc).queryForObject(countSql.capture(), countParams.capture(), eq(Long.class));
+        verify(jdbc).query(pageSql.capture(), pageParams.capture(), any(RowMapper.class));
+        String countedRows = countSql.getValue().substring(countSql.getValue().indexOf("WHERE")).strip();
+        assertThat(countedRows).contains("channel_code = :channelCode");
+        assertThat(pageSql.getValue()).contains(countedRows);
+        assertThat(countParams.getValue().getValue("channelCode")).isEqualTo("QA_CHANNEL");
+        assertThat(countParams.getValue().getValue("scopeMerchantIds")).isEqualTo(scope.merchantIds());
+        assertThat(pageParams.getValue().getValue("scopeMerchantIds")).isEqualTo(scope.merchantIds());
+        if (allMerchants) {
+            assertThat(countSql.getValue()).doesNotContain("scoped_action");
+        } else {
+            assertThat(countSql.getValue()).contains(
+                    "scoped_action.transaction_id = transaction_channel_callback.transaction_id",
+                    "scoped_action.transaction_date_time = transaction_channel_callback.transaction_date_time",
+                    "scoped_action.deleted = 0", "scoped_action.merchant_id IN (:scopeMerchantIds)");
+        }
+    }
+
+    @Test
+    void emptyMerchantScopeDoesNotReadChannelCallbacksOrDeliverySummaries() {
+        var jdbc = mock(NamedParameterJdbcTemplate.class);
+
+        var page = buildService(jdbc).pageChannelCallbacks(new ChannelCallbackQuery(),
+                AdminMerchantDataScope.limited(Set.of()));
+
+        assertThat(page.getTotal()).isZero();
+        assertThat(page.getRecords()).isEmpty();
+        verifyNoInteractions(jdbc);
+    }
 
     @Test
     void hostedWalletShowsProviderOrderNumberAndAllowsExactSearch() throws Exception {

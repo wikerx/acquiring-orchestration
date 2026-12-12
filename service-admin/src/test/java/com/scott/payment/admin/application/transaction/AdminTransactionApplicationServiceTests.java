@@ -2,6 +2,7 @@ package com.scott.payment.admin.application.transaction;
 
 import com.scott.payment.admin.client.payment.PaymentInternalClient;
 import com.scott.payment.admin.client.payment.dto.PaymentTransactionActionClientRequestDTO;
+import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.ChannelCallbackQuery;
 import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.TransactionActionRequest;
 import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.TransactionActionResponse;
 import com.scott.payment.admin.dto.transaction.AdminTransactionDTOs.ChannelMatchRequeryRequest;
@@ -71,6 +72,18 @@ class AdminTransactionApplicationServiceTests {
     @AfterEach
     void clearOperator() {
         InternalAuthContextHolder.clear();
+    }
+
+    @Test
+    void channelCallbackListUsesTheCurrentOperatorsMerchantScope() {
+        AdminTransactionQueryService queryService = mock(AdminTransactionQueryService.class);
+        AdminMerchantDataScope scope = AdminMerchantDataScope.limited(Set.of("M1001"));
+        var service = buildActionService(mock(PaymentInternalClient.class), queryService, scope);
+        var query = new ChannelCallbackQuery();
+
+        service.pageChannelCallbacks(query);
+
+        verify(queryService).pageChannelCallbacks(query, scope);
     }
 
     @Test
