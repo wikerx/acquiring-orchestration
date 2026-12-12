@@ -17,6 +17,8 @@ import com.scott.payment.admin.dto.SysRoleQueryRequest;
 import com.scott.payment.admin.dto.SysRoleStatusRequest;
 import com.scott.payment.admin.dto.SysRoleUpdateRequest;
 import com.scott.payment.admin.service.AdminRoleService;
+import com.scott.payment.component.core.auth.InternalAuthAccount;
+import com.scott.payment.component.core.auth.InternalAuthContextHolder;
 import com.scott.payment.component.core.enums.ApiResultEnum;
 import com.scott.payment.component.core.exception.ServiceException;
 import com.scott.payment.component.core.model.PageResult;
@@ -47,6 +49,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -62,6 +65,8 @@ public class AdminRoleServiceImpl implements AdminRoleService {
     private static final long NOT_DELETED = 0L;
     private static final String ROLE_TYPE_CUSTOM = "CUSTOM";
     private static final String ROLE_TYPE_SYSTEM = "SYSTEM";
+    private static final String SUPER_ADMIN_ROLE = "SUPER_ADMIN";
+    private static final String SUPER_PERMISSION = "*:*:*";
     private static final String DATA_SCOPE_ALL = "ALL";
     private static final String DATA_SCOPE_SELF = "SELF";
     private static final String DATA_SCOPE_CUSTOM = "CUSTOM";
@@ -282,9 +287,10 @@ public class AdminRoleServiceImpl implements AdminRoleService {
     @Transactional(rollbackFor = Exception.class)
     public void grantMenus(SysRoleMenuGrantRequest request) {
         SysAppDO app = getAdminApp();
-        SysRoleDO role = getRole(app.getId(), request.getRoleId());
+        SysRoleDO role = getRole(app.getId(), request.getRoleId(), true);
+        RoleGrantAuthority authority = requireGrantAuthority(role);
         Set<Long> menuIds = normalizeIds(request.getMenuIds());
-        validateMenuIds(app.getId(), menuIds);
+        validateMenuIds(app.getId(), menuIds, authority);
         softDeleteRoleMenus(app.getId(), role.getId());
         LocalDateTime now = LocalDateTime.now();
         menuIds.forEach(menuId -> {
@@ -309,15 +315,7 @@ public class AdminRoleServiceImpl implements AdminRoleService {
     public SysRolePermissionAuthDTO rolePermissions(Long roleId) {
         SysAppDO app = getAdminApp();
         SysRolePermissionAuthDTO dto = new SysRolePermissionAuthDTO();
-        List<SysPermissionDO> allPermissions = sysPermissionMapper.selectList(
-                Wrappers.<SysPermissionDO>lambdaQuery()
-                        .eq(SysPermissionDO::getAppId, app.getId())
-                        .eq(SysPermissionDO::getDeleted, NOT_DELETED)
-                        .eq(SysPermissionDO::getStatus, AuthConstants.ENABLED)
-                        .gt(SysPermissionDO::getMenuId, 0L)
-                        .ne(SysPermissionDO::getPermissionCode, "*:*:*")
-                        .orderByAsc(SysPermissionDO::getId)
-        );
+        List<SysPermissionDO> allPermissions = loadGrantablePermissions(app.getId());
         List<SysPermissionDTO> permissionDTOs = allPermissions.stream()
                 .map(this::toPermissionDTO)
                 .toList();
@@ -352,23 +350,10 @@ public class AdminRoleServiceImpl implements AdminRoleService {
     @Transactional(rollbackFor = Exception.class)
     public void grantPermissions(SysRolePermissionGrantRequest request) {
         SysAppDO app = getAdminApp();
-        SysRoleDO role = getRole(app.getId(), request.getRoleId());
+        SysRoleDO role = getRole(app.getId(), request.getRoleId(), true);
+        RoleGrantAuthority authority = requireGrantAuthority(role);
         Set<Long> permissionIds = normalizeIds(request.getPermissionIds());
-        validatePermissionIds(app.getId(), permissionIds);
-        softDeleteRolePermissions(app.getId(), role.getId());
-        if (permissionIds.isEmpty()) {
-            return;
-        }
-        LocalDateTime now = LocalDateTime.now();
-        permissionIds.forEach(permissionId -> {
-            SysRolePermissionDO relation = new SysRolePermissionDO();
-            relation.setAppId(app.getId());
-            relation.setRoleId(role.getId());
-            relation.setPermissionId(permissionId);
-            relation.setCreatedAt(now);
-            relation.setDeleted(NOT_DELETED);
-            sysRolePermissionMapper.insert(relation);
-        });
+        replaceRolePermissions(role, permissionIds, authority);
     }
 
     /**
@@ -415,15 +400,15 @@ public class AdminRoleServiceImpl implements AdminRoleService {
     @Transactional(rollbackFor = Exception.class)
     public void grantRoleTree(SysRoleGrantTreeSaveRequest request) {
         SysAppDO app = getAdminApp();
-        SysRoleDO role = getRole(app.getId(), request.getRoleId());
+        SysRoleDO role = getRole(app.getId(), request.getRoleId(), true);
+        RoleGrantAuthority authority = requireGrantAuthority(role);
         Set<Long> menuIds = normalizeIds(request.getMenuIds());
         Set<Long> permissionIds = normalizeIds(request.getPermissionIds());
-        validatePermissionIds(app.getId(), permissionIds);
         Set<Long> effectiveMenuIds = expandMenuIdsForPermissions(app.getId(), menuIds, permissionIds);
-        validateMenuIds(app.getId(), effectiveMenuIds);
+        validateMenuIds(app.getId(), effectiveMenuIds, authority);
 
+        replaceRolePermissions(role, permissionIds, authority);
         softDeleteRoleMenus(app.getId(), role.getId());
-        softDeleteRolePermissions(app.getId(), role.getId());
         LocalDateTime now = LocalDateTime.now();
         effectiveMenuIds.forEach(menuId -> {
             SysRoleMenuDO relation = new SysRoleMenuDO();
@@ -433,15 +418,6 @@ public class AdminRoleServiceImpl implements AdminRoleService {
             relation.setCreatedAt(now);
             relation.setDeleted(NOT_DELETED);
             sysRoleMenuMapper.insert(relation);
-        });
-        permissionIds.forEach(permissionId -> {
-            SysRolePermissionDO relation = new SysRolePermissionDO();
-            relation.setAppId(app.getId());
-            relation.setRoleId(role.getId());
-            relation.setPermissionId(permissionId);
-            relation.setCreatedAt(now);
-            relation.setDeleted(NOT_DELETED);
-            sysRolePermissionMapper.insert(relation);
         });
     }
 
@@ -489,12 +465,16 @@ public class AdminRoleServiceImpl implements AdminRoleService {
      * @return 角色实体
      */
     private SysRoleDO getRole(Long appId, Long roleId) {
+        return getRole(appId, roleId, false);
+    }
+
+    private SysRoleDO getRole(Long appId, Long roleId, boolean forUpdate) {
         SysRoleDO role = sysRoleMapper.selectOne(
                 Wrappers.<SysRoleDO>lambdaQuery()
                         .eq(SysRoleDO::getAppId, appId)
                         .eq(SysRoleDO::getId, roleId)
                         .eq(SysRoleDO::getDeleted, NOT_DELETED)
-                        .last("LIMIT 1")
+                        .last(forUpdate ? "LIMIT 1 FOR UPDATE" : "LIMIT 1")
         );
         if (role == null) {
             throw new ServiceException(ApiResultEnum.NOT_FOUND.getCode(), "role not found");
@@ -552,30 +532,42 @@ public class AdminRoleServiceImpl implements AdminRoleService {
      * 软删除角色菜单授权关系。
      */
     private void softDeleteRoleMenus(Long appId, Long roleId) {
-        sysRoleMenuMapper.selectList(
+        loadRoleMenuRelations(appId, roleId).forEach(relation -> {
+            relation.setDeleted(relation.getId());
+            sysRoleMenuMapper.updateById(relation);
+        });
+    }
+
+    private List<SysRoleMenuDO> loadRoleMenuRelations(Long appId, Long roleId) {
+        return sysRoleMenuMapper.selectList(
                 Wrappers.<SysRoleMenuDO>lambdaQuery()
                         .eq(SysRoleMenuDO::getAppId, appId)
                         .eq(SysRoleMenuDO::getRoleId, roleId)
                         .eq(SysRoleMenuDO::getDeleted, NOT_DELETED)
-        ).forEach(relation -> {
-            relation.setDeleted(relation.getId());
-            sysRoleMenuMapper.updateById(relation);
-        });
+                        .last("FOR UPDATE")
+        );
     }
 
     /**
      * 软删除角色权限授权关系。
      */
     private void softDeleteRolePermissions(Long appId, Long roleId) {
-        sysRolePermissionMapper.selectList(
+        loadRolePermissionRelations(appId, roleId).forEach(this::softDeleteRolePermission);
+    }
+
+    private List<SysRolePermissionDO> loadRolePermissionRelations(Long appId, Long roleId) {
+        return sysRolePermissionMapper.selectList(
                 Wrappers.<SysRolePermissionDO>lambdaQuery()
                         .eq(SysRolePermissionDO::getAppId, appId)
                         .eq(SysRolePermissionDO::getRoleId, roleId)
                         .eq(SysRolePermissionDO::getDeleted, NOT_DELETED)
-        ).forEach(relation -> {
-            relation.setDeleted(relation.getId());
-            sysRolePermissionMapper.updateById(relation);
-        });
+                        .last("FOR UPDATE")
+        );
+    }
+
+    private void softDeleteRolePermission(SysRolePermissionDO relation) {
+        relation.setDeleted(relation.getId());
+        sysRolePermissionMapper.updateById(relation);
     }
 
     /**
@@ -660,7 +652,7 @@ public class AdminRoleServiceImpl implements AdminRoleService {
                         .eq(SysPermissionDO::getDeleted, NOT_DELETED)
                         .eq(SysPermissionDO::getStatus, AuthConstants.ENABLED)
                         .gt(SysPermissionDO::getMenuId, 0L)
-                        .ne(SysPermissionDO::getPermissionCode, "*:*:*")
+                        .ne(SysPermissionDO::getPermissionCode, SUPER_PERMISSION)
                         .orderByAsc(SysPermissionDO::getId)
         );
     }
@@ -727,40 +719,123 @@ public class AdminRoleServiceImpl implements AdminRoleService {
     }
 
     /**
-     * 校验菜单主键集合均有效且可授权。
+     * 从可信会话确认授权者。普通授权者只能变更现有授权均在其权限范围内的角色。
      */
-    private void validateMenuIds(Long appId, Set<Long> menuIds) {
-        if (menuIds.isEmpty()) {
-            return;
+    private RoleGrantAuthority requireGrantAuthority(SysRoleDO role) {
+        InternalAuthAccount operator = InternalAuthContextHolder.get();
+        if (operator == null || operator.getAccountId() == null
+                || !AuthConstants.APP_ADMIN.equalsIgnoreCase(operator.getAppCode())
+                || !Objects.equals(role.getAppId(), operator.getAppId())) {
+            throw new ServiceException(ApiResultEnum.UNAUTHORIZED);
         }
-        Long count = sysMenuMapper.selectCount(
+        Set<String> permissions = operator.getPermissions() == null ? Set.of() : operator.getPermissions().stream()
+                .filter(StringUtils::hasText)
+                .collect(Collectors.toSet());
+        boolean superAdmin = permissions.contains(SUPER_PERMISSION)
+                && operator.getRoles() != null && operator.getRoles().contains(SUPER_ADMIN_ROLE);
+        RoleGrantAuthority authority = new RoleGrantAuthority(superAdmin, permissions);
+        if (superAdmin) {
+            return authority;
+        }
+        if (SUPER_ADMIN_ROLE.equals(role.getRoleCode())) {
+            throw new ServiceException(ApiResultEnum.FORBIDDEN);
+        }
+        Set<Long> existingMenuIds = loadRoleMenuRelations(role.getAppId(), role.getId()).stream()
+                .map(SysRoleMenuDO::getMenuId)
+                .collect(Collectors.toSet());
+        Set<Long> existingPermissionIds = loadRolePermissionRelations(role.getAppId(), role.getId()).stream()
+                .map(SysRolePermissionDO::getPermissionId)
+                .collect(Collectors.toSet());
+        loadActiveMenus(role.getAppId(), existingMenuIds)
+                .forEach(menu -> authority.requireDelegable(menu.getPermissionCode()));
+        loadActivePermissions(role.getAppId(), existingPermissionIds)
+                .forEach(permission -> authority.requireDelegable(permission.getPermissionCode()));
+        return authority;
+    }
+
+    private void validateMenuIds(Long appId, Set<Long> menuIds, RoleGrantAuthority authority) {
+        List<SysMenuDO> menus = loadActiveMenus(appId, menuIds);
+        if (menus.size() != menuIds.size()) {
+            throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(), "menu ids are invalid");
+        }
+        menus.forEach(menu -> authority.requireDelegable(menu.getPermissionCode()));
+    }
+
+    private List<SysMenuDO> loadActiveMenus(Long appId, Set<Long> menuIds) {
+        if (menuIds.isEmpty()) {
+            return List.of();
+        }
+        return sysMenuMapper.selectList(
                 Wrappers.<SysMenuDO>lambdaQuery()
                         .eq(SysMenuDO::getAppId, appId)
                         .eq(SysMenuDO::getDeleted, NOT_DELETED)
                         .eq(SysMenuDO::getStatus, AuthConstants.ENABLED)
                         .in(SysMenuDO::getId, menuIds)
         );
-        if (count == null || count != menuIds.size()) {
-            throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(), "menu ids are invalid");
-        }
     }
 
     /**
-     * 校验权限主键集合均有效且可授权。
+     * 验证完整的权限集合后替换授权，保留超管角色已有的内置通配绑定。
      */
-    private void validatePermissionIds(Long appId, Set<Long> permissionIds) {
-        if (permissionIds.isEmpty()) {
-            return;
+    private void replaceRolePermissions(SysRoleDO role, Set<Long> permissionIds, RoleGrantAuthority authority) {
+        Long appId = role.getAppId();
+        List<SysRolePermissionDO> existing = loadRolePermissionRelations(appId, role.getId());
+        Set<Long> existingIds = existing.stream().map(SysRolePermissionDO::getPermissionId).collect(Collectors.toSet());
+        Set<Long> reservedIds = SUPER_ADMIN_ROLE.equals(role.getRoleCode())
+                ? loadActivePermissions(appId, existingIds).stream()
+                    .filter(permission -> SUPER_PERMISSION.equals(permission.getPermissionCode()))
+                    .map(SysPermissionDO::getId)
+                    .collect(Collectors.toSet())
+                : Set.of();
+        List<SysPermissionDO> requested = loadActivePermissions(appId, permissionIds);
+        if (requested.size() != permissionIds.size()) {
+            throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(), "permission ids are invalid");
         }
-        Long count = sysPermissionMapper.selectCount(
+        for (SysPermissionDO permission : requested) {
+            if (reservedIds.contains(permission.getId())) {
+                continue;
+            }
+            authority.requireDelegable(permission.getPermissionCode());
+            if ((permission.getMenuId() == null || permission.getMenuId() <= 0)
+                    && !existingIds.contains(permission.getId())) {
+                throw new ServiceException(ApiResultEnum.FORBIDDEN);
+            }
+        }
+        existing.stream().filter(relation -> !reservedIds.contains(relation.getPermissionId()))
+                .forEach(this::softDeleteRolePermission);
+        LocalDateTime now = LocalDateTime.now();
+        for (Long permissionId : permissionIds) {
+            if (reservedIds.contains(permissionId)) {
+                continue;
+            }
+            SysRolePermissionDO relation = new SysRolePermissionDO();
+            relation.setAppId(appId);
+            relation.setRoleId(role.getId());
+            relation.setPermissionId(permissionId);
+            relation.setCreatedAt(now);
+            relation.setDeleted(NOT_DELETED);
+            sysRolePermissionMapper.insert(relation);
+        }
+    }
+
+    private List<SysPermissionDO> loadActivePermissions(Long appId, Set<Long> permissionIds) {
+        if (permissionIds.isEmpty()) {
+            return List.of();
+        }
+        return sysPermissionMapper.selectList(
                 Wrappers.<SysPermissionDO>lambdaQuery()
                         .eq(SysPermissionDO::getAppId, appId)
                         .eq(SysPermissionDO::getDeleted, NOT_DELETED)
                         .eq(SysPermissionDO::getStatus, AuthConstants.ENABLED)
                         .in(SysPermissionDO::getId, permissionIds)
         );
-        if (count == null || count != permissionIds.size()) {
-            throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(), "permission ids are invalid");
+    }
+
+    private record RoleGrantAuthority(boolean superAdmin, Set<String> permissions) {
+        private void requireDelegable(String code) {
+            if (SUPER_PERMISSION.equals(code) || (!superAdmin && StringUtils.hasText(code) && !permissions.contains(code))) {
+                throw new ServiceException(ApiResultEnum.FORBIDDEN);
+            }
         }
     }
 

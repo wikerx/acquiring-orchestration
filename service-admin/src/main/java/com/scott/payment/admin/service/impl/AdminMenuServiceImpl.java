@@ -161,7 +161,8 @@ public class AdminMenuServiceImpl implements AdminMenuService {
         menu.setMenuCode(normalizeRequired(request.getMenuCode()));
         menu.setMenuName(normalizeRequired(request.getMenuName()));
         menu.setMenuType(validMenuType(request.getMenuType()));
-        applyEditableFields(menu, request.getRoutePath(), request.getComponentPath(), request.getPermissionCode(),
+        applyEditableFields(menu, request.getRoutePath(), request.getComponentPath(),
+                normalizeMenuPermission(appCode, request.getPermissionCode()),
                 request.getIcon(), request.getRedirect(), request.getVisible(), request.getKeepAlive(),
                 request.getExternalLink(), request.getSortNo(), request.getStatus());
         menu.setDeleted(NOT_DELETED);
@@ -197,11 +198,16 @@ public class AdminMenuServiceImpl implements AdminMenuService {
         SysAppDO app = getApp(appCode);
         SysMenuDO menu = getMenu(app.getId(), request.getMenuId());
         validateParent(app.getId(), request.getParentId(), menu.getId());
+        String permissionCode = normalizeMenuPermission(appCode, request.getPermissionCode());
+        if (permissionCode == null && (request.getStatus() == null || request.getStatus() == AuthConstants.ENABLED)) {
+            // updateById 会保留未提交的权限码，启用时也要校验原值。
+            normalizeMenuPermission(appCode, menu.getPermissionCode());
+        }
 
         menu.setParentId(request.getParentId());
         menu.setMenuName(normalizeRequired(request.getMenuName()));
         menu.setMenuType(validMenuType(request.getMenuType()));
-        applyEditableFields(menu, request.getRoutePath(), request.getComponentPath(), request.getPermissionCode(),
+        applyEditableFields(menu, request.getRoutePath(), request.getComponentPath(), permissionCode,
                 request.getIcon(), request.getRedirect(), request.getVisible(), request.getKeepAlive(),
                 request.getExternalLink(), request.getSortNo(), request.getStatus());
         sysMenuMapper.updateById(menu);
@@ -233,7 +239,11 @@ public class AdminMenuServiceImpl implements AdminMenuService {
     public void updateStatus(String appCode, SysMenuStatusRequest request) {
         SysAppDO app = getApp(appCode);
         SysMenuDO menu = getMenu(app.getId(), request.getMenuId());
-        menu.setStatus(validStatus(request.getStatus()));
+        int status = validStatus(request.getStatus());
+        if (status == AuthConstants.ENABLED) {
+            normalizeMenuPermission(appCode, menu.getPermissionCode());
+        }
+        menu.setStatus(status);
         sysMenuMapper.updateById(menu);
         if (AuthConstants.APP_MERCHANT.equals(appCode)) {
             syncPermission(app.getId(), menu);
@@ -368,7 +378,7 @@ public class AdminMenuServiceImpl implements AdminMenuService {
                                      Integer externalLink, Integer sortNo, Integer status) {
         menu.setRoutePath(normalize(routePath));
         menu.setComponentPath(normalize(componentPath));
-        menu.setPermissionCode(normalize(permissionCode));
+        menu.setPermissionCode(permissionCode);
         menu.setIcon(normalize(icon));
         menu.setRedirect(normalize(redirect));
         menu.setVisible(visible == null ? AuthConstants.ENABLED : validStatus(visible));
@@ -376,6 +386,14 @@ public class AdminMenuServiceImpl implements AdminMenuService {
         menu.setExternalLink(externalLink == null ? AuthConstants.DISABLED : validStatus(externalLink));
         menu.setSortNo(sortNo == null ? DEFAULT_SORT_NO : sortNo);
         menu.setStatus(status == null ? AuthConstants.ENABLED : validStatus(status));
+    }
+
+    private String normalizeMenuPermission(String appCode, String permissionCode) {
+        String normalized = normalize(permissionCode);
+        if (AuthConstants.APP_ADMIN.equals(appCode) && "*:*:*".equals(normalized)) {
+            throw new ServiceException(ApiResultEnum.FORBIDDEN);
+        }
+        return normalized;
     }
 
     /**
