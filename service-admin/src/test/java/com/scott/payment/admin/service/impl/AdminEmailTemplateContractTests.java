@@ -195,10 +195,8 @@ class AdminEmailTemplateContractTests {
         assertThat(mfaService).contains(
                 "ADMIN_MFA_BIND_NOTICE",
                 "ADMIN_MFA_ENABLED_NOTICE",
-                "ADMIN_MFA_RESET_NOTICE",
-                "ADMIN_MFA_DISABLED_NOTICE",
-                "ADMIN_MFA_EXEMPT_NOTICE"
-        );
+                "ADMIN_MFA_RESET_NOTICE"
+        ).doesNotContain("ADMIN_MFA_DISABLED_NOTICE", "ADMIN_MFA_EXEMPT_NOTICE");
         for (String variable : Set.of("loginAccount", "bindUrl", "reason", "exemptUntil")) {
             assertThat(mfaService).contains("variables.put(\"" + variable + "\"");
         }
@@ -291,10 +289,8 @@ class AdminEmailTemplateContractTests {
         assertThat(merchantSystemService).contains(
                 "MERCHANT_MFA_BIND_NOTICE",
                 "MERCHANT_MFA_ENABLED_NOTICE",
-                "MERCHANT_MFA_RESET_NOTICE",
-                "MERCHANT_MFA_DISABLED_NOTICE",
-                "MERCHANT_MFA_EXEMPT_NOTICE"
-        );
+                "MERCHANT_MFA_RESET_NOTICE"
+        ).doesNotContain("MERCHANT_MFA_DISABLED_NOTICE", "MERCHANT_MFA_EXEMPT_NOTICE");
         for (String variable : Set.of(
                 "merchantName", "merchantId", "loginAccount", "bindUrl", "reason", "exemptUntil"
         )) {

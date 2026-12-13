@@ -55,6 +55,7 @@ import com.scott.payment.component.db.auth.mapper.SysRoleMapper;
 import com.scott.payment.component.db.auth.mapper.SysRoleMenuMapper;
 import com.scott.payment.component.db.auth.mapper.SysRolePermissionMapper;
 import com.scott.payment.component.db.auth.mapper.SysUserMapper;
+import com.scott.payment.component.db.auth.support.MfaBindingState;
 import com.scott.payment.component.db.auth.support.MfaSecretCrypto;
 import com.scott.payment.component.db.auth.support.TotpUtils;
 import com.scott.payment.component.db.constant.DataSourceName;
@@ -151,14 +152,6 @@ public class MerchantSystemServiceImpl implements MerchantSystemService {
      * 商户 MFA 重置邮件模板。
      */
     private static final String TEMPLATE_MFA_RESET_NOTICE = "MERCHANT_MFA_RESET_NOTICE";
-    /**
-     * 商户 MFA 停用邮件模板。
-     */
-    private static final String TEMPLATE_MFA_DISABLED_NOTICE = "MERCHANT_MFA_DISABLED_NOTICE";
-    /**
-     * 商户 MFA 豁免邮件模板。
-     */
-    private static final String TEMPLATE_MFA_EXEMPT_NOTICE = "MERCHANT_MFA_EXEMPT_NOTICE";
     /**
      * 参数管理中维护的商户系统前端地址。
      */
@@ -856,7 +849,13 @@ public class MerchantSystemServiceImpl implements MerchantSystemService {
         SysAppDO app = merchantApp();
         String merchantId = currentMerchantId();
         SysAccountDO account = getAccount(app.getId(), merchantId, id, true);
+        assertNotSelf(account.getId(), "mfa enrollment requires another administrator");
         SysAccountMfaDO mfa = ensureMfa(app, account, LocalDateTime.now());
+        if (mfa.getBindTime() != null || StringUtils.hasText(mfa.getSecretCipher())
+                || AuthConstants.MFA_STATUS_LOCKED.equals(mfa.getMfaStatus())
+                || AuthConstants.MFA_STATUS_RESET_REQUIRED.equals(mfa.getMfaStatus())) {
+            throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(), "use mfa reset for previously configured authenticators");
+        }
         String beforePolicy = mfa.getMfaPolicy();
         String beforeStatus = mfa.getMfaStatus();
         LocalDateTime now = LocalDateTime.now();
@@ -877,7 +876,13 @@ public class MerchantSystemServiceImpl implements MerchantSystemService {
         mfa.setRemark(normalize(request.getReason()));
         mfa.setUpdatedAt(now);
         mfa.setUpdatedBy(currentAccountId());
-        sysAccountMfaMapper.updateById(mfa);
+        sysAccountMfaMapper.update(mfa, Wrappers.<SysAccountMfaDO>lambdaUpdate()
+                .eq(SysAccountMfaDO::getId, mfa.getId())
+                .set(SysAccountMfaDO::getSecretCipher, null)
+                .set(SysAccountMfaDO::getLockedUntil, null)
+                .set(SysAccountMfaDO::getLastSuccessTimeStep, null)
+                .set(SysAccountMfaDO::getExemptReason, null)
+                .set(SysAccountMfaDO::getExemptUntil, null));
         syncAccountMfaLegacyFields(account, true);
         expireOpenMfaTokens(app.getId(), account.getId(), now);
         logoutSessions(app.getId(), account.getId(), now);
@@ -917,10 +922,18 @@ public class MerchantSystemServiceImpl implements MerchantSystemService {
         mfa.setFailedVerifyCount(0);
         mfa.setLockedUntil(null);
         mfa.setLastSuccessTimeStep(null);
+        mfa.setExemptReason(null);
+        mfa.setExemptUntil(null);
         mfa.setRemark(normalize(request.getReason()));
         mfa.setUpdatedAt(now);
         mfa.setUpdatedBy(currentAccountId());
-        sysAccountMfaMapper.updateById(mfa);
+        sysAccountMfaMapper.update(mfa, Wrappers.<SysAccountMfaDO>lambdaUpdate()
+                .eq(SysAccountMfaDO::getId, mfa.getId())
+                .set(SysAccountMfaDO::getSecretCipher, null)
+                .set(SysAccountMfaDO::getLockedUntil, null)
+                .set(SysAccountMfaDO::getLastSuccessTimeStep, null)
+                .set(SysAccountMfaDO::getExemptReason, null)
+                .set(SysAccountMfaDO::getExemptUntil, null));
         syncAccountMfaLegacyFields(account, true);
         expireOpenMfaTokens(app.getId(), account.getId(), now);
         logoutSessions(app.getId(), account.getId(), now);
@@ -931,81 +944,19 @@ public class MerchantSystemServiceImpl implements MerchantSystemService {
     }
 
     /**
-     * 豁免商户员工 MFA。
-     *
-     * @param id      员工账号ID
-     * @param request 豁免请求
-     * @return MFA 状态
+     * 拒绝旧版客户端发起的 MFA 豁免或停用请求。
      */
     @Override
-    @DS(DataSourceName.MASTER)
-    @Transactional(rollbackFor = Exception.class)
     public AccountMfaStatusResponse exemptAccountMfa(Long id, AccountMfaExemptRequest request) {
-        SysAppDO app = merchantApp();
-        String merchantId = currentMerchantId();
-        SysAccountDO account = getAccount(app.getId(), merchantId, id, true);
-        assertNotSelf(account.getId(), "不能豁免当前登录账号自己的 MFA");
-        SysAccountMfaDO mfa = ensureMfa(app, account, LocalDateTime.now());
-        String beforePolicy = mfa.getMfaPolicy();
-        String beforeStatus = mfa.getMfaStatus();
-        LocalDateTime now = LocalDateTime.now();
-        mfa.setMfaPolicy(AuthConstants.MFA_POLICY_EXEMPT);
-        mfa.setMfaStatus(AuthConstants.MFA_STATUS_EXEMPT);
-        mfa.setSecretCipher(null);
-        mfa.setPendingSecretCipher(null);
-        mfa.setFailedVerifyCount(0);
-        mfa.setLockedUntil(null);
-        mfa.setLastSuccessTimeStep(null);
-        mfa.setExemptReason(normalize(request.getReason()));
-        mfa.setExemptUntil(request.getExemptUntil());
-        mfa.setRemark(normalize(request.getReason()));
-        mfa.setUpdatedAt(now);
-        mfa.setUpdatedBy(currentAccountId());
-        sysAccountMfaMapper.updateById(mfa);
-        syncAccountMfaLegacyFields(account, false);
-        expireOpenMfaTokens(app.getId(), account.getId(), now);
-        logoutSessions(app.getId(), account.getId(), now);
-        recordMfaLog(app, account, mfa, "EXEMPT", MFA_RESULT_SUCCESS, request.getReason(), beforePolicy, beforeStatus, currentOperator(), null);
-        sendMfaNotice(app, account, TEMPLATE_MFA_EXEMPT_NOTICE, request.getReason(), request.getExemptUntil());
-        return toMfaStatusResponse(account, mfa);
+        throw new ServiceException(ApiResultEnum.FORBIDDEN.getCode(), "mfa is mandatory for login");
     }
 
     /**
-     * 停用商户员工 MFA。
-     *
-     * @param id      员工账号ID
-     * @param request 操作请求
-     * @return MFA 状态
+     * 拒绝旧版客户端发起的 MFA 豁免或停用请求。
      */
     @Override
-    @DS(DataSourceName.MASTER)
-    @Transactional(rollbackFor = Exception.class)
     public AccountMfaStatusResponse disableAccountMfa(Long id, AccountMfaActionRequest request) {
-        SysAppDO app = merchantApp();
-        String merchantId = currentMerchantId();
-        SysAccountDO account = getAccount(app.getId(), merchantId, id, true);
-        assertNotSelf(account.getId(), "不能停用当前登录账号自己的 MFA");
-        SysAccountMfaDO mfa = ensureMfa(app, account, LocalDateTime.now());
-        String beforePolicy = mfa.getMfaPolicy();
-        String beforeStatus = mfa.getMfaStatus();
-        LocalDateTime now = LocalDateTime.now();
-        mfa.setMfaPolicy(AuthConstants.MFA_POLICY_OPTIONAL);
-        mfa.setMfaStatus(AuthConstants.MFA_STATUS_NOT_ENABLED);
-        mfa.setSecretCipher(null);
-        mfa.setPendingSecretCipher(null);
-        mfa.setFailedVerifyCount(0);
-        mfa.setLockedUntil(null);
-        mfa.setLastSuccessTimeStep(null);
-        mfa.setRemark(normalize(request.getReason()));
-        mfa.setUpdatedAt(now);
-        mfa.setUpdatedBy(currentAccountId());
-        sysAccountMfaMapper.updateById(mfa);
-        syncAccountMfaLegacyFields(account, false);
-        expireOpenMfaTokens(app.getId(), account.getId(), now);
-        logoutSessions(app.getId(), account.getId(), now);
-        recordMfaLog(app, account, mfa, "DISABLE", MFA_RESULT_SUCCESS, request.getReason(), beforePolicy, beforeStatus, currentOperator(), null);
-        sendMfaNotice(app, account, TEMPLATE_MFA_DISABLED_NOTICE, request.getReason(), null);
-        return toMfaStatusResponse(account, mfa);
+        throw new ServiceException(ApiResultEnum.FORBIDDEN.getCode(), "mfa is mandatory for login");
     }
 
     /**
@@ -1027,16 +978,16 @@ public class MerchantSystemServiceImpl implements MerchantSystemService {
         String beforeStatus = mfa.getMfaStatus();
         LocalDateTime now = LocalDateTime.now();
         if (AuthConstants.MFA_STATUS_LOCKED.equals(mfa.getMfaStatus())) {
-            mfa.setMfaStatus(StringUtils.hasText(mfa.getSecretCipher())
-                    ? AuthConstants.MFA_STATUS_ENABLED
-                    : AuthConstants.MFA_STATUS_PENDING_BIND);
+            mfa.setMfaStatus(MfaBindingState.statusAfterUnlock(mfa));
         }
         mfa.setFailedVerifyCount(0);
         mfa.setLockedUntil(null);
         mfa.setRemark(normalize(request.getReason()));
         mfa.setUpdatedAt(now);
         mfa.setUpdatedBy(currentAccountId());
-        sysAccountMfaMapper.updateById(mfa);
+        sysAccountMfaMapper.update(mfa, Wrappers.<SysAccountMfaDO>lambdaUpdate()
+                .eq(SysAccountMfaDO::getId, mfa.getId())
+                .set(SysAccountMfaDO::getLockedUntil, null));
         recordMfaLog(app, account, mfa, "UNLOCK", MFA_RESULT_SUCCESS, request.getReason(), beforePolicy, beforeStatus, currentOperator(), null);
         return toMfaStatusResponse(account, mfa);
     }

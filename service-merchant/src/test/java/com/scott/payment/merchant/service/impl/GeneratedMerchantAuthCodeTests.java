@@ -7,6 +7,8 @@ import com.scott.payment.component.db.auth.entity.SysAppDO;
 import com.scott.payment.component.db.auth.entity.SysMerchantPostDO;
 import com.scott.payment.component.db.auth.entity.SysRoleDO;
 import com.scott.payment.component.db.auth.mapper.*;
+import com.scott.payment.merchant.dto.system.MerchantSystemDTOs.AccountMfaActionRequest;
+import com.scott.payment.merchant.dto.system.MerchantSystemDTOs.AccountMfaExemptRequest;
 import com.scott.payment.merchant.dto.system.MerchantSystemDTOs.PostSaveRequest;
 import com.scott.payment.merchant.dto.system.MerchantSystemDTOs.RoleSaveRequest;
 import org.junit.jupiter.api.AfterEach;
@@ -72,6 +74,18 @@ class GeneratedMerchantAuthCodeTests {
         assertThatThrownBy(() -> service.createRole(role)).isInstanceOf(ServiceException.class);
         assertThatThrownBy(() -> service.createPost(post)).isInstanceOf(ServiceException.class);
         verifyNoInteractions(dependency(SysRoleMapper.class), dependency(SysMerchantPostMapper.class));
+    }
+
+    @Test
+    void legacyExemptionAndDisableCannotChangeMerchantMfaState() throws Exception {
+        var service = service();
+        authenticate("260001");
+        assertThatThrownBy(() -> service.exemptAccountMfa(51L, new AccountMfaExemptRequest()))
+                .isInstanceOf(ServiceException.class).extracting("code").isEqualTo("F403");
+        assertThatThrownBy(() -> service.disableAccountMfa(51L, new AccountMfaActionRequest()))
+                .isInstanceOf(ServiceException.class).extracting("code").isEqualTo("F403");
+        verifyNoInteractions(dependency(SysAccountMfaMapper.class), dependency(SysAccountMfaTokenMapper.class),
+                dependency(SysLoginSessionMapper.class));
     }
 
     private MerchantSystemServiceImpl service() throws Exception {

@@ -14,6 +14,7 @@ import com.scott.payment.component.db.auth.dto.AuthMfaBindConfirmRequest;
 import com.scott.payment.component.db.auth.dto.AuthMfaVerifyRequest;
 import com.scott.payment.component.db.auth.dto.AuthPasswordChangeRequest;
 import com.scott.payment.component.db.auth.dto.AuthProfileUpdateRequest;
+import com.scott.payment.component.db.auth.dto.AuthRegisterRequest;
 import com.scott.payment.component.db.auth.dto.AuthVerifyCodeSendRequest;
 import com.scott.payment.component.db.auth.dto.AuthVerifyCodeSendResponse;
 import com.scott.payment.component.db.auth.entity.BaseMerchantInfoDO;
@@ -105,7 +106,7 @@ import static org.mockito.Mockito.when;
  */
 class SystemAuthServiceImplTest {
 
-    private static final String RAW_TOKEN = "token-for-test";
+    private static final String RAW_TOKEN = "mfa.v1.token-for-test";
     private static final String TEST_LOGIN_PASSWORD = "Fixture@123456";
     private static final String TEST_TOTP_SECRET = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
 
@@ -222,6 +223,42 @@ class SystemAuthServiceImplTest {
                 applicationEventPublisher,
                 accountPasswordHistoryService
         );
+    }
+
+    /**
+     * 保留受权注册入口，新账号会与现有角色一起写入待绑定配置。
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void registeredAccountsStartWithRequiredMfa(boolean merchant) {
+        SysAppDO app = merchant ? merchantApp() : adminApp();
+        when(sysAppMapper.selectOne(any())).thenReturn(app);
+        when(sysRoleMapper.selectOne(any())).thenReturn(adminRole());
+        when(sysUserMapper.insert(any(SysUserDO.class))).thenAnswer(call -> {
+            call.getArgument(0, SysUserDO.class).setId(71L);
+            return 1;
+        });
+        when(sysAccountMapper.insert(any(SysAccountDO.class))).thenAnswer(call -> {
+            call.getArgument(0, SysAccountDO.class).setId(61L);
+            return 1;
+        });
+        if (merchant) {
+            when(merchantRuntimeProfileCacheService.findRuntimeProfile("200045")).thenReturn(activeMerchantInfo());
+            when(sysMerchantUserMapper.selectOne(any())).thenReturn(merchantAccountUser());
+        }
+        var request = new AuthRegisterRequest();
+        request.setLoginAccount("fixture-new-account");
+        request.setRealName("Fixture");
+        request.setEmail("fixture@example.invalid");
+        request.setPassword(TEST_LOGIN_PASSWORD);
+        request.setRoleCode("FIXTURE_ROLE");
+        request.setMerchantId(merchant ? "200045" : null);
+
+        assertThat(systemAuthService.register(app.getAppCode(), request).getAccountId()).isEqualTo(61L);
+        verify(sysAccountMfaMapper).insert(argThat((SysAccountMfaDO mfa) ->
+                mfa.getAccountId().equals(61L) && mfa.getAppId().equals(app.getId())
+                && AuthConstants.MFA_POLICY_REQUIRED.equals(mfa.getMfaPolicy())
+                && AuthConstants.MFA_STATUS_PENDING_BIND.equals(mfa.getMfaStatus())));
     }
 
     /**
@@ -714,35 +751,75 @@ class SystemAuthServiceImplTest {
     }
 
     /**
-     * 商户账号 OTP 被停用后，登录应直接签发会话而不是继续返回 MFA_REQUIRED。
+     * 旧账号无配置、可选或豁免时，密码通过也不能建立会话或取得绑定材料。
      */
-    @Test
-    void merchantLoginShouldNotRequireMfaWhenAccountMfaDisabled() {
-        String password = "Merchant@123456";
-        SysAppDO app = merchantApp();
-        SysAccountDO account = merchantAccountWithPassword(password);
-        SysVerifyCodeDO verifyCode = validLoginCaptcha();
-        when(sysAppMapper.selectOne(any())).thenReturn(app);
-        when(merchantRuntimeProfileCacheService.findRuntimeProfile("200045")).thenReturn(activeMerchantInfo());
-        when(sysMerchantUserMapper.selectOne(any())).thenReturn(merchantAccountUser());
-        when(sysAccountMapper.selectById(eq(60L))).thenReturn(account);
-        when(sysAccountMapper.selectByIdForUpdate(60L)).thenReturn(account);
-        when(sysVerifyCodeMapper.selectByIdForUpdate(900L)).thenReturn(verifyCode);
-        when(sysUserMapper.selectById(eq(70L))).thenReturn(merchantUser());
-        when(sysAccountMfaMapper.selectByAccountForUpdate(2L, 60L)).thenReturn(disabledMerchantMfa());
-        when(sysAccountMfaMapper.selectOne(any())).thenReturn(disabledMerchantMfa());
-        when(sysAccountRoleMapper.selectList(any())).thenReturn(List.of());
-        when(sysMerchantUserRoleMapper.selectList(any())).thenReturn(List.of());
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void legacyMfaPoliciesRequireEnrollmentApproval(boolean merchant) throws Exception {
+        try (LoginDatabase database = loginDatabase(merchant)) {
+            var mfa = mfaFixture(merchant);
+            for (String policy : List.of("MISSING", AuthConstants.MFA_POLICY_OPTIONAL, AuthConstants.MFA_POLICY_EXEMPT)) {
+                if (!"MISSING".equals(policy)) {
+                    database.jdbc().update("DELETE FROM sys_account_mfa");
+                    mfa.setMfaPolicy(policy);
+                    mfa.setMfaStatus(AuthConstants.MFA_POLICY_EXEMPT.equals(policy)
+                            ? AuthConstants.MFA_STATUS_EXEMPT : AuthConstants.MFA_STATUS_NOT_ENABLED);
+                    mfa.setExemptUntil(LocalDateTime.now().plusDays(1));
+                    sysAccountMfaMapper.insert(mfa);
+                }
+                assertThatThrownBy(() -> database.service().login(database.appCode(), loginRequest(merchant), "127.0.0.1", "fixture"))
+                        .isInstanceOf(ServiceException.class).hasMessage("mfa enrollment approval is required")
+                        .extracting("code").isEqualTo(ApiResultEnum.FORBIDDEN.getCode());
+                assertThat(database.jdbc().queryForObject("SELECT used FROM sys_verify_code", Integer.class)).isEqualTo(1);
+                database.jdbc().update("UPDATE sys_verify_code SET used = 0, used_at = NULL");
+            }
+            assertThat(database.jdbc().queryForObject("SELECT COUNT(*) FROM sys_account_mfa_token", Integer.class)).isZero();
+            assertThat(database.jdbc().queryForObject("SELECT COUNT(*) FROM sys_login_session", Integer.class)).isZero();
+        }
+    }
 
-        AuthLoginResponse response = systemAuthService.login(AuthConstants.APP_MERCHANT,
-                merchantLoginRequest(password), "127.0.0.1", "merchant-browser");
+    /**
+     * 凭证版本切换后旧会话和 MFA 挑战均不能通过鉴权，完成验证的会话仍可使用和注销。
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void validatesSessionsOnlyAfterMfa(boolean merchant) throws Exception {
+        try (LoginDatabase database = loginDatabase(merchant)) {
+            var mfa = mfaFixture(merchant);
+            sysAccountMfaMapper.insert(mfa);
+            var legacy = activeSession(LocalDateTime.now());
+            String legacyToken = LoginTokenUtils.generateToken();
+            legacy.setAppId(mfa.getAppId());
+            legacy.setAccountId(mfa.getAccountId());
+            legacy.setUserId(mfa.getUserId());
+            legacy.setMerchantId(mfa.getMerchantId());
+            legacy.setTokenHash(LoginTokenUtils.hashToken(legacyToken));
+            sysLoginSessionMapper.insert(legacy);
 
-        assertThat(response.getLoginStatus()).isEqualTo(AuthConstants.LOGIN_STATUS_SUCCESS);
-        assertThat(response.getMfaRequired()).isFalse();
-        assertThat(response.getAccessToken()).isNotBlank();
-        assertThat(response.getMfaPolicy()).isEqualTo(AuthConstants.MFA_POLICY_OPTIONAL);
-        assertThat(response.getMfaStatus()).isEqualTo(AuthConstants.MFA_STATUS_NOT_ENABLED);
-        verify(sysLoginSessionMapper).insert(any(SysLoginSessionDO.class));
+            var login = database.service().login(database.appCode(), loginRequest(merchant), "127.0.0.1", "fixture");
+            assertThat(login.getMfaChallengeType()).isEqualTo(AuthConstants.MFA_CHALLENGE_VERIFY_REQUIRED);
+            assertThat(login.getAccessToken()).isNull();
+            for (String token : List.of(legacyToken, login.getLoginTicket())) {
+                assertThatThrownBy(() -> database.service().currentUser(database.appCode(), "Bearer " + token))
+                        .isInstanceOf(ServiceException.class).hasMessage("login token is invalid or expired");
+                assertThatThrownBy(() -> database.service().check(database.appCode(), "Bearer " + token, "GET", "/protected", null))
+                        .isInstanceOf(ServiceException.class).hasMessage("login token is invalid or expired");
+            }
+
+            var verify = new AuthMfaVerifyRequest();
+            verify.setLoginTicket(login.getLoginTicket());
+            verify.setTotpCode(fixtureTotp());
+            var result = database.service().mfaVerify(database.appCode(), verify, "127.0.0.1", "fixture");
+            String authorization = "Bearer " + result.getAccessToken();
+            assertThat(result.getAccessToken()).startsWith("mfa.v1.");
+            assertThat(database.service().currentUser(database.appCode(), authorization).getAccount().getAccountId())
+                    .isEqualTo(mfa.getAccountId());
+            assertThat(database.service().check(database.appCode(), authorization, "GET", "/protected", null).getAccountId())
+                    .isEqualTo(mfa.getAccountId());
+            database.service().logout(database.appCode(), authorization);
+            assertThatThrownBy(() -> database.service().currentUser(database.appCode(), authorization))
+                    .isInstanceOf(ServiceException.class).hasMessage("login token is invalid or expired");
+        }
     }
 
     /**
@@ -768,35 +845,58 @@ class SystemAuthServiceImplTest {
     }
 
     /**
-     * 进件期商户应允许使用受限门户账号登录，后续可见范围由菜单和接口权限继续收口。
+     * 进件期商户完成首次绑定后仍按原权限进入门户。
      */
     @Test
-    void onboardingMerchantShouldBeAllowedToLoginWithRestrictedPermissions() {
-        String password = "Merchant@123456";
-        MerchantRuntimeProfile merchant = activeMerchantInfo();
-        merchant.setMerchantStatus(2);
-        merchant.setActivationStatus("NOT_READY");
-        when(sysAppMapper.selectOne(any())).thenReturn(merchantApp());
-        when(merchantRuntimeProfileCacheService.findRuntimeProfile("200045")).thenReturn(merchant);
-        when(sysMerchantUserMapper.selectOne(any())).thenReturn(merchantAccountUser());
-        SysAccountDO account = merchantAccountWithPassword(password);
-        when(sysAccountMapper.selectById(eq(60L))).thenReturn(account);
-        when(sysAccountMapper.selectByIdForUpdate(60L)).thenReturn(account);
-        when(sysVerifyCodeMapper.selectByIdForUpdate(900L)).thenReturn(validLoginCaptcha());
-        when(sysUserMapper.selectById(eq(70L))).thenReturn(merchantUser());
-        when(sysAccountMfaMapper.selectByAccountForUpdate(2L, 60L)).thenReturn(disabledMerchantMfa());
-        when(sysAccountMfaMapper.selectOne(any())).thenReturn(disabledMerchantMfa());
-        when(sysAccountRoleMapper.selectList(any())).thenReturn(List.of());
-        when(sysMerchantUserRoleMapper.selectList(any())).thenReturn(List.of());
+    void onboardingMerchantShouldBindMfaAndRetainRestrictedPermissions() throws Exception {
+        try (LoginDatabase database = loginDatabase(true)) {
+            MerchantRuntimeProfile merchant = activeMerchantInfo();
+            merchant.setMerchantStatus(2);
+            merchant.setActivationStatus("NOT_READY");
+            when(merchantRuntimeProfileCacheService.findRuntimeProfile("200045")).thenReturn(merchant);
+            var pending = mfaFixture(true);
+            pending.setMfaStatus(AuthConstants.MFA_STATUS_PENDING_BIND);
+            pending.setPendingSecretCipher(pending.getSecretCipher());
+            pending.setSecretCipher(null);
+            sysAccountMfaMapper.insert(pending);
 
-        AuthLoginResponse response = systemAuthService.login(
-                AuthConstants.APP_MERCHANT,
-                merchantLoginRequest(password),
-                "127.0.0.1",
-                "merchant-browser");
+            var login = database.service().login(database.appCode(), loginRequest(true), "127.0.0.1", "fixture");
+            assertThat(login.getMfaChallengeType()).isEqualTo(AuthConstants.MFA_CHALLENGE_BIND_REQUIRED);
+            assertThat(login.getAccessToken()).isNull();
+            var request = new AuthMfaBindConfirmRequest();
+            request.setLoginTicket(login.getLoginTicket());
+            request.setTotpCode(fixtureTotp());
+            var response = database.service().mfaBindConfirm(database.appCode(), request, "127.0.0.1", "fixture");
 
-        assertThat(response.getLoginStatus()).isEqualTo(AuthConstants.LOGIN_STATUS_SUCCESS);
-        assertThat(response.getAccessToken()).isNotBlank();
+            assertThat(response.getLoginStatus()).isEqualTo(AuthConstants.LOGIN_STATUS_SUCCESS);
+            assertThat(response.getAccessToken()).startsWith("mfa.v1.");
+            assertThat(response.getPermissions()).isEmpty();
+        }
+    }
+
+    /**
+     * 已批准的重绑在锁定到期后继续使用原待绑定密钥。
+     */
+    @Test
+    void approvedResetRemainsAvailableAfterLockExpires() throws Exception {
+        try (LoginDatabase database = loginDatabase(false)) {
+            var resetting = mfaFixture(false);
+            resetting.setBindTime(LocalDateTime.now().minusDays(1));
+            resetting.setResetTime(LocalDateTime.now().minusHours(1));
+            resetting.setMfaStatus(AuthConstants.MFA_STATUS_LOCKED);
+            resetting.setLockedUntil(LocalDateTime.now().minusMinutes(1));
+            resetting.setPendingSecretCipher(resetting.getSecretCipher());
+            resetting.setSecretCipher(null);
+            sysAccountMfaMapper.insert(resetting);
+            var login = database.service().login(database.appCode(), loginRequest(false), "127.0.0.1", "fixture");
+            assertThat(login.getMfaChallengeType()).isEqualTo(AuthConstants.MFA_CHALLENGE_RESET_BIND_REQUIRED);
+            var request = new AuthMfaBindConfirmRequest();
+            request.setLoginTicket(login.getLoginTicket());
+            request.setTotpCode(fixtureTotp());
+            assertThat(database.service().mfaBindConfirm(database.appCode(), request, "127.0.0.1", "fixture").getAccessToken())
+                    .startsWith("mfa.v1.");
+            assertThat(database.jdbc().queryForObject("SELECT pending_secret_cipher FROM sys_account_mfa", String.class)).isNull();
+        }
     }
 
     /**
@@ -1041,14 +1141,18 @@ class SystemAuthServiceImplTest {
         return merchantUser;
     }
 
-    private SysAccountMfaDO disabledMerchantMfa() {
-        SysAccountMfaDO mfa = new SysAccountMfaDO();
-        mfa.setAppId(2L);
-        mfa.setAccountId(60L);
-        mfa.setMfaPolicy(AuthConstants.MFA_POLICY_OPTIONAL);
-        mfa.setMfaStatus(AuthConstants.MFA_STATUS_NOT_ENABLED);
-        mfa.setDeleted(AuthConstants.NOT_DELETED);
+    private SysAccountMfaDO mfaFixture(boolean merchant) {
+        var mfa = enabledAdminMfa(TEST_TOTP_SECRET);
+        mfa.setAppId(merchant ? 2L : 1L);
+        mfa.setAccountId(merchant ? 60L : 10L);
+        mfa.setUserId(merchant ? 70L : 20L);
+        mfa.setMerchantId(merchant ? "200045" : null);
         return mfa;
+    }
+
+    private String fixtureTotp() throws Exception {
+        return generateTotp("12345678901234567890".getBytes(StandardCharsets.US_ASCII),
+                Instant.now().getEpochSecond() / 30);
     }
 
     private SysAccountMfaDO enabledAdminMfa(String secret) {
