@@ -583,16 +583,23 @@ public class DataExportTaskService {
     }
 
     /**
+     * 准备文件响应头前校验下载权限，拒绝请求只返回普通业务错误。
+     *
+     * @param request 可信下载命令
+     * @return 可下载文件的安全摘要
+     */
+    @DS(DataSourceName.MASTER)
+    public TaskSummary prepareDownload(DownloadRequest request) {
+        return toSummary(requireDownloadable(request, LocalDateTime.now()));
+    }
+
+    /**
      * 校验文件归属和有效期后代理下载，输出前固化请求审计并在结束时记录结果。
      */
     @DS(DataSourceName.MASTER)
     public TaskSummary download(DownloadRequest request, OutputStream outputStream) {
-        DataExportTaskDO task = requiredOwned(request);
         LocalDateTime now = LocalDateTime.now();
-        if (!SUCCESS.equals(task.getStatus()) || !StringUtils.hasText(task.getObjectKey())
-                || task.getExpiresAt() == null || !task.getExpiresAt().isAfter(now)) {
-            throw new ServiceException(ApiResultEnum.BAD_REQUEST.getCode(), "export file is unavailable");
-        }
+        DataExportTaskDO task = requireDownloadable(request, now);
         String auditNo = appendRequestedAudit(task, request, now);
         try {
             requireStorage().copyTo(task.getObjectKey(), outputStream);
@@ -604,6 +611,19 @@ public class DataExportTaskService {
             operationalMetrics.recordEvent("download_failed");
             throw exception;
         }
+    }
+
+    /**
+     * 使用当前归属记录复核有效期和授权，确保拒绝发生在写审计及打开对象之前。
+     */
+    private DataExportTaskDO requireDownloadable(DownloadRequest request, LocalDateTime now) {
+        DataExportTaskDO task = requiredOwned(request);
+        PaymentLinkExportDownloadPolicy.requireAccess(task, request);
+        if (!SUCCESS.equals(task.getStatus()) || !StringUtils.hasText(task.getObjectKey())
+                || task.getExpiresAt() == null || !task.getExpiresAt().isAfter(now)) {
+            throw new ServiceException(ApiResultEnum.BAD_REQUEST.getCode(), "export file is unavailable");
+        }
+        return task;
     }
 
     /**

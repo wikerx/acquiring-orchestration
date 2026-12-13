@@ -257,7 +257,8 @@ public class AdminMerchantInfoController {
      */
     @PutMapping("/{merchantId}/response-key")
     @RequiresPermission("merchant:response-key:update")
-    @OperationLog(moduleName = "商户信息管理", businessType = OperationTypeConstants.UPDATE, operation = "更新商户响应公钥")
+    @OperationLog(moduleName = "商户信息管理", businessType = OperationTypeConstants.UPDATE,
+            operation = "更新商户响应公钥", recordRequest = false, recordResponse = false)
     public CommonResult<AdminMerchantInfoDTO> updateMerchantResponseKey(@PathVariable("merchantId") String merchantId,
                                                                         @Valid @RequestBody AdminMerchantResponseKeyRequest request) {
         return success(adminMerchantInfoApplicationService.updateMerchantResponseKey(merchantId, request));

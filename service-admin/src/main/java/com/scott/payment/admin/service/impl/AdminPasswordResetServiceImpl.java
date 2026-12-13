@@ -28,6 +28,7 @@ import com.scott.payment.component.db.auth.entity.SysLoginSessionDO;
 import com.scott.payment.component.db.auth.entity.SysPasswordResetRequestDO;
 import com.scott.payment.component.db.auth.mapper.SysAccountMapper;
 import com.scott.payment.component.db.auth.mapper.SysAccountMfaMapper;
+import com.scott.payment.component.db.auth.mapper.SysAccountMfaTokenMapper;
 import com.scott.payment.component.db.auth.mapper.SysAppMapper;
 import com.scott.payment.component.db.auth.mapper.SysLoginSessionMapper;
 import com.scott.payment.component.db.auth.mapper.SysPasswordResetRequestMapper;
@@ -207,6 +208,7 @@ public class AdminPasswordResetServiceImpl implements AdminPasswordResetService 
     private final SysAppMapper appMapper;
     private final SysAccountMapper accountMapper;
     private final SysAccountMfaMapper mfaMapper;
+    private final SysAccountMfaTokenMapper mfaTokenMapper;
     private final SysLoginSessionMapper sessionMapper;
     private final SysPasswordResetRequestMapper resetRequestMapper;
     private final AdminEmailService emailService;
@@ -221,6 +223,7 @@ public class AdminPasswordResetServiceImpl implements AdminPasswordResetService 
                                          SysAppMapper appMapper,
                                          SysAccountMapper accountMapper,
                                          SysAccountMfaMapper mfaMapper,
+                                         SysAccountMfaTokenMapper mfaTokenMapper,
                                          SysLoginSessionMapper sessionMapper,
                                          SysPasswordResetRequestMapper resetRequestMapper,
                                          AdminEmailService emailService,
@@ -231,6 +234,7 @@ public class AdminPasswordResetServiceImpl implements AdminPasswordResetService 
         this.appMapper = appMapper;
         this.accountMapper = accountMapper;
         this.mfaMapper = mfaMapper;
+        this.mfaTokenMapper = mfaTokenMapper;
         this.sessionMapper = sessionMapper;
         this.resetRequestMapper = resetRequestMapper;
         this.emailService = emailService;
@@ -493,6 +497,7 @@ public class AdminPasswordResetServiceImpl implements AdminPasswordResetService 
         account.setUpdatedBy(account.getId());
         accountMapper.updateById(account);
 
+        mfaTokenMapper.revokeLoginTickets(row.getAppId(), account.getId(), now);
         sessionMapper.logoutAllActive(row.getAppId(), account.getId(), now);
 
         row.setState(STATE_COMPLETED);

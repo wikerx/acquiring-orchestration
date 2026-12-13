@@ -388,7 +388,8 @@ public class AdminPlatformExportSourceApplicationService {
             MerchantIpWhitelistPageRequest request) {
         MerchantIpWhitelistQuery query = toMerchantIpWhitelistQuery(request);
         PageResult<MerchantIpWhitelistResponse> page =
-                merchantIpWhitelistApplicationService.pageWhitelists(query);
+                merchantIpWhitelistApplicationService.pageWhitelistsForExport(query,
+                        dataScope(request.isAllMerchants(), request.getMerchantIds()));
         MerchantIpWhitelistPageResponse response = new MerchantIpWhitelistPageResponse();
         response.setTotal(page.getTotal());
         response.setPageNo(page.getPageNo());
@@ -533,7 +534,7 @@ public class AdminPlatformExportSourceApplicationService {
         return target;
     }
 
-    /** 恢复商户 IP 白名单冻结条件，并强制执行可信商户范围。 */
+    /** 恢复商户 IP 白名单冻结的筛选和分页条件。 */
     private MerchantIpWhitelistQuery toMerchantIpWhitelistQuery(
             MerchantIpWhitelistPageRequest request) {
         var source = request.getQuery();
@@ -547,16 +548,6 @@ public class AdminPlatformExportSourceApplicationService {
         target.setSubmitSource(source.getSubmitSource());
         target.setPageNo(request.getPageNo());
         target.setPageSize(request.getPageSize());
-        if (!request.isAllMerchants()) {
-            if (request.getMerchantIds() == null || request.getMerchantIds().isEmpty()) {
-                target.setMerchantId("__NO_AUTHORIZED_MERCHANT__");
-            } else if (target.getMerchantId() == null && request.getMerchantIds().size() == 1) {
-                target.setMerchantId(request.getMerchantIds().iterator().next());
-            } else if (target.getMerchantId() == null
-                    || !request.getMerchantIds().contains(target.getMerchantId())) {
-                target.setMerchantId("__NO_AUTHORIZED_MERCHANT__");
-            }
-        }
         return target;
     }
 

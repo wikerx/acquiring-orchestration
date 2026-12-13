@@ -1155,6 +1155,91 @@ class DataExportTaskServiceTest {
     }
 
     /**
+     * 商户范围收回后拒绝旧文件，获授权的原冻结范围仍可下载并写审计。
+     */
+    @Test
+    void shouldRecheckFrozenAdminPaymentLinkScopeBeforeOpeningFile() {
+        Fixture fixture = fixture();
+        DataExportTaskDO task = downloadableTask();
+        task.setTaskType(DataExportTaskService.ADMIN_PAYMENT_LINK);
+        task.setQuerySnapshot("{}");
+        task.setDataScopeSnapshot("{\"allMerchants\":false,\"merchantIds\":[\"M1001\",\"M1002\"]}");
+        when(fixture.taskMapper.selectOwned(task.getTaskNo(), APP_ADMIN, 88L, null)).thenReturn(task);
+        DownloadRequest request = downloadRequest();
+        request.setPaymentLinkExportAllowed(true);
+        request.setPaymentLinkMerchantIds(Set.of("M1001"));
+
+        assertThatThrownBy(() -> fixture.service.prepareDownload(request)).isInstanceOf(ServiceException.class);
+        assertThatThrownBy(() -> fixture.service.download(request, new ByteArrayOutputStream()))
+                .isInstanceOf(ServiceException.class);
+        verify(fixture.auditMapper, never()).insert(any());
+        verify(fixture.storage, never()).copyTo(any(), any());
+
+        request.setPaymentLinkMerchantIds(Set.of("M1001", "M1002"));
+        when(fixture.auditMapper.insert(any())).thenReturn(1);
+        when(fixture.auditMapper.complete(any(), eq("SUCCESS"), isNull(), any())).thenReturn(1);
+        assertThat(fixture.service.prepareDownload(request).getTaskNo()).isEqualTo(task.getTaskNo());
+        fixture.service.download(request, new ByteArrayOutputStream());
+        verify(fixture.storage).copyTo(eq(task.getObjectKey()), any());
+    }
+
+    /**
+     * 全量账号生成的单商户文件按真实筛选覆盖授权，缺快照或旧调用无授权时拒绝。
+     */
+    @Test
+    void shouldAllowExistingSingleMerchantFilterAndRejectUnknownAuthorization() {
+        Fixture fixture = fixture();
+        DataExportTaskDO task = downloadableTask();
+        task.setTaskType(DataExportTaskService.ADMIN_PAYMENT_LINK);
+        task.setQuerySnapshot("{\"merchantId\":\"M1001\"}");
+        task.setDataScopeSnapshot("{\"allMerchants\":true,\"merchantIds\":[]}");
+        when(fixture.taskMapper.selectOwned(task.getTaskNo(), APP_ADMIN, 88L, null)).thenReturn(task);
+        DownloadRequest request = downloadRequest();
+        request.setPaymentLinkMerchantIds(Set.of("M1001"));
+
+        assertThatThrownBy(() -> fixture.service.prepareDownload(request)).isInstanceOf(ServiceException.class);
+        request.setPaymentLinkExportAllowed(true);
+        assertThat(fixture.service.prepareDownload(request).getTaskNo()).isEqualTo(task.getTaskNo());
+
+        task.setQuerySnapshot("{}");
+        assertThatThrownBy(() -> fixture.service.prepareDownload(request)).isInstanceOf(ServiceException.class);
+        request.setPaymentLinkAllMerchants(true);
+        assertThat(fixture.service.prepareDownload(request).getTaskNo()).isEqualTo(task.getTaskNo());
+
+        task.setDataScopeSnapshot(null);
+        assertThatThrownBy(() -> fixture.service.prepareDownload(request)).isInstanceOf(ServiceException.class);
+        task.setDataScopeSnapshot("not-a-snapshot");
+        assertThatThrownBy(() -> fixture.service.prepareDownload(request)).isInstanceOf(ServiceException.class);
+        verify(fixture.storage, never()).copyTo(any(), any());
+    }
+
+    /**
+     * 商户下载同时验证当前业务权限、认证商户与冻结范围的归属一致。
+     */
+    @Test
+    void shouldRecheckMerchantPaymentLinkScopeAndGrant() {
+        Fixture fixture = fixture();
+        DataExportTaskDO task = downloadableTask();
+        task.setTaskType(DataExportTaskService.MERCHANT_PAYMENT_LINK);
+        task.setCreatorAppCode(APP_MERCHANT);
+        task.setMerchantId("M1001");
+        task.setDataScopeSnapshot("{\"merchantId\":\"M1001\"}");
+        when(fixture.taskMapper.selectOwned(task.getTaskNo(), APP_MERCHANT, 88L, "M1001")).thenReturn(task);
+        DownloadRequest request = downloadRequest();
+        request.setCreatorAppCode(APP_MERCHANT);
+        request.setMerchantId("M1001");
+
+        assertThatThrownBy(() -> fixture.service.prepareDownload(request)).isInstanceOf(ServiceException.class);
+        request.setPaymentLinkExportAllowed(true);
+        assertThat(fixture.service.prepareDownload(request).getTaskNo()).isEqualTo(task.getTaskNo());
+        task.setDataScopeSnapshot("{\"merchantId\":\"M1002\"}");
+        assertThatThrownBy(() -> fixture.service.download(request, new ByteArrayOutputStream()))
+                .isInstanceOf(ServiceException.class);
+        verify(fixture.auditMapper, never()).insert(any());
+        verify(fixture.storage, never()).copyTo(any(), any());
+    }
+
+    /**
      * 文件完整写出后下载审计必须从 REQUESTED 条件更新为 SUCCESS。
      */
     @Test

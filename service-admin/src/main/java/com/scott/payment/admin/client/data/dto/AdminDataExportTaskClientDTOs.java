@@ -682,7 +682,7 @@ public final class AdminDataExportTaskClientDTOs {
     }
 
     /**
-     * 下载请求额外携带操作人和网络来源，仅用于 Data 安全审计。
+     * 下载请求携带审计信息，以及从当前会话解析的支付链接文件授权。
      */
     @Data
     @EqualsAndHashCode(callSuper = true)
@@ -690,6 +690,9 @@ public final class AdminDataExportTaskClientDTOs {
         private static final long serialVersionUID = 1L;
         private String clientIp;
         private String operatorName;
+        private boolean paymentLinkExportAllowed;
+        private boolean paymentLinkAllMerchants;
+        private Set<String> paymentLinkMerchantIds;
     }
 
     /** 支付链接导出冻结条件，不含分页和操作者数据范围。 */

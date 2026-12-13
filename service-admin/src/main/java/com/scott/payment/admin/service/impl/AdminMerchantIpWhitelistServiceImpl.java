@@ -11,6 +11,7 @@ import com.scott.payment.admin.dto.merchant.AdminMerchantIpWhitelistDTOs.Merchan
 import com.scott.payment.admin.dto.merchant.AdminMerchantIpWhitelistDTOs.MerchantIpWhitelistResponse;
 import com.scott.payment.admin.dto.merchant.AdminMerchantIpWhitelistDTOs.MerchantIpWhitelistUpdateRequest;
 import com.scott.payment.admin.dto.merchant.AdminMerchantIpWhitelistDTOs.MerchantIpWhitelistSubmissionRequest;
+import com.scott.payment.admin.service.AdminMerchantDataScope;
 import com.scott.payment.admin.service.AdminMerchantIpWhitelistService;
 import com.scott.payment.admin.service.MerchantAccessApprovalNotificationService;
 import com.scott.payment.admin.support.approval.MerchantAccessApprovalStatus;
@@ -95,13 +96,15 @@ public class AdminMerchantIpWhitelistServiceImpl implements AdminMerchantIpWhite
      * 分页查询商户 IP 白名单记录。
      *
      * @param query 查询条件
+     * @param scope 可信的商户数据范围
      * @return 分页结果
      */
     @Override
     @DS(DataSourceName.SLAVE)
-    public PageResult<MerchantIpWhitelistResponse> pageWhitelists(MerchantIpWhitelistQuery query) {
+    public PageResult<MerchantIpWhitelistResponse> pageWhitelists(
+            MerchantIpWhitelistQuery query, AdminMerchantDataScope scope) {
         MerchantIpWhitelistQuery condition = query == null ? new MerchantIpWhitelistQuery() : query;
-        List<MerchantIpWhitelistDO> matchedRecords = listMatchedWhitelists(condition);
+        List<MerchantIpWhitelistDO> matchedRecords = listMatchedWhitelists(condition, scope);
         if (matchedRecords.isEmpty()) {
             return PageResult.of(0, condition.safePageNo(), condition.safePageSize(), List.of());
         }
@@ -121,13 +124,15 @@ public class AdminMerchantIpWhitelistServiceImpl implements AdminMerchantIpWhite
      * 按查询条件查询商户维度聚合后的 IP 白名单记录，用于导出。
      *
      * @param query 查询条件
+     * @param scope 可信的商户数据范围
      * @return 商户维度白名单列表
      */
     @Override
     @DS(DataSourceName.SLAVE)
-    public List<MerchantIpWhitelistResponse> listWhitelists(MerchantIpWhitelistQuery query) {
+    public List<MerchantIpWhitelistResponse> listWhitelists(
+            MerchantIpWhitelistQuery query, AdminMerchantDataScope scope) {
         MerchantIpWhitelistQuery condition = query == null ? new MerchantIpWhitelistQuery() : query;
-        Map<String, List<MerchantIpWhitelistDO>> grouped = groupByMerchant(listMatchedWhitelists(condition));
+        Map<String, List<MerchantIpWhitelistDO>> grouped = groupByMerchant(listMatchedWhitelists(condition, scope));
         if (grouped.isEmpty()) {
             return List.of();
         }
@@ -141,14 +146,19 @@ public class AdminMerchantIpWhitelistServiceImpl implements AdminMerchantIpWhite
     /**
      * 查询满足商户、IP 类型、状态和 IP 内容条件的原始白名单记录。
      *
-     * <p>商户关键词明确筛选为空时返回空集合；未提供该筛选条件时使用
-     * {@code null} 表示不限制商户范围。</p>
+     * <p>商户关键词及明确商户筛选均在已授权商户范围内查询。</p>
      *
      * @param condition 已补齐默认值的白名单查询
+     * @param scope 可信的商户数据范围
      * @return 按更新时间和主键倒序的原始白名单记录
      */
-    private List<MerchantIpWhitelistDO> listMatchedWhitelists(MerchantIpWhitelistQuery condition) {
-        List<String> merchantIds = findMerchantIds(condition);
+    private List<MerchantIpWhitelistDO> listMatchedWhitelists(MerchantIpWhitelistQuery condition,
+                                                              AdminMerchantDataScope scope) {
+        String merchantId = normalizeMerchantId(condition.getMerchantId());
+        if (scope.empty() || (StringUtils.hasText(merchantId) && !allowsMerchant(scope, merchantId))) {
+            return List.of();
+        }
+        List<String> merchantIds = findMerchantIds(condition, scope);
         if (merchantIds != null && merchantIds.isEmpty()) {
             return List.of();
         }
@@ -156,7 +166,8 @@ public class AdminMerchantIpWhitelistServiceImpl implements AdminMerchantIpWhite
         String ipValue = trimToNull(condition.getIpValue());
         LambdaQueryWrapper<MerchantIpWhitelistDO> wrapper = Wrappers.<MerchantIpWhitelistDO>lambdaQuery()
                 .eq(MerchantIpWhitelistDO::getDeleted, NOT_DELETED)
-                .eq(StringUtils.hasText(condition.getMerchantId()), MerchantIpWhitelistDO::getMerchantId, normalizeMerchantId(condition.getMerchantId()))
+                .eq(StringUtils.hasText(merchantId), MerchantIpWhitelistDO::getMerchantId, merchantId)
+                .in(!scope.allMerchants(), MerchantIpWhitelistDO::getMerchantId, scope.merchantIds())
                 .in(merchantIds != null && !merchantIds.isEmpty(), MerchantIpWhitelistDO::getMerchantId, merchantIds)
                 .eq(StringUtils.hasText(ipType), MerchantIpWhitelistDO::getIpType, ipType)
                 .eq(condition.getStatus() != null, MerchantIpWhitelistDO::getStatus, normalizeStatus(condition.getStatus()))
@@ -173,12 +184,13 @@ public class AdminMerchantIpWhitelistServiceImpl implements AdminMerchantIpWhite
      * 查询单条 IP 白名单详情。
      *
      * @param id 白名单记录 ID
+     * @param scope 可信的商户数据范围
      * @return 白名单详情
      */
     @Override
     @DS(DataSourceName.SLAVE)
-    public MerchantIpWhitelistResponse getWhitelist(Long id) {
-        MerchantIpWhitelistDO row = requireWhitelist(id);
+    public MerchantIpWhitelistResponse getWhitelist(Long id, AdminMerchantDataScope scope) {
+        MerchantIpWhitelistDO row = requireWhitelist(id, scope);
         BaseMerchantInfoDO merchant = findMerchant(row.getMerchantId());
         return toResponse(row, merchant);
     }
@@ -187,15 +199,21 @@ public class AdminMerchantIpWhitelistServiceImpl implements AdminMerchantIpWhite
      * 批量新增同一商户的精确 IP 白名单记录。
      *
      * @param request 新增请求
+     * @param scope 可信的商户数据范围
      * @return 新增后的记录集合
      */
     @Override
     @Transactional(rollbackFor = Exception.class)
-    public List<MerchantIpWhitelistResponse> createWhitelists(MerchantIpWhitelistCreateRequest request) {
+    public List<MerchantIpWhitelistResponse> createWhitelists(
+            MerchantIpWhitelistCreateRequest request, AdminMerchantDataScope scope) {
         if (request == null) {
             throw badRequest("白名单请求不能为空");
         }
-        BaseMerchantInfoDO merchant = requireMerchant(request.getMerchantId());
+        String merchantId = normalizeMerchantId(request.getMerchantId());
+        if (StringUtils.hasText(merchantId) && !allowsMerchant(scope, merchantId)) {
+            throw new ServiceException(ApiResultEnum.FORBIDDEN);
+        }
+        BaseMerchantInfoDO merchant = requireMerchant(merchantId);
         List<NormalizedIp> normalizedIps = normalizeIpList(request.getIpValues());
         cacheInvalidationCoordinator.prepare();
         securityCacheInvalidationCoordinator.prepare(
@@ -223,15 +241,17 @@ public class AdminMerchantIpWhitelistServiceImpl implements AdminMerchantIpWhite
      *
      * @param id      白名单记录 ID
      * @param request 更新请求
+     * @param scope 可信的商户数据范围
      * @return 更新后的记录
      */
     @Override
     @Transactional(rollbackFor = Exception.class)
-    public MerchantIpWhitelistResponse updateWhitelist(Long id, MerchantIpWhitelistUpdateRequest request) {
+    public MerchantIpWhitelistResponse updateWhitelist(
+            Long id, MerchantIpWhitelistUpdateRequest request, AdminMerchantDataScope scope) {
         if (request == null) {
             throw badRequest("白名单请求不能为空");
         }
-        MerchantIpWhitelistDO existing = requireWhitelist(id);
+        MerchantIpWhitelistDO existing = requireWhitelist(id, scope);
         NormalizedIp ip = normalizeIp(request.getIpValue());
         cacheInvalidationCoordinator.prepare();
         securityCacheInvalidationCoordinator.prepare(
@@ -249,7 +269,7 @@ public class AdminMerchantIpWhitelistServiceImpl implements AdminMerchantIpWhite
         } catch (DuplicateKeyException ex) {
             throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(), "同一商户下 IP 白名单不能重复");
         }
-        return getWhitelist(id);
+        return getWhitelist(id, scope);
     }
 
     /**
@@ -257,12 +277,14 @@ public class AdminMerchantIpWhitelistServiceImpl implements AdminMerchantIpWhite
      *
      * @param id     白名单记录 ID
      * @param status 状态，1 启用，0 停用
+     * @param scope 可信的商户数据范围
      * @return 更新后的记录
      */
     @Override
     @Transactional(rollbackFor = Exception.class)
-    public MerchantIpWhitelistResponse updateWhitelistStatus(Long id, Integer status) {
-        MerchantIpWhitelistDO row = requireWhitelist(id);
+    public MerchantIpWhitelistResponse updateWhitelistStatus(
+            Long id, Integer status, AdminMerchantDataScope scope) {
+        MerchantIpWhitelistDO row = requireWhitelist(id, scope);
         requireApproved(row);
         cacheInvalidationCoordinator.prepare();
         securityCacheInvalidationCoordinator.prepare(
@@ -273,7 +295,7 @@ public class AdminMerchantIpWhitelistServiceImpl implements AdminMerchantIpWhite
         row.setUpdateBy(currentOperatorName());
         row.setGmtModified(LocalDateTime.now());
         whitelistMapper.updateById(row);
-        return getWhitelist(id);
+        return getWhitelist(id, scope);
     }
 
     /**
@@ -281,11 +303,13 @@ public class AdminMerchantIpWhitelistServiceImpl implements AdminMerchantIpWhite
      *
      * @param id      白名单记录 ID
      * @param request 审批请求
+     * @param scope 可信的商户数据范围
      * @return 审批后的记录
      */
     @Override
     @Transactional(rollbackFor = Exception.class)
-    public MerchantIpWhitelistResponse approveWhitelist(Long id, MerchantIpWhitelistApprovalRequest request) {
+    public MerchantIpWhitelistResponse approveWhitelist(
+            Long id, MerchantIpWhitelistApprovalRequest request, AdminMerchantDataScope scope) {
         if (request == null) {
             throw badRequest("审批请求不能为空");
         }
@@ -302,7 +326,7 @@ public class AdminMerchantIpWhitelistServiceImpl implements AdminMerchantIpWhite
         if (approvalStatus == MerchantAccessApprovalStatus.REJECTED && !StringUtils.hasText(approvalRemark)) {
             throw badRequest("审核拒绝时必须填写拒绝原因");
         }
-        MerchantIpWhitelistDO row = requireWhitelist(id);
+        MerchantIpWhitelistDO row = requireWhitelist(id, scope);
         if (row.getApprovalStatus() == null
                 || row.getApprovalStatus() != MerchantAccessApprovalStatus.PENDING.code()) {
             throw badRequest("仅待审核记录允许审批");
@@ -341,7 +365,7 @@ public class AdminMerchantIpWhitelistServiceImpl implements AdminMerchantIpWhite
                 approvalRemark,
                 reviewTime
         );
-        return getWhitelist(id);
+        return getWhitelist(id, scope);
     }
 
     /**
@@ -403,11 +427,12 @@ public class AdminMerchantIpWhitelistServiceImpl implements AdminMerchantIpWhite
      * 软删除单条 IP 白名单记录。
      *
      * @param id 白名单记录 ID
+     * @param scope 可信的商户数据范围
      */
     @Override
     @Transactional(rollbackFor = Exception.class)
-    public void deleteWhitelist(Long id) {
-        MerchantIpWhitelistDO row = requireWhitelist(id);
+    public void deleteWhitelist(Long id, AdminMerchantDataScope scope) {
+        MerchantIpWhitelistDO row = requireWhitelist(id, scope);
         cacheInvalidationCoordinator.prepare();
         securityCacheInvalidationCoordinator.prepare(
                 PaymentCacheNames.MERCHANT_OPENAPI_ACCESS,
@@ -423,15 +448,17 @@ public class AdminMerchantIpWhitelistServiceImpl implements AdminMerchantIpWhite
      * 按商户号、名称或简称关键词查询未删除商户号。
      *
      * @param query 白名单查询条件
-     * @return 匹配的商户号；未提供关键词时返回 {@code null} 表示不限制
+     * @param scope 可信的商户数据范围
+     * @return 匹配的商户号；未提供关键词时返回 {@code null}
      */
-    private List<String> findMerchantIds(MerchantIpWhitelistQuery query) {
+    private List<String> findMerchantIds(MerchantIpWhitelistQuery query, AdminMerchantDataScope scope) {
         if (!StringUtils.hasText(query.getMerchantKeyword())) {
             return null;
         }
         String keyword = query.getMerchantKeyword().trim();
         return merchantInfoMapper.selectList(Wrappers.<BaseMerchantInfoDO>lambdaQuery()
                         .eq(BaseMerchantInfoDO::getDeleted, 0)
+                        .in(!scope.allMerchants(), BaseMerchantInfoDO::getMerchantId, scope.merchantIds())
                         .and(wrapper -> wrapper.like(BaseMerchantInfoDO::getMerchantId, keyword)
                                 .or().like(BaseMerchantInfoDO::getMerchantName, keyword)
                                 .or().like(BaseMerchantInfoDO::getMerchantShortName, keyword)))
@@ -498,19 +525,26 @@ public class AdminMerchantIpWhitelistServiceImpl implements AdminMerchantIpWhite
     }
 
     /**
-     * 查询未删除的商户 IP 白名单记录，不存在时返回业务错误。
+     * 查询范围内未删除的白名单记录，范围外与不存在的记录使用同一错误。
      */
-    private MerchantIpWhitelistDO requireWhitelist(Long id) {
+    private MerchantIpWhitelistDO requireWhitelist(Long id, AdminMerchantDataScope scope) {
         if (id == null) {
             throw badRequest("白名单记录不存在");
         }
-        MerchantIpWhitelistDO row = whitelistMapper.selectOne(Wrappers.<MerchantIpWhitelistDO>lambdaQuery()
-                .eq(MerchantIpWhitelistDO::getDeleted, NOT_DELETED)
-                .eq(MerchantIpWhitelistDO::getId, id));
+        MerchantIpWhitelistDO row = scope.empty() ? null : whitelistMapper.selectOne(
+                Wrappers.<MerchantIpWhitelistDO>lambdaQuery()
+                        .eq(MerchantIpWhitelistDO::getDeleted, NOT_DELETED)
+                        .eq(MerchantIpWhitelistDO::getId, id)
+                        .in(!scope.allMerchants(), MerchantIpWhitelistDO::getMerchantId, scope.merchantIds()));
         if (row == null) {
             throw new ServiceException(ApiResultEnum.NOT_FOUND.getCode(), "白名单记录不存在");
         }
         return row;
+    }
+
+    /** 明确商户的操作必须命中当前授权集合。 */
+    private boolean allowsMerchant(AdminMerchantDataScope scope, String merchantId) {
+        return scope.allMerchants() || scope.merchantIds().contains(merchantId);
     }
 
     /**

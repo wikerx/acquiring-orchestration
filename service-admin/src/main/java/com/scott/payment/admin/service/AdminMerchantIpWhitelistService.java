@@ -19,60 +19,71 @@ public interface AdminMerchantIpWhitelistService {
      * 分页查询商户 IP 白名单记录。
      *
      * @param query 查询条件
+     * @param scope 可信的商户数据范围
      * @return 分页结果
      */
-    PageResult<MerchantIpWhitelistResponse> pageWhitelists(MerchantIpWhitelistQuery query);
+    PageResult<MerchantIpWhitelistResponse> pageWhitelists(
+            MerchantIpWhitelistQuery query, AdminMerchantDataScope scope);
 
     /**
      * 按查询条件查询商户维度聚合后的 IP 白名单记录，用于统一 Excel 导出。
      *
      * @param query 查询条件
+     * @param scope 可信的商户数据范围
      * @return 商户维度白名单列表
      */
-    List<MerchantIpWhitelistResponse> listWhitelists(MerchantIpWhitelistQuery query);
+    List<MerchantIpWhitelistResponse> listWhitelists(MerchantIpWhitelistQuery query, AdminMerchantDataScope scope);
 
     /**
      * 查询单条 IP 白名单详情。
      *
      * @param id 白名单记录 ID
+     * @param scope 可信的商户数据范围
      * @return 白名单详情
      */
-    MerchantIpWhitelistResponse getWhitelist(Long id);
+    MerchantIpWhitelistResponse getWhitelist(Long id, AdminMerchantDataScope scope);
 
     /**
      * 批量新增同一商户的精确 IP 白名单记录。
      *
      * @param request 新增请求
+     * @param scope 可信的商户数据范围
      * @return 新增后的记录集合
      */
-    List<MerchantIpWhitelistResponse> createWhitelists(MerchantIpWhitelistCreateRequest request);
+    List<MerchantIpWhitelistResponse> createWhitelists(
+            MerchantIpWhitelistCreateRequest request, AdminMerchantDataScope scope);
 
     /**
      * 更新单条精确 IP 白名单记录。
      *
      * @param id      白名单记录 ID
      * @param request 更新请求
+     * @param scope 可信的商户数据范围
      * @return 更新后的记录
      */
-    MerchantIpWhitelistResponse updateWhitelist(Long id, MerchantIpWhitelistUpdateRequest request);
+    MerchantIpWhitelistResponse updateWhitelist(
+            Long id, MerchantIpWhitelistUpdateRequest request, AdminMerchantDataScope scope);
 
     /**
      * 更新单条 IP 白名单记录状态。
      *
      * @param id     白名单记录 ID
      * @param status 状态，1 启用，0 停用
+     * @param scope 可信的商户数据范围
      * @return 更新后的记录
      */
-    MerchantIpWhitelistResponse updateWhitelistStatus(Long id, Integer status);
+    MerchantIpWhitelistResponse updateWhitelistStatus(Long id, Integer status, AdminMerchantDataScope scope);
 
     /**
      * 审批商户提交的 IP 白名单记录，只允许待审核记录执行一次终态审批。
      *
      * @param id      白名单记录 ID
      * @param request 审批结果、说明和审核通过后的交易状态
+     * @param scope 可信的商户数据范围
      * @return 审批后的记录
      */
-    MerchantIpWhitelistResponse approveWhitelist(Long id, MerchantIpWhitelistApprovalRequest request);
+    MerchantIpWhitelistResponse approveWhitelist(
+            Long id, MerchantIpWhitelistApprovalRequest request, AdminMerchantDataScope scope);
 
     /**
      * 查询指定商户自己的 IP 白名单记录，不跨商户聚合。
@@ -96,7 +107,8 @@ public interface AdminMerchantIpWhitelistService {
      * 软删除单条 IP 白名单记录。
      *
      * @param id 白名单记录 ID
+     * @param scope 可信的商户数据范围
      */
-    void deleteWhitelist(Long id);
+    void deleteWhitelist(Long id, AdminMerchantDataScope scope);
 
 }

@@ -158,6 +158,8 @@ public class AdminExportTaskApplicationService {
     private static final String SYSTEM_USER = "ADMIN_SYSTEM_USER";
     private static final String SYSTEM_CONFIG = "ADMIN_SYSTEM_CONFIG";
     private static final String MERCHANT_IP_WHITELIST = "ADMIN_MERCHANT_IP_WHITELIST";
+    private static final String PAYMENT_LINK = "ADMIN_PAYMENT_LINK";
+    private static final String PAYMENT_LINK_EXPORT_PERMISSION = "transaction:payment-link:export";
     private static final String RISK_CONFIG = "ADMIN_RISK_CONFIG";
     private static final String TRADE_BLACK_RECORD = "ADMIN_TRADE_BLACK_RECORD";
     private static final String DATASOURCE_SNAPSHOT = "ADMIN_DATASOURCE_SNAPSHOT";
@@ -687,11 +689,27 @@ public class AdminExportTaskApplicationService {
                          HttpServletRequest servletRequest,
                          HttpServletResponse servletResponse) {
         InternalAuthAccount account = currentAccount();
+        TaskRequest ownedTask = taskRequest(taskNo, null);
+        TaskSummary task = dataClient.detail(ownedTask);
+        if (task == null || !StringUtils.hasText(task.getTaskType())) {
+            throw new ServiceException(ApiResultEnum.NOT_FOUND);
+        }
         DownloadRequest command = new DownloadRequest();
-        command.setTaskNo(requireTaskNo(taskNo));
+        command.setTaskNo(ownedTask.getTaskNo());
         command.setCreatorAccountId(account.getAccountId());
         command.setOperatorName(operatorName(account));
         command.setClientIp(servletRequest == null ? null : servletRequest.getRemoteAddr());
+        if (PAYMENT_LINK.equals(task.getTaskType())) {
+            var permissions = account.getPermissions();
+            if (permissions == null || !(permissions.contains(PAYMENT_LINK_EXPORT_PERMISSION)
+                    || permissions.contains("*:*:*"))) {
+                throw new ServiceException(ApiResultEnum.FORBIDDEN);
+            }
+            AdminMerchantDataScope scope = dataScopeResolver.resolve(account);
+            command.setPaymentLinkExportAllowed(true);
+            command.setPaymentLinkAllMerchants(scope.allMerchants());
+            command.setPaymentLinkMerchantIds(scope.merchantIds());
+        }
         dataClient.download(command, servletResponse);
     }
 

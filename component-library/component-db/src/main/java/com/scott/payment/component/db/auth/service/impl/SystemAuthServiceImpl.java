@@ -68,6 +68,7 @@ import com.scott.payment.component.db.auth.support.TotpUtils;
 import com.scott.payment.component.db.constant.DataSourceName;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.AntPathMatcher;
 import org.springframework.util.StringUtils;
@@ -447,12 +448,15 @@ public class SystemAuthServiceImpl implements SystemAuthService {
      */
     @Override
     @DS(DataSourceName.MASTER)
-    @Transactional(rollbackFor = Exception.class)
+    @Transactional(rollbackFor = Exception.class, noRollbackFor = LoginVerificationRejectedException.class)
     public AuthLoginResponse login(String appCode, AuthLoginRequest request, String clientIp, String userAgent) {
         SysAppDO app = getEnabledApp(appCode);
         validateMerchantLogin(appCode, request.getMerchantId());
-        SysAccountDO account = findLoginAccount(app, request.getLoginAccount(), request.getMerchantId());
-        if (account == null || account.getStatus() == null || account.getStatus() != AuthConstants.ENABLED) {
+        SysAccountDO matched = findLoginAccount(app, request.getLoginAccount(), request.getMerchantId());
+        SysAccountDO account = matched == null ? null : sysAccountMapper.selectByIdForUpdate(matched.getId());
+        if (account == null || !Objects.equals(account.getAppId(), app.getId())
+                || !Objects.equals(account.getDeleted(), AuthConstants.NOT_DELETED)
+                || !Objects.equals(account.getStatus(), AuthConstants.ENABLED)) {
             recordLoginLog(app, account, request.getLoginAccount(), clientIp, userAgent, LOGIN_FAILED, "account disabled or not found");
             throw new ServiceException(ApiResultEnum.UNAUTHORIZED.getCode(), "account disabled or not found");
         }
@@ -473,12 +477,12 @@ public class SystemAuthServiceImpl implements SystemAuthService {
         if (!PasswordHashUtils.matches(request.getPassword(), account.getPasswordSalt(), account.getPasswordHash())) {
             increaseFailedLoginCount(account);
             recordLoginLog(app, account, request.getLoginAccount(), clientIp, userAgent, LOGIN_FAILED, "password mismatch");
-            throw new ServiceException(ApiResultEnum.UNAUTHORIZED.getCode(), "account or password is invalid");
+            throw new LoginVerificationRejectedException(ApiResultEnum.UNAUTHORIZED, "account or password is invalid");
         }
 
         SysUserDO user = getEnabledUser(account.getUserId());
         LocalDateTime now = LocalDateTime.now();
-        SysAccountMfaDO mfa = loadMfa(app.getId(), account.getId());
+        SysAccountMfaDO mfa = sysAccountMfaMapper.selectByAccountForUpdate(app.getId(), account.getId());
         String challengeType = resolveMfaChallenge(mfa, now);
         if (StringUtils.hasText(challengeType)) {
             if (AuthConstants.MFA_CHALLENGE_LOCKED.equals(challengeType)) {
@@ -510,8 +514,12 @@ public class SystemAuthServiceImpl implements SystemAuthService {
                 && !AuthConstants.MFA_CHALLENGE_RESET_BIND_REQUIRED.equals(context.ticket().getChallengeType())) {
             throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(), "mfa bind is not required");
         }
-        SysAccountMfaDO mfa = requireMfa(context.account());
+        SysAccountMfaDO mfa = context.mfa();
         LocalDateTime now = LocalDateTime.now();
+        if (isMfaTemporarilyLocked(mfa, now)) {
+            throw new ServiceException(ApiResultEnum.TOO_MANY_REQUESTS.getCode(), "mfa is temporarily locked");
+        }
+        requirePendingMfaBinding(mfa);
         SysAccountMfaDO preparedMfa = preparePendingMfaIfNecessary(app, context.account(), mfa, context.ticket().getChallengeType(), now);
         String secret = MfaSecretCrypto.decrypt(preparedMfa.getPendingSecretCipher());
 
@@ -539,7 +547,7 @@ public class SystemAuthServiceImpl implements SystemAuthService {
      */
     @Override
     @DS(DataSourceName.MASTER)
-    @Transactional(rollbackFor = Exception.class)
+    @Transactional(rollbackFor = Exception.class, noRollbackFor = LoginVerificationRejectedException.class)
     public AuthLoginResponse mfaBindConfirm(String appCode,
                                             AuthMfaBindConfirmRequest request,
                                             String clientIp,
@@ -550,13 +558,17 @@ public class SystemAuthServiceImpl implements SystemAuthService {
                 && !AuthConstants.MFA_CHALLENGE_RESET_BIND_REQUIRED.equals(context.ticket().getChallengeType())) {
             throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(), "mfa bind is not required");
         }
-        SysAccountMfaDO mfa = requireMfa(context.account());
+        SysAccountMfaDO mfa = context.mfa();
         SysUserDO user = getEnabledUser(context.account().getUserId());
         String beforePolicy = mfa.getMfaPolicy();
         String beforeStatus = mfa.getMfaStatus();
+        if (!isMfaTemporarilyLocked(mfa, LocalDateTime.now())) {
+            requirePendingMfaBinding(mfa);
+        }
         Long timeStep = verifyTotpOrRecordFailure(app, context.account(), mfa, mfa.getPendingSecretCipher(),
                 request.getTotpCode(), "BIND_CONFIRM", clientIp, userAgent);
         LocalDateTime now = LocalDateTime.now();
+        markMfaTicketUsed(context.ticket(), now);
         mfa.setSecretCipher(mfa.getPendingSecretCipher());
         mfa.setPendingSecretCipher(null);
         mfa.setMfaPolicy(AuthConstants.MFA_POLICY_REQUIRED);
@@ -568,8 +580,10 @@ public class SystemAuthServiceImpl implements SystemAuthService {
         mfa.setFailedVerifyCount(0);
         mfa.setLockedUntil(null);
         mfa.setUpdatedAt(now);
-        sysAccountMfaMapper.updateById(mfa);
-        markMfaTicketUsed(context.ticket(), now);
+        sysAccountMfaMapper.update(mfa, Wrappers.<SysAccountMfaDO>lambdaUpdate()
+                .eq(SysAccountMfaDO::getId, mfa.getId())
+                .set(SysAccountMfaDO::getPendingSecretCipher, null)
+                .set(SysAccountMfaDO::getLockedUntil, null));
         recordMfaLog(app, context.account(), mfa, "BIND_CONFIRM", MFA_RESULT_SUCCESS,
                 statusChangeReason(beforePolicy, beforeStatus, mfa), null, clientIp, userAgent);
         return issueLoginSession(app, user, context.account(), context.account().getLoginAccount(), clientIp, userAgent);
@@ -586,7 +600,7 @@ public class SystemAuthServiceImpl implements SystemAuthService {
      */
     @Override
     @DS(DataSourceName.MASTER)
-    @Transactional(rollbackFor = Exception.class)
+    @Transactional(rollbackFor = Exception.class, noRollbackFor = LoginVerificationRejectedException.class)
     public AuthLoginResponse mfaVerify(String appCode,
                                        AuthMfaVerifyRequest request,
                                        String clientIp,
@@ -596,21 +610,24 @@ public class SystemAuthServiceImpl implements SystemAuthService {
         if (!AuthConstants.MFA_CHALLENGE_VERIFY_REQUIRED.equals(context.ticket().getChallengeType())) {
             throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(), "mfa verify is not required");
         }
-        SysAccountMfaDO mfa = requireMfa(context.account());
-        if (!AuthConstants.MFA_STATUS_ENABLED.equals(mfa.getMfaStatus())) {
+        SysAccountMfaDO mfa = context.mfa();
+        if (!AuthConstants.MFA_STATUS_ENABLED.equals(mfa.getMfaStatus())
+                && !isMfaTemporarilyLocked(mfa, LocalDateTime.now())) {
             throw new ServiceException(ApiResultEnum.UNAUTHORIZED.getCode(), "mfa is not enabled");
         }
         SysUserDO user = getEnabledUser(context.account().getUserId());
         Long timeStep = verifyTotpOrRecordFailure(app, context.account(), mfa, mfa.getSecretCipher(),
                 request.getTotpCode(), "LOGIN_VERIFY", clientIp, userAgent);
         LocalDateTime now = LocalDateTime.now();
+        markMfaTicketUsed(context.ticket(), now);
         mfa.setLastVerifyTime(now);
         mfa.setLastSuccessTimeStep(timeStep);
         mfa.setFailedVerifyCount(0);
         mfa.setLockedUntil(null);
         mfa.setUpdatedAt(now);
-        sysAccountMfaMapper.updateById(mfa);
-        markMfaTicketUsed(context.ticket(), now);
+        sysAccountMfaMapper.update(mfa, Wrappers.<SysAccountMfaDO>lambdaUpdate()
+                .eq(SysAccountMfaDO::getId, mfa.getId())
+                .set(SysAccountMfaDO::getLockedUntil, null));
         recordMfaLog(app, context.account(), mfa, "LOGIN_VERIFY", MFA_RESULT_SUCCESS, null, null, clientIp, userAgent);
         return issueLoginSession(app, user, context.account(), context.account().getLoginAccount(), clientIp, userAgent);
     }
@@ -734,6 +751,7 @@ public class SystemAuthServiceImpl implements SystemAuthService {
         account.setUpdatedAt(now);
         account.setUpdatedBy(account.getId());
         sysAccountMapper.updateById(account);
+        sysAccountMfaTokenMapper.revokeLoginTickets(app.getId(), account.getId(), now);
         sysLoginSessionMapper.logoutAllActive(app.getId(), account.getId(), now);
     }
 
@@ -912,7 +930,8 @@ public class SystemAuthServiceImpl implements SystemAuthService {
      */
     @Override
     @DS(DataSourceName.MASTER)
-    @Transactional(rollbackFor = Exception.class)
+    @Transactional(propagation = Propagation.REQUIRES_NEW, rollbackFor = Exception.class,
+            noRollbackFor = LoginVerificationRejectedException.class)
     public void verifyLoginCaptcha(String appCode, String verifyCodeId, String verifyCodeText, String clientIp) {
         validateLoginVerifyCode(getEnabledApp(appCode), verifyCodeId, verifyCodeText, clientIp);
     }
@@ -930,7 +949,7 @@ public class SystemAuthServiceImpl implements SystemAuthService {
             throw new ServiceException(ApiResultEnum.UNAUTHORIZED.getCode(), "verify code is required");
         }
         Long verifyCodeRecordId = parseVerifyCodeId(verifyCodeId);
-        SysVerifyCodeDO verifyCode = sysVerifyCodeMapper.selectById(verifyCodeRecordId);
+        SysVerifyCodeDO verifyCode = sysVerifyCodeMapper.selectByIdForUpdate(verifyCodeRecordId);
         if (verifyCode == null
                 || !Objects.equals(verifyCode.getAppId(), app.getId())
                 || !VERIFY_SCENE_LOGIN.equals(verifyCode.getScene())
@@ -949,7 +968,7 @@ public class SystemAuthServiceImpl implements SystemAuthService {
         verifyCode.setVerifyCount(defaultInt(verifyCode.getVerifyCount()) + 1);
         if (!PasswordHashUtils.matches(verifyCodeText.trim().toLowerCase(), verifyCode.getCodeSalt(), verifyCode.getCodeHash())) {
             sysVerifyCodeMapper.updateById(verifyCode);
-            throw new ServiceException(ApiResultEnum.UNAUTHORIZED.getCode(), "verify code is invalid or expired");
+            throw new LoginVerificationRejectedException(ApiResultEnum.UNAUTHORIZED, "verify code is invalid or expired");
         }
         verifyCode.setUsed(AuthConstants.ENABLED);
         verifyCode.setUsedAt(LocalDateTime.now());
@@ -1582,7 +1601,7 @@ public class SystemAuthServiceImpl implements SystemAuthService {
      * @return MFA 配置
      */
     private SysAccountMfaDO requireMfa(SysAccountDO account) {
-        SysAccountMfaDO mfa = loadMfa(account.getAppId(), account.getId());
+        SysAccountMfaDO mfa = sysAccountMfaMapper.selectByAccountForUpdate(account.getAppId(), account.getId());
         if (mfa == null) {
             throw new ServiceException(ApiResultEnum.UNAUTHORIZED.getCode(), "mfa is not enabled");
         }
@@ -1613,7 +1632,7 @@ public class SystemAuthServiceImpl implements SystemAuthService {
             return AuthConstants.MFA_CHALLENGE_BIND_REQUIRED;
         }
         if (AuthConstants.MFA_STATUS_LOCKED.equals(mfa.getMfaStatus())) {
-            if (mfa.getLockedUntil() != null && mfa.getLockedUntil().isAfter(now)) {
+            if (isMfaTemporarilyLocked(mfa, now)) {
                 return AuthConstants.MFA_CHALLENGE_LOCKED;
             }
             recoverExpiredMfaLock(mfa, now);
@@ -1651,7 +1670,9 @@ public class SystemAuthServiceImpl implements SystemAuthService {
         mfa.setFailedVerifyCount(0);
         mfa.setLockedUntil(null);
         mfa.setUpdatedAt(now);
-        sysAccountMfaMapper.updateById(mfa);
+        sysAccountMfaMapper.update(mfa, Wrappers.<SysAccountMfaDO>lambdaUpdate()
+                .eq(SysAccountMfaDO::getId, mfa.getId())
+                .set(SysAccountMfaDO::getLockedUntil, null));
     }
 
     /**
@@ -1686,14 +1707,12 @@ public class SystemAuthServiceImpl implements SystemAuthService {
         target.setMfaType(AuthConstants.MFA_TYPE_TOTP);
         target.setIssuer(resolveMfaIssuer(app));
         target.setAccountLabel(resolveMfaAccountLabel(app, account));
-        target.setFailedVerifyCount(0);
-        target.setLastSuccessTimeStep(null);
-        target.setLockedUntil(null);
         target.setUpdatedAt(now);
         if (!StringUtils.hasText(target.getPendingSecretCipher())) {
             target.setPendingSecretCipher(MfaSecretCrypto.encrypt(TotpUtils.generateBase32Secret()));
         }
         if (insert) {
+            target.setFailedVerifyCount(0);
             target.setCreatedAt(now);
             target.setDeleted(AuthConstants.NOT_DELETED);
             sysAccountMfaMapper.insert(target);
@@ -1720,17 +1739,7 @@ public class SystemAuthServiceImpl implements SystemAuthService {
                                                 String clientIp,
                                                 String userAgent,
                                                 LocalDateTime now) {
-        sysAccountMfaTokenMapper.update(
-                Wrappers.<SysAccountMfaTokenDO>lambdaUpdate()
-                        .set(SysAccountMfaTokenDO::getUsed, AuthConstants.ENABLED)
-                        .set(SysAccountMfaTokenDO::getUsedAt, now)
-                        .set(SysAccountMfaTokenDO::getUpdatedAt, now)
-                        .eq(SysAccountMfaTokenDO::getAppId, app.getId())
-                        .eq(SysAccountMfaTokenDO::getAccountId, account.getId())
-                        .eq(SysAccountMfaTokenDO::getTokenType, MFA_TOKEN_TYPE_LOGIN)
-                        .eq(SysAccountMfaTokenDO::getUsed, AuthConstants.DISABLED)
-                        .eq(SysAccountMfaTokenDO::getDeleted, AuthConstants.NOT_DELETED)
-        );
+        sysAccountMfaTokenMapper.revokeLoginTickets(app.getId(), account.getId(), now);
         String rawTicket = LoginTokenUtils.generateToken();
         SysAccountMfaTokenDO token = new SysAccountMfaTokenDO();
         token.setAppId(app.getId());
@@ -1760,38 +1769,82 @@ public class SystemAuthServiceImpl implements SystemAuthService {
         if (!StringUtils.hasText(loginTicket)) {
             throw new ServiceException(ApiResultEnum.PARAM_MISSING.getCode(), "loginTicket is required");
         }
-        LocalDateTime now = LocalDateTime.now();
+        String tokenHash = LoginTokenUtils.hashToken(loginTicket);
         SysAccountMfaTokenDO ticket = sysAccountMfaTokenMapper.selectOne(
                 Wrappers.<SysAccountMfaTokenDO>lambdaQuery()
                         .eq(SysAccountMfaTokenDO::getAppId, app.getId())
                         .eq(SysAccountMfaTokenDO::getTokenType, MFA_TOKEN_TYPE_LOGIN)
-                        .eq(SysAccountMfaTokenDO::getTokenHash, LoginTokenUtils.hashToken(loginTicket))
+                        .eq(SysAccountMfaTokenDO::getTokenHash, tokenHash)
                         .eq(SysAccountMfaTokenDO::getUsed, AuthConstants.DISABLED)
                         .eq(SysAccountMfaTokenDO::getDeleted, AuthConstants.NOT_DELETED)
-                        .gt(SysAccountMfaTokenDO::getExpireAt, now)
+                        .gt(SysAccountMfaTokenDO::getExpireAt, LocalDateTime.now())
                         .last("LIMIT 1")
         );
         if (ticket == null) {
             throw new ServiceException(ApiResultEnum.UNAUTHORIZED.getCode(), "loginTicket is invalid or expired");
         }
-        SysAccountDO account = getEnabledAccount(ticket.getAccountId());
-        if (!Objects.equals(account.getAppId(), app.getId())) {
+        // 与首阶段登录和配置变更统一按账号、MFA 配置、票据的顺序加锁。
+        SysAccountDO account = getEnabledAccountForUpdate(app.getId(), ticket.getAccountId());
+        SysAccountMfaDO mfa = requireMfa(account);
+        SysAccountMfaTokenDO current = sysAccountMfaTokenMapper.selectOne(
+                Wrappers.<SysAccountMfaTokenDO>lambdaQuery()
+                        .eq(SysAccountMfaTokenDO::getId, ticket.getId())
+                        .eq(SysAccountMfaTokenDO::getAppId, app.getId())
+                        .eq(SysAccountMfaTokenDO::getAccountId, account.getId())
+                        .eq(SysAccountMfaTokenDO::getTokenType, MFA_TOKEN_TYPE_LOGIN)
+                        .eq(SysAccountMfaTokenDO::getTokenHash, tokenHash)
+                        .eq(SysAccountMfaTokenDO::getUsed, AuthConstants.DISABLED)
+                        .eq(SysAccountMfaTokenDO::getDeleted, AuthConstants.NOT_DELETED)
+                        .gt(SysAccountMfaTokenDO::getExpireAt, LocalDateTime.now())
+                        .last("LIMIT 1 FOR UPDATE"));
+        LocalDateTime passwordUpdatedAt = account.getPasswordUpdatedAt();
+        if (current == null || Objects.equals(account.getLocked(), AuthConstants.ENABLED)
+                || (passwordUpdatedAt != null && (current.getCreatedAt() == null
+                        || !current.getCreatedAt().isAfter(passwordUpdatedAt)))) {
             throw new ServiceException(ApiResultEnum.UNAUTHORIZED.getCode(), "loginTicket is invalid or expired");
         }
-        return new MfaTicketContext(ticket, account);
+        return new MfaTicketContext(current, account, mfa);
     }
 
     /**
-     * 标记 MFA 登录票据已使用。
+     * 仅当前有效票据可取得消费权；会话签发失败时与 MFA 验证状态一并回滚。
      *
      * @param ticket 票据实体
      * @param now    当前时间
      */
     private void markMfaTicketUsed(SysAccountMfaTokenDO ticket, LocalDateTime now) {
-        ticket.setUsed(AuthConstants.ENABLED);
-        ticket.setUsedAt(now);
-        ticket.setUpdatedAt(now);
-        sysAccountMfaTokenMapper.updateById(ticket);
+        int consumed = sysAccountMfaTokenMapper.update(null, Wrappers.<SysAccountMfaTokenDO>lambdaUpdate()
+                .set(SysAccountMfaTokenDO::getUsed, AuthConstants.ENABLED)
+                .set(SysAccountMfaTokenDO::getUsedAt, now)
+                .set(SysAccountMfaTokenDO::getUpdatedAt, now)
+                .eq(SysAccountMfaTokenDO::getId, ticket.getId())
+                .eq(SysAccountMfaTokenDO::getAppId, ticket.getAppId())
+                .eq(SysAccountMfaTokenDO::getAccountId, ticket.getAccountId())
+                .eq(SysAccountMfaTokenDO::getTokenType, MFA_TOKEN_TYPE_LOGIN)
+                .eq(SysAccountMfaTokenDO::getUsed, AuthConstants.DISABLED)
+                .eq(SysAccountMfaTokenDO::getDeleted, AuthConstants.NOT_DELETED)
+                .gt(SysAccountMfaTokenDO::getExpireAt, now));
+        if (consumed != 1) {
+            throw new ServiceException(ApiResultEnum.UNAUTHORIZED.getCode(), "loginTicket is invalid or expired");
+        }
+    }
+
+    /**
+     * 有效锁定期间使用已记录的截止时间，重新请求绑定信息不能清除锁定。
+     */
+    private boolean isMfaTemporarilyLocked(SysAccountMfaDO mfa, LocalDateTime now) {
+        return AuthConstants.MFA_STATUS_LOCKED.equals(mfa.getMfaStatus())
+                && mfa.getLockedUntil() != null && mfa.getLockedUntil().isAfter(now);
+    }
+
+    /**
+     * 绑定票据只能用于仍处于待绑定或待重绑状态的当前配置。
+     */
+    private void requirePendingMfaBinding(SysAccountMfaDO mfa) {
+        if (!AuthConstants.MFA_STATUS_PENDING_BIND.equals(mfa.getMfaStatus())
+                && !AuthConstants.MFA_STATUS_RESET_REQUIRED.equals(mfa.getMfaStatus())) {
+            throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(), "mfa bind is not required");
+        }
     }
 
     /**
@@ -1816,16 +1869,14 @@ public class SystemAuthServiceImpl implements SystemAuthService {
                                            String clientIp,
                                            String userAgent) {
         LocalDateTime now = LocalDateTime.now();
-        if (AuthConstants.MFA_STATUS_LOCKED.equals(mfa.getMfaStatus())
-                && mfa.getLockedUntil() != null
-                && mfa.getLockedUntil().isAfter(now)) {
+        if (isMfaTemporarilyLocked(mfa, now)) {
             recordMfaLog(app, account, mfa, actionType, MFA_RESULT_FAILED, "mfa locked", null, clientIp, userAgent);
-            throw new ServiceException(ApiResultEnum.TOO_MANY_REQUESTS.getCode(), "mfa is temporarily locked");
+            throw new LoginVerificationRejectedException(ApiResultEnum.TOO_MANY_REQUESTS, "mfa is temporarily locked");
         }
         Long timeStep = TotpUtils.verify(MfaSecretCrypto.decrypt(secretCipher), code, Instant.now(), MFA_TOTP_PERIOD_SECONDS, MFA_TOTP_WINDOW);
         if (timeStep == null || (mfa.getLastSuccessTimeStep() != null && timeStep <= mfa.getLastSuccessTimeStep())) {
             increaseMfaFailedCount(app, account, mfa, actionType, clientIp, userAgent, now);
-            throw new ServiceException(ApiResultEnum.UNAUTHORIZED.getCode(), "mfa code is invalid");
+            throw new LoginVerificationRejectedException(ApiResultEnum.UNAUTHORIZED, "mfa code is invalid");
         }
         return timeStep;
     }
@@ -2042,8 +2093,9 @@ public class SystemAuthServiceImpl implements SystemAuthService {
      *
      * @param ticket 有效票据记录
      * @param account 票据绑定账号
+     * @param mfa 已锁定的当前 MFA 配置
      */
-    private record MfaTicketContext(SysAccountMfaTokenDO ticket, SysAccountDO account) {
+    private record MfaTicketContext(SysAccountMfaTokenDO ticket, SysAccountDO account, SysAccountMfaDO mfa) {
     }
 
     /**
@@ -2924,6 +2976,18 @@ public class SystemAuthServiceImpl implements SystemAuthService {
      */
     private int defaultInt(Integer value) {
         return value == null ? 0 : value;
+    }
+
+    /**
+     * 只用于认证已拒绝且必须提交尝试次数或审计的结果；其他异常仍回滚。
+     */
+    private static final class LoginVerificationRejectedException extends ServiceException {
+        /**
+         * 保留原认证错误码及安全提示。
+         */
+        private LoginVerificationRejectedException(ApiResultEnum result, String message) {
+            super(result.getCode(), message);
+        }
     }
 
     /**

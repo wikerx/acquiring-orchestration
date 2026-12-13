@@ -4,10 +4,15 @@ import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
 import com.scott.payment.admin.application.risk.cache.RiskRuleCacheInvalidationCoordinator;
 import com.scott.payment.admin.dto.merchant.AdminMerchantIpWhitelistDTOs.MerchantIpWhitelistApprovalRequest;
+import com.scott.payment.admin.dto.merchant.AdminMerchantIpWhitelistDTOs.MerchantIpWhitelistCreateRequest;
+import com.scott.payment.admin.dto.merchant.AdminMerchantIpWhitelistDTOs.MerchantIpWhitelistUpdateRequest;
+import com.scott.payment.admin.service.AdminMerchantDataScope;
 import com.scott.payment.admin.service.MerchantAccessApprovalNotificationService;
 import com.scott.payment.admin.support.approval.MerchantAccessApprovalStatus;
 import com.scott.payment.component.core.auth.InternalAuthAccount;
 import com.scott.payment.component.core.auth.InternalAuthContextHolder;
+import com.scott.payment.component.core.enums.ApiResultEnum;
+import com.scott.payment.component.core.exception.ServiceException;
 import com.scott.payment.component.db.auth.entity.BaseMerchantInfoDO;
 import com.scott.payment.component.db.auth.entity.MerchantIpWhitelistDO;
 import com.scott.payment.component.db.auth.mapper.BaseMerchantInfoMapper;
@@ -19,6 +24,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.time.LocalDateTime;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -28,6 +34,7 @@ import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /**
@@ -73,7 +80,7 @@ class AdminMerchantIpWhitelistServiceImplTests {
         MerchantIpWhitelistApprovalRequest request = new MerchantIpWhitelistApprovalRequest();
         request.setApprovalStatus(1);
 
-        var response = service.approveWhitelist(21L, request);
+        var response = service.approveWhitelist(21L, request, AdminMerchantDataScope.limited(Set.of("M1001")));
 
         assertThat(response.getApprovalStatus()).isEqualTo(1);
         assertThat(response.getStatus()).isEqualTo(1);
@@ -101,10 +108,41 @@ class AdminMerchantIpWhitelistServiceImplTests {
         MerchantIpWhitelistApprovalRequest request = new MerchantIpWhitelistApprovalRequest();
         request.setApprovalStatus(2);
 
-        assertThatThrownBy(() -> service.approveWhitelist(21L, request))
+        assertThatThrownBy(() -> service.approveWhitelist(21L, request, AdminMerchantDataScope.all()))
                 .isInstanceOf(com.scott.payment.component.core.exception.ServiceException.class)
                 .hasMessageContaining("拒绝原因");
         verify(whitelistMapper, never()).update(any(), any());
+    }
+
+    @Test
+    void emptyScopeStopsReadsAndWritesBeforeAccessingMerchantsOrCache() {
+        var whitelistMapper = mock(MerchantIpWhitelistMapper.class);
+        var merchants = mock(BaseMerchantInfoMapper.class);
+        var riskCache = mock(RiskRuleCacheInvalidationCoordinator.class);
+        var securityCache = mock(ManagedCacheInvalidationCoordinator.class);
+        var notifications = mock(MerchantAccessApprovalNotificationService.class);
+        var service = new AdminMerchantIpWhitelistServiceImpl(whitelistMapper, merchants, riskCache, securityCache, notifications);
+        var scope = AdminMerchantDataScope.limited(Set.of());
+        var create = new MerchantIpWhitelistCreateRequest();
+        create.setMerchantId("M1001");
+        var approval = new MerchantIpWhitelistApprovalRequest();
+        approval.setApprovalStatus(1);
+
+        assertThat(service.pageWhitelists(null, scope).getTotal()).isZero();
+        assertThat(service.listWhitelists(null, scope)).isEmpty();
+        assertDenied(() -> service.getWhitelist(21L, scope), ApiResultEnum.NOT_FOUND);
+        assertDenied(() -> service.createWhitelists(create, scope), ApiResultEnum.FORBIDDEN);
+        assertDenied(() -> service.updateWhitelist(21L, new MerchantIpWhitelistUpdateRequest(), scope), ApiResultEnum.NOT_FOUND);
+        assertDenied(() -> service.updateWhitelistStatus(21L, 1, scope), ApiResultEnum.NOT_FOUND);
+        assertDenied(() -> service.approveWhitelist(21L, approval, scope), ApiResultEnum.NOT_FOUND);
+        assertDenied(() -> service.deleteWhitelist(21L, scope), ApiResultEnum.NOT_FOUND);
+
+        verifyNoInteractions(whitelistMapper, merchants, riskCache, securityCache, notifications);
+    }
+
+    private void assertDenied(Runnable operation, ApiResultEnum result) {
+        assertThatThrownBy(operation::run).isInstanceOfSatisfying(ServiceException.class,
+                exception -> assertThat(exception.getCode()).isEqualTo(result.getCode()));
     }
 
     private MerchantIpWhitelistDO whitelist(int approvalStatus, int status) {

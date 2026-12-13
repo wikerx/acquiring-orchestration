@@ -3,6 +3,7 @@ package com.scott.payment.admin.service.impl;
 import com.baomidou.dynamic.datasource.annotation.DS;
 import com.scott.payment.admin.application.risk.AdminRiskManagementApplicationService;
 import com.scott.payment.admin.dto.merchant.AdminMerchantIpWhitelistDTOs.MerchantIpWhitelistQuery;
+import com.scott.payment.admin.service.AdminMerchantDataScope;
 import com.scott.payment.component.db.constant.DataSourceName;
 import org.junit.jupiter.api.Test;
 
@@ -23,11 +24,11 @@ class AdminMerchantAccessDataSourceContractTests {
     @Test
     void shouldRouteManagementQueriesToSlave() throws NoSuchMethodException {
         assertDataSource(AdminMerchantIpWhitelistServiceImpl.class.getMethod(
-                "pageWhitelists", MerchantIpWhitelistQuery.class), DataSourceName.SLAVE);
+                "pageWhitelists", MerchantIpWhitelistQuery.class, AdminMerchantDataScope.class), DataSourceName.SLAVE);
         assertDataSource(AdminMerchantIpWhitelistServiceImpl.class.getMethod(
-                "listWhitelists", MerchantIpWhitelistQuery.class), DataSourceName.SLAVE);
+                "listWhitelists", MerchantIpWhitelistQuery.class, AdminMerchantDataScope.class), DataSourceName.SLAVE);
         assertDataSource(AdminMerchantIpWhitelistServiceImpl.class.getMethod(
-                "getWhitelist", Long.class), DataSourceName.SLAVE);
+                "getWhitelist", Long.class, AdminMerchantDataScope.class), DataSourceName.SLAVE);
     }
 
     /**

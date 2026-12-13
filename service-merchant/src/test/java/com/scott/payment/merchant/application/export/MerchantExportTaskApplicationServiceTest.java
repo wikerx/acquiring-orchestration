@@ -41,6 +41,35 @@ class MerchantExportTaskApplicationServiceTest {
     }
 
     /**
+     * 通用下载权限不足以下载支付链接旧文件，恢复原业务权限后仍使用可信商户号。
+     */
+    @Test
+    void shouldRecheckPaymentLinkGrantForHistoricalDownload() {
+        var client = mock(MerchantDataExportTaskClient.class);
+        var service = new MerchantExportTaskApplicationService(
+                client, mock(MerchantFinanceService.class), mock(MerchantSettlementQueryService.class));
+        var account = account("M1001", 88L);
+        account.setPermissions(java.util.List.of("merchant:operations:export-task:download"));
+        InternalAuthContextHolder.set(account);
+        var task = new TaskSummary();
+        task.setTaskType("MERCHANT_PAYMENT_LINK");
+        when(client.detail(any())).thenReturn(task);
+
+        assertThatThrownBy(() -> service.download("EXP-LINK", null, null)).isInstanceOf(ServiceException.class);
+        verify(client, never()).download(any(), any());
+
+        account.setPermissions(java.util.List.of("merchant:transaction:payment-link:export"));
+        service.download("EXP-LINK", null, null);
+
+        var command = ArgumentCaptor.forClass(
+                com.scott.payment.merchant.client.data.dto.MerchantDataExportTaskClientDTOs.DownloadRequest.class);
+        verify(client).download(command.capture(), org.mockito.ArgumentMatchers.isNull());
+        assertThat(command.getValue().isPaymentLinkExportAllowed()).isTrue();
+        assertThat(command.getValue().getMerchantId()).isEqualTo("M1001");
+        assertThat(command.getValue().getCreatorAccountId()).isEqualTo(88L);
+    }
+
+    /**
      * 交易导出必须覆盖浏览器查询中的商户号，并把当前账号身份冻结到 Data 命令。
      */
     @Test

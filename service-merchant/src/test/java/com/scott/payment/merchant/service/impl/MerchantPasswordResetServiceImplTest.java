@@ -7,6 +7,7 @@ import com.scott.payment.component.db.auth.entity.SysMerchantUserDO;
 import com.scott.payment.component.db.auth.entity.SysPasswordResetRequestDO;
 import com.scott.payment.component.db.auth.mapper.SysAccountMapper;
 import com.scott.payment.component.db.auth.mapper.SysAccountMfaMapper;
+import com.scott.payment.component.db.auth.mapper.SysAccountMfaTokenMapper;
 import com.scott.payment.component.db.auth.mapper.SysAppMapper;
 import com.scott.payment.component.db.auth.mapper.SysLoginSessionMapper;
 import com.scott.payment.component.db.auth.mapper.SysMerchantUserMapper;
@@ -57,6 +58,7 @@ class MerchantPasswordResetServiceImplTest {
     private final SysMerchantUserMapper merchantUserMapper = mock(SysMerchantUserMapper.class);
     private final SysAccountMapper accountMapper = mock(SysAccountMapper.class);
     private final SysAccountMfaMapper mfaMapper = mock(SysAccountMfaMapper.class);
+    private final SysAccountMfaTokenMapper mfaTokenMapper = mock(SysAccountMfaTokenMapper.class);
     private final SysLoginSessionMapper sessionMapper = mock(SysLoginSessionMapper.class);
     private final SysPasswordResetRequestMapper resetRequestMapper = mock(SysPasswordResetRequestMapper.class);
     private final MerchantTemplateEmailService emailService = mock(MerchantTemplateEmailService.class);
@@ -68,7 +70,7 @@ class MerchantPasswordResetServiceImplTest {
 
     @BeforeEach
     void setUp() {
-        reset(systemAuthService, appMapper, merchantUserMapper, accountMapper, mfaMapper,
+        reset(systemAuthService, appMapper, merchantUserMapper, accountMapper, mfaMapper, mfaTokenMapper,
                 sessionMapper, resetRequestMapper, emailService, rateLimiter,
                 passwordHistoryService, configService);
         service = new MerchantPasswordResetServiceImpl(
@@ -77,6 +79,7 @@ class MerchantPasswordResetServiceImplTest {
                 merchantUserMapper,
                 accountMapper,
                 mfaMapper,
+                mfaTokenMapper,
                 sessionMapper,
                 resetRequestMapper,
                 emailService,
@@ -248,6 +251,7 @@ class MerchantPasswordResetServiceImplTest {
         assertThat(row.getResetTokenHash()).isNull();
         verify(passwordHistoryService).assertNotRecentlyUsed(account, "SecurePass1!");
         verify(passwordHistoryService).recordCurrentPassword(any(SysAccountDO.class), any(LocalDateTime.class));
+        verify(mfaTokenMapper).revokeLoginTickets(2L, 101L, row.getCompletedAt());
         verify(sessionMapper).logoutAllActive(2L, 101L, row.getCompletedAt());
 
         assertThatThrownBy(() -> service.confirm(request, "127.0.0.1"))

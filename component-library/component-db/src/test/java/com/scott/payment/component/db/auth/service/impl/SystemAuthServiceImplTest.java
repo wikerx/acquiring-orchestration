@@ -2,6 +2,7 @@ package com.scott.payment.component.db.auth.service.impl;
 
 import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
+import com.baomidou.mybatisplus.extension.spring.MybatisSqlSessionFactoryBean;
 import com.scott.payment.component.core.auth.LoginTokenUtils;
 import com.scott.payment.component.core.auth.PasswordHashUtils;
 import com.scott.payment.component.core.enums.ApiResultEnum;
@@ -9,6 +10,8 @@ import com.scott.payment.component.core.exception.ServiceException;
 import com.scott.payment.component.db.auth.constant.AuthConstants;
 import com.scott.payment.component.db.auth.dto.AuthLoginRequest;
 import com.scott.payment.component.db.auth.dto.AuthLoginResponse;
+import com.scott.payment.component.db.auth.dto.AuthMfaBindConfirmRequest;
+import com.scott.payment.component.db.auth.dto.AuthMfaVerifyRequest;
 import com.scott.payment.component.db.auth.dto.AuthPasswordChangeRequest;
 import com.scott.payment.component.db.auth.dto.AuthProfileUpdateRequest;
 import com.scott.payment.component.db.auth.dto.AuthVerifyCodeSendRequest;
@@ -53,13 +56,24 @@ import com.scott.payment.component.db.auth.mapper.SysVerifyCodeMapper;
 import com.scott.payment.component.db.auth.model.MerchantRuntimeProfile;
 import com.scott.payment.component.db.auth.service.MerchantRuntimeProfileCacheService;
 import com.scott.payment.component.db.auth.service.AccountPasswordHistoryService;
+import com.scott.payment.component.db.auth.service.SystemAuthService;
 import com.scott.payment.component.db.auth.support.MfaSecretCrypto;
 import org.apache.ibatis.builder.MapperBuilderAssistant;
+import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mybatis.spring.SqlSessionTemplate;
+import org.springframework.aop.framework.ProxyFactory;
 import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.core.io.ClassPathResource;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
+import org.springframework.transaction.annotation.AnnotationTransactionAttributeSource;
+import org.springframework.transaction.interceptor.TransactionInterceptor;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
@@ -69,6 +83,10 @@ import java.time.Instant;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Locale;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -88,6 +106,8 @@ import static org.mockito.Mockito.when;
 class SystemAuthServiceImplTest {
 
     private static final String RAW_TOKEN = "token-for-test";
+    private static final String TEST_LOGIN_PASSWORD = "Fixture@123456";
+    private static final String TEST_TOTP_SECRET = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
 
     private SysAppMapper sysAppMapper;
     private SysUserMapper sysUserMapper;
@@ -106,6 +126,8 @@ class SystemAuthServiceImplTest {
      * 系统账号 MFA Mapper，用于验证停用后的商户账号登录不再触发 OTP。
      */
     private SysAccountMfaMapper sysAccountMfaMapper;
+    private SysAccountMfaTokenMapper sysAccountMfaTokenMapper;
+    private SysAccountMfaLogMapper sysAccountMfaLogMapper;
     /**
      * 商户用户 Mapper，用于商户端登录账号解析。
      */
@@ -163,14 +185,21 @@ class SystemAuthServiceImplTest {
         sysLoginSessionMapper = mock(SysLoginSessionMapper.class);
         sysVerifyCodeMapper = mock(SysVerifyCodeMapper.class);
         sysAccountMfaMapper = mock(SysAccountMfaMapper.class);
-        SysAccountMfaTokenMapper sysAccountMfaTokenMapper = mock(SysAccountMfaTokenMapper.class);
-        SysAccountMfaLogMapper sysAccountMfaLogMapper = mock(SysAccountMfaLogMapper.class);
+        sysAccountMfaTokenMapper = mock(SysAccountMfaTokenMapper.class);
+        sysAccountMfaLogMapper = mock(SysAccountMfaLogMapper.class);
         baseMerchantInfoMapper = mock(BaseMerchantInfoMapper.class);
         merchantRuntimeProfileCacheService = mock(MerchantRuntimeProfileCacheService.class);
         applicationEventPublisher = mock(ApplicationEventPublisher.class);
         accountPasswordHistoryService = mock(AccountPasswordHistoryService.class);
 
-        systemAuthService = new SystemAuthServiceImpl(
+        systemAuthService = createService();
+    }
+
+    /**
+     * 复用认证业务入口，持久化测试只替换实际参与认证事务的 Mapper。
+     */
+    private SystemAuthServiceImpl createService() {
+        return new SystemAuthServiceImpl(
                 sysAppMapper,
                 sysUserMapper,
                 sysAccountMapper,
@@ -193,6 +222,293 @@ class SystemAuthServiceImplTest {
                 applicationEventPublisher,
                 accountPasswordHistoryService
         );
+    }
+
+    /**
+     * 两套应用的错误验证码应累计，正确验证码在密码错误后也已经消费。
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void rejectedLoginCommitsCaptchaAttemptsAndPasswordFailure(boolean merchant) throws Exception {
+        try (LoginDatabase database = loginDatabase(merchant)) {
+            AuthLoginRequest request = loginRequest(merchant);
+            request.setVerifyCode("wrong-captcha");
+            assertThatThrownBy(() -> database.service().login(database.appCode(), request, "127.0.0.1", "fixture"))
+                    .isInstanceOf(ServiceException.class).hasMessage("verify code is invalid or expired");
+            assertThat(database.jdbc().queryForObject("SELECT verify_count FROM sys_verify_code", Integer.class)).isEqualTo(1);
+            assertThat(database.jdbc().queryForObject("SELECT used FROM sys_verify_code", Integer.class)).isZero();
+
+            request.setVerifyCode("abcde");
+            request.setPassword("Wrong@123456");
+            assertThatThrownBy(() -> database.service().login(database.appCode(), request, "127.0.0.1", "fixture"))
+                    .isInstanceOf(ServiceException.class).hasMessage("account or password is invalid");
+            assertThat(database.jdbc().queryForObject("SELECT used FROM sys_verify_code", Integer.class)).isEqualTo(1);
+            assertThat(database.jdbc().queryForObject("SELECT failed_login_count FROM sys_account", Integer.class)).isEqualTo(1);
+            assertThat(database.jdbc().queryForObject("SELECT COUNT(*) FROM sys_login_session", Integer.class)).isZero();
+        }
+    }
+
+    /**
+     * 找回密码流程后续事务回滚时，独立验证码事务仍会提交消费结果。
+     */
+    @Test
+    void captchaConsumptionSurvivesEnclosingResetTransactionRollback() throws Exception {
+        try (LoginDatabase database = loginDatabase(false)) {
+            assertThatThrownBy(() -> database.transaction().execute(status -> {
+                database.service().verifyLoginCaptcha(database.appCode(), "900", "abcde", "127.0.0.1");
+                throw new IllegalStateException("reset aborted after captcha");
+            })).isInstanceOf(IllegalStateException.class);
+            assertThat(database.jdbc().queryForObject("SELECT used FROM sys_verify_code", Integer.class)).isEqualTo(1);
+        }
+    }
+
+    /**
+     * 反复读取绑定信息不能清零错误次数，锁定必须与失败审计一起提交。
+     */
+    @Test
+    void bindingFailureCommitsLockAndCannotBeClearedByReadingBindInfo() throws Exception {
+        try (LoginDatabase database = loginDatabase(false)) {
+            SysAccountMfaDO pending = enabledAdminMfa(TEST_TOTP_SECRET);
+            pending.setMfaStatus(AuthConstants.MFA_STATUS_PENDING_BIND);
+            pending.setPendingSecretCipher(pending.getSecretCipher());
+            pending.setSecretCipher(null);
+            pending.setUserId(20L);
+            sysAccountMfaMapper.insert(pending);
+            var login = database.service().login(database.appCode(), loginRequest(false), "127.0.0.1", "fixture");
+            var request = new AuthMfaBindConfirmRequest();
+            request.setLoginTicket(login.getLoginTicket());
+            request.setTotpCode("not-a-code");
+            for (int attempt = 1; attempt <= 5; attempt++) {
+                database.service().mfaBindInfo(database.appCode(), login.getLoginTicket());
+                assertThatThrownBy(() -> database.service().mfaBindConfirm(database.appCode(), request, "127.0.0.1", "fixture"))
+                        .isInstanceOf(ServiceException.class).hasMessage("mfa code is invalid");
+                assertThat(database.jdbc().queryForObject("SELECT failed_verify_count FROM sys_account_mfa", Integer.class))
+                        .isEqualTo(attempt);
+            }
+            assertThatThrownBy(() -> database.service().mfaBindInfo(database.appCode(), login.getLoginTicket()))
+                    .isInstanceOf(ServiceException.class).hasMessage("mfa is temporarily locked");
+            assertThat(database.jdbc().queryForObject("SELECT mfa_status FROM sys_account_mfa", String.class)).isEqualTo("LOCKED");
+            assertThat(database.jdbc().queryForObject("SELECT locked_until FROM sys_account_mfa", LocalDateTime.class))
+                    .isAfter(LocalDateTime.now());
+            assertThat(database.jdbc().queryForObject("SELECT COUNT(*) FROM sys_account_mfa_log WHERE result='FAILED'", Integer.class))
+                    .isEqualTo(5);
+            assertThat(database.jdbc().queryForObject("SELECT COUNT(*) FROM sys_login_session", Integer.class)).isZero();
+        }
+    }
+
+    /**
+     * 已绑定账号的验证失败和锁定也要落库；锁定期间正确验证码仍被拒绝。
+     */
+    @Test
+    void verificationFailuresCommitAndLockEvenWhenNextCodeIsCorrect() throws Exception {
+        try (LoginDatabase database = loginDatabase(false)) {
+            AuthMfaVerifyRequest request = issueVerifyChallenge(database);
+            String correctCode = request.getTotpCode();
+            request.setTotpCode("not-a-code");
+            for (int attempt = 0; attempt < 5; attempt++) {
+                assertThatThrownBy(() -> database.service().mfaVerify(database.appCode(), request, "127.0.0.1", "fixture"))
+                        .isInstanceOf(ServiceException.class).hasMessage("mfa code is invalid");
+            }
+            request.setTotpCode(correctCode);
+            assertThatThrownBy(() -> database.service().mfaVerify(database.appCode(), request, "127.0.0.1", "fixture"))
+                    .isInstanceOf(ServiceException.class).hasMessage("mfa is temporarily locked");
+            assertThat(database.jdbc().queryForObject("SELECT failed_verify_count FROM sys_account_mfa", Integer.class))
+                    .isEqualTo(5);
+            assertThat(database.jdbc().queryForObject("SELECT COUNT(*) FROM sys_account_mfa_log WHERE result='FAILED'", Integer.class))
+                    .isEqualTo(6);
+            assertThat(database.jdbc().queryForObject("SELECT COUNT(*) FROM sys_login_session", Integer.class)).isZero();
+        }
+    }
+
+    /**
+     * 绑定成功后清理待绑定密钥并消费票据，重复确认不能再创建会话。
+     */
+    @Test
+    void bindingCommitsSessionAndClearsPendingSecretOnlyOnce() throws Exception {
+        try (LoginDatabase database = loginDatabase(false)) {
+            var pending = enabledAdminMfa(TEST_TOTP_SECRET);
+            pending.setMfaStatus(AuthConstants.MFA_STATUS_PENDING_BIND);
+            pending.setPendingSecretCipher(pending.getSecretCipher());
+            pending.setSecretCipher(null);
+            pending.setUserId(20L);
+            sysAccountMfaMapper.insert(pending);
+            var login = database.service().login(database.appCode(), loginRequest(false), "127.0.0.1", "fixture");
+            var request = new AuthMfaBindConfirmRequest();
+            request.setLoginTicket(login.getLoginTicket());
+            request.setTotpCode(generateTotp("12345678901234567890".getBytes(StandardCharsets.US_ASCII),
+                    Instant.now().getEpochSecond() / 30));
+
+            assertThat(database.service().mfaBindConfirm(database.appCode(), request, "127.0.0.1", "fixture").getLoginStatus())
+                    .isEqualTo(AuthConstants.LOGIN_STATUS_SUCCESS);
+            assertThatThrownBy(() -> database.service().mfaBindConfirm(database.appCode(), request, "127.0.0.1", "fixture"))
+                    .isInstanceOf(ServiceException.class).hasMessage("loginTicket is invalid or expired");
+            assertThat(database.jdbc().queryForObject("SELECT pending_secret_cipher FROM sys_account_mfa", String.class)).isNull();
+            assertThat(database.jdbc().queryForObject("SELECT COUNT(*) FROM sys_login_session", Integer.class)).isEqualTo(1);
+        }
+    }
+
+    /**
+     * 两个独立事务同时提交同一正确挑战，数据库中只保留一个成功会话。
+     */
+    @Test
+    void concurrentMfaVerificationCommitsOnlyOneSession() throws Exception {
+        try (LoginDatabase database = loginDatabase(false)) {
+            AuthMfaVerifyRequest request = issueVerifyChallenge(database);
+            CountDownLatch start = new CountDownLatch(1);
+            var executor = Executors.newFixedThreadPool(2);
+            try {
+                var first = executor.submit(() -> verifyAfterStart(database, request, start));
+                var second = executor.submit(() -> verifyAfterStart(database, request, start));
+                start.countDown();
+                assertThat(List.of(first.get(8, TimeUnit.SECONDS), second.get(8, TimeUnit.SECONDS)))
+                        .containsExactlyInAnyOrder(true, false);
+            } finally {
+                executor.shutdownNow();
+            }
+            assertThat(database.jdbc().queryForObject("SELECT COUNT(*) FROM sys_login_session", Integer.class)).isEqualTo(1);
+            assertThat(database.jdbc().queryForObject("SELECT used FROM sys_account_mfa_token", Integer.class)).isEqualTo(1);
+            assertThat(database.jdbc().queryForObject("SELECT failed_verify_count FROM sys_account_mfa", Integer.class)).isZero();
+        }
+    }
+
+    /**
+     * 改密时间推进后，已经通过首阶段验证的旧票据同样失效。
+     */
+    @Test
+    void oldMfaChallengeCannotIssueSessionAfterPasswordChange() throws Exception {
+        try (LoginDatabase database = loginDatabase(false)) {
+            AuthMfaVerifyRequest request = issueVerifyChallenge(database);
+            database.jdbc().update("UPDATE sys_account SET password_updated_at = ?", LocalDateTime.now().plusSeconds(1));
+            assertThatThrownBy(() -> database.service().mfaVerify(database.appCode(), request, "127.0.0.1", "fixture"))
+                    .isInstanceOf(ServiceException.class).hasMessage("loginTicket is invalid or expired");
+            assertThat(database.jdbc().queryForObject("SELECT COUNT(*) FROM sys_login_session", Integer.class)).isZero();
+        }
+    }
+
+    /**
+     * 正式改密提交时注销现有会话，并在同一事务消费待验证的登录票据。
+     */
+    @Test
+    void passwordChangeCommitsSessionAndChallengeRevocationTogether() throws Exception {
+        try (LoginDatabase database = loginDatabase(false)) {
+            AuthMfaVerifyRequest request = issueVerifyChallenge(database);
+            sysLoginSessionMapper.insert(activeSession(LocalDateTime.now()));
+
+            database.service().changeCurrentPassword(database.appCode(), "Bearer " + RAW_TOKEN,
+                    passwordChangeRequest(TEST_LOGIN_PASSWORD, "NewFixture@123456"));
+
+            assertThat(database.jdbc().queryForObject("SELECT used FROM sys_account_mfa_token", Integer.class)).isEqualTo(1);
+            assertThat(database.jdbc().queryForObject("SELECT logout FROM sys_login_session", Integer.class)).isEqualTo(1);
+            assertThatThrownBy(() -> database.service().mfaVerify(database.appCode(), request, "127.0.0.1", "fixture"))
+                    .isInstanceOf(ServiceException.class).hasMessage("loginTicket is invalid or expired");
+        }
+    }
+
+    /**
+     * 用正式 Mapper 和 Spring 事务代理验证提交结果，应用和角色目录使用固定测试身份。
+     */
+    private LoginDatabase loginDatabase(boolean merchant) throws Exception {
+        JdbcDataSource source = new JdbcDataSource();
+        source.setURL("jdbc:h2:mem:" + UUID.randomUUID() + ";MODE=MySQL;DB_CLOSE_DELAY=-1");
+        new ResourceDatabasePopulator(new ClassPathResource("auth/login-transaction-schema.sql")).execute(source);
+        var factory = new MybatisSqlSessionFactoryBean();
+        factory.setDataSource(source);
+        var configuration = new MybatisConfiguration();
+        configuration.setMapUnderscoreToCamelCase(true);
+        for (Class<?> mapper : List.of(SysAccountMapper.class, SysVerifyCodeMapper.class, SysAccountMfaMapper.class,
+                SysAccountMfaTokenMapper.class, SysAccountMfaLogMapper.class, SysLoginSessionMapper.class)) {
+            configuration.addMapper(mapper);
+        }
+        factory.setConfiguration(configuration);
+        var session = new SqlSessionTemplate(factory.getObject());
+        sysAccountMapper = session.getMapper(SysAccountMapper.class);
+        sysVerifyCodeMapper = session.getMapper(SysVerifyCodeMapper.class);
+        sysAccountMfaMapper = session.getMapper(SysAccountMfaMapper.class);
+        sysAccountMfaTokenMapper = session.getMapper(SysAccountMfaTokenMapper.class);
+        sysAccountMfaLogMapper = session.getMapper(SysAccountMfaLogMapper.class);
+        sysLoginSessionMapper = session.getMapper(SysLoginSessionMapper.class);
+
+        var account = merchant ? merchantAccountWithPassword(TEST_LOGIN_PASSWORD) : adminAccountWithPassword(TEST_LOGIN_PASSWORD);
+        account.setEmail("fixture@example.invalid");
+        sysAccountMapper.insert(account);
+        var captcha = validLoginCaptcha();
+        captcha.setAppId(account.getAppId());
+        sysVerifyCodeMapper.insert(captcha);
+        var app = merchant ? merchantApp() : adminApp();
+        when(sysAppMapper.selectOne(any())).thenReturn(app);
+        when(sysUserMapper.selectById(account.getUserId())).thenReturn(merchant ? merchantUser() : adminUser());
+        if (merchant) {
+            when(merchantRuntimeProfileCacheService.findRuntimeProfile("200045")).thenReturn(activeMerchantInfo());
+            when(sysMerchantUserMapper.selectOne(any())).thenReturn(merchantAccountUser());
+        }
+
+        var manager = new DataSourceTransactionManager(source);
+        var advice = new TransactionInterceptor();
+        advice.setTransactionManager(manager);
+        advice.setTransactionAttributeSource(new AnnotationTransactionAttributeSource());
+        var proxy = new ProxyFactory(createService());
+        proxy.addAdvice(advice);
+        return new LoginDatabase((SystemAuthService) proxy.getProxy(), new JdbcTemplate(source),
+                new TransactionTemplate(manager), app.getAppCode());
+    }
+
+    /**
+     * 生成测试应用的正常登录请求。
+     */
+    private AuthLoginRequest loginRequest(boolean merchant) {
+        if (merchant) {
+            return merchantLoginRequest(TEST_LOGIN_PASSWORD);
+        }
+        var request = new AuthLoginRequest();
+        request.setLoginAccount("admin");
+        request.setPassword(TEST_LOGIN_PASSWORD);
+        request.setVerifyCodeId("900");
+        request.setVerifyCode("abcde");
+        return request;
+    }
+
+    /**
+     * 通过正常登录入口签发测试挑战，并使用专用测试密钥计算当期验证码。
+     */
+    private AuthMfaVerifyRequest issueVerifyChallenge(LoginDatabase database) throws Exception {
+        var mfa = enabledAdminMfa(TEST_TOTP_SECRET);
+        mfa.setUserId(20L);
+        sysAccountMfaMapper.insert(mfa);
+        var login = database.service().login(database.appCode(), loginRequest(false), "127.0.0.1", "fixture");
+        var request = new AuthMfaVerifyRequest();
+        request.setLoginTicket(login.getLoginTicket());
+        request.setTotpCode(generateTotp("12345678901234567890".getBytes(StandardCharsets.US_ASCII),
+                Instant.now().getEpochSecond() / 30));
+        return request;
+    }
+
+    /**
+     * 将正常完成与票据已消费区分，其他数据库异常直接使并发用例失败。
+     */
+    private boolean verifyAfterStart(LoginDatabase database, AuthMfaVerifyRequest request, CountDownLatch start)
+            throws InterruptedException {
+        assertThat(start.await(3, TimeUnit.SECONDS)).isTrue();
+        try {
+            database.service().mfaVerify(database.appCode(), request, "127.0.0.1", "fixture");
+            return true;
+        } catch (ServiceException rejected) {
+            assertThat(rejected).hasMessage("loginTicket is invalid or expired");
+            return false;
+        }
+    }
+
+    /**
+     * 独立内存数据库仅存放合成账号及其认证状态。
+     */
+    private record LoginDatabase(SystemAuthService service, JdbcTemplate jdbc,
+                                 TransactionTemplate transaction, String appCode) implements AutoCloseable {
+        /**
+         * 释放当前用例独占的内存数据库。
+         */
+        @Override
+        public void close() {
+            jdbc.execute("SHUTDOWN");
+        }
     }
 
     /**
@@ -368,6 +684,7 @@ class SystemAuthServiceImplTest {
         verify(sysAccountMapper).updateById(account);
         verify(accountPasswordHistoryService).assertNotRecentlyUsed(account, "NewAdmin@123456");
         verify(accountPasswordHistoryService).recordCurrentPassword(eq(account), any(LocalDateTime.class));
+        verify(sysAccountMfaTokenMapper).revokeLoginTickets(1L, 10L, account.getPasswordUpdatedAt());
     }
 
     /**
@@ -409,8 +726,10 @@ class SystemAuthServiceImplTest {
         when(merchantRuntimeProfileCacheService.findRuntimeProfile("200045")).thenReturn(activeMerchantInfo());
         when(sysMerchantUserMapper.selectOne(any())).thenReturn(merchantAccountUser());
         when(sysAccountMapper.selectById(eq(60L))).thenReturn(account);
-        when(sysVerifyCodeMapper.selectById(eq(900L))).thenReturn(verifyCode);
+        when(sysAccountMapper.selectByIdForUpdate(60L)).thenReturn(account);
+        when(sysVerifyCodeMapper.selectByIdForUpdate(900L)).thenReturn(verifyCode);
         when(sysUserMapper.selectById(eq(70L))).thenReturn(merchantUser());
+        when(sysAccountMfaMapper.selectByAccountForUpdate(2L, 60L)).thenReturn(disabledMerchantMfa());
         when(sysAccountMfaMapper.selectOne(any())).thenReturn(disabledMerchantMfa());
         when(sysAccountRoleMapper.selectList(any())).thenReturn(List.of());
         when(sysMerchantUserRoleMapper.selectList(any())).thenReturn(List.of());
@@ -460,9 +779,12 @@ class SystemAuthServiceImplTest {
         when(sysAppMapper.selectOne(any())).thenReturn(merchantApp());
         when(merchantRuntimeProfileCacheService.findRuntimeProfile("200045")).thenReturn(merchant);
         when(sysMerchantUserMapper.selectOne(any())).thenReturn(merchantAccountUser());
-        when(sysAccountMapper.selectById(eq(60L))).thenReturn(merchantAccountWithPassword(password));
-        when(sysVerifyCodeMapper.selectById(eq(900L))).thenReturn(validLoginCaptcha());
+        SysAccountDO account = merchantAccountWithPassword(password);
+        when(sysAccountMapper.selectById(eq(60L))).thenReturn(account);
+        when(sysAccountMapper.selectByIdForUpdate(60L)).thenReturn(account);
+        when(sysVerifyCodeMapper.selectByIdForUpdate(900L)).thenReturn(validLoginCaptcha());
         when(sysUserMapper.selectById(eq(70L))).thenReturn(merchantUser());
+        when(sysAccountMfaMapper.selectByAccountForUpdate(2L, 60L)).thenReturn(disabledMerchantMfa());
         when(sysAccountMfaMapper.selectOne(any())).thenReturn(disabledMerchantMfa());
         when(sysAccountRoleMapper.selectList(any())).thenReturn(List.of());
         when(sysMerchantUserRoleMapper.selectList(any())).thenReturn(List.of());
@@ -597,7 +919,8 @@ class SystemAuthServiceImplTest {
         when(merchantRuntimeProfileCacheService.findRuntimeProfile("200045")).thenReturn(activeMerchantInfo());
         when(sysMerchantUserMapper.selectOne(any())).thenReturn(merchantAccountUser());
         when(sysAccountMapper.selectById(eq(60L))).thenReturn(account);
-        when(sysVerifyCodeMapper.selectById(eq(900L))).thenReturn(validLoginCaptcha());
+        when(sysAccountMapper.selectByIdForUpdate(60L)).thenReturn(account);
+        when(sysVerifyCodeMapper.selectByIdForUpdate(900L)).thenReturn(validLoginCaptcha());
 
         assertThatThrownBy(() -> systemAuthService.login(
                 AuthConstants.APP_MERCHANT,

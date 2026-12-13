@@ -978,7 +978,7 @@ public final class ExportTaskInternalDTOs {
     }
 
     /**
-     * 下载命令，客户端 IP 仅写入安全审计，不参与对象键生成。
+     * 下载命令，支付链接授权由经签名的来源应用从当前会话生成。
      */
     @Data
     @EqualsAndHashCode(callSuper = true)
@@ -988,6 +988,9 @@ public final class ExportTaskInternalDTOs {
         private String clientIp;
         @Size(max = 128)
         private String operatorName;
+        private boolean paymentLinkExportAllowed;
+        private boolean paymentLinkAllMerchants;
+        private Set<String> paymentLinkMerchantIds;
     }
 
     /**

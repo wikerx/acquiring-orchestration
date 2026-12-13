@@ -27,6 +27,13 @@ public final class SensitiveDataMaskUtils {
     private static final int MAX_JSON_MASK_DEPTH = 8;
 
     /**
+     * 凭据载荷无法解析时整段遮蔽，避免截断字符串和转义字符绕过逐字段替换。
+     */
+    private static final Pattern CREDENTIAL_FIELD_NAME_PATTERN = Pattern.compile(
+            "(?:smtpPassword|privateKeyPkcs8Base64|loginTicket|otpauthUri)\\s*(?:\"\\s*:|=)",
+            Pattern.CASE_INSENSITIVE);
+
+    /**
      * 密钥类字段统一替换为固定星号，禁止日志中出现任何明文片段。
      */
     private static final Pattern SECRET_FIELD_PATTERN = Pattern.compile(
@@ -150,6 +157,9 @@ public final class SensitiveDataMaskUtils {
      * 对非 JSON 文本保留原正则脱敏能力，兼容 form-urlencoded 和日志片段。
      */
     private static String maskFlatText(String value) {
+        if (CREDENTIAL_FIELD_NAME_PATTERN.matcher(value).find()) {
+            return MASK_FAILED_PLACEHOLDER;
+        }
         String masked = SECRET_FIELD_PATTERN.matcher(value).replaceAll("$1***$3");
         masked = maskCardNo(masked);
         masked = REFERENCE_LOOKUP_FIELD_PATTERN.matcher(masked).replaceAll("$1***$3");
@@ -195,6 +205,8 @@ public final class SensitiveDataMaskUtils {
                             maskJsonValue(nested, depth + 1);
                             array.set(index, JSON.toJSONString(nested));
                         }
+                    } else if (CREDENTIAL_FIELD_NAME_PATTERN.matcher(text).find()) {
+                        array.set(index, MASK_FAILED_PLACEHOLDER);
                     }
                 } else if (isStructuredJson(element) && depth + 1 >= MAX_JSON_MASK_DEPTH) {
                     array.set(index, "***");
@@ -234,7 +246,7 @@ public final class SensitiveDataMaskUtils {
             maskJsonValue(nested, depth + 1);
             return JSON.toJSONString(nested);
         }
-        return value;
+        return CREDENTIAL_FIELD_NAME_PATTERN.matcher(value).find() ? MASK_FAILED_PLACEHOLDER : value;
     }
 
     /**
@@ -279,6 +291,7 @@ public final class SensitiveDataMaskUtils {
                     "opaquetoken", "tokenhash", "threedsreturntoken", "threedsreturntokenhash",
                     "apitoken", "authenticationtoken", "apikey", "secret", "apisecret", "secretkey",
                     "privatekey", "publickey", "merchantkey", "merchantsecret", "encryptedkey",
+                    "smtppassword", "privatekeypkcs8base64", "loginticket", "otpauthuri",
                     "ciphertext", "nonce", "iv" -> true;
             default -> false;
         };

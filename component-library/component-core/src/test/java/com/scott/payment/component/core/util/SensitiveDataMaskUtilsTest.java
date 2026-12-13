@@ -13,6 +13,33 @@ import static org.assertj.core.api.Assertions.assertThat;
 class SensitiveDataMaskUtilsTest {
 
     /**
+     * 邮件凭据、商户响应私钥及 MFA 材料不得留在嵌套 JSON 或截断片段中。
+     */
+    @Test
+    void shouldProtectCredentialAliasesInStructuredAndMalformedLogs() {
+        var nested = new JSONObject();
+        nested.put("smtpPassword", "fixture-smtp-secret");
+        nested.put("privateKeyPkcs8Base64", "fixture-key-secret");
+        nested.put("loginTicket", "fixture-login-ticket");
+        nested.put("otpauthUri", "fixture-bind-secret");
+        nested.put("status", "ACTIVE");
+        var outer = new JSONObject();
+        outer.put("command", nested.toJSONString());
+        outer.put("truncated", "\"smtpPassword\":\"fragment-secret");
+
+        var masked = JSON.parseObject(SensitiveDataMaskUtils.maskJsonSafely(outer.toJSONString()));
+        var command = JSON.parseObject(masked.getString("command"));
+        assertThat(command.getString("smtpPassword")).isEqualTo("***");
+        assertThat(command.getString("privateKeyPkcs8Base64")).isEqualTo("***");
+        assertThat(command.getString("loginTicket")).isEqualTo("***");
+        assertThat(command.getString("otpauthUri")).isEqualTo("***");
+        assertThat(command.getString("status")).isEqualTo("ACTIVE");
+        assertThat(masked.getString("truncated")).isEqualTo("***MASK_FAILED***");
+        assertThat(SensitiveDataMaskUtils.maskJsonSafely("\"privateKeyPkcs8Base64\":\"unfinished"))
+                .isEqualTo("***MASK_FAILED***");
+    }
+
+    /**
      * 日志 JSON 脱敏应隐藏凭据并保留必要排查尾号。
      */
     @Test

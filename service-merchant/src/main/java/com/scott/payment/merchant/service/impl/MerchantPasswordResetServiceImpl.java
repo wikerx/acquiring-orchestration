@@ -17,6 +17,7 @@ import com.scott.payment.component.db.auth.entity.SysMerchantUserDO;
 import com.scott.payment.component.db.auth.entity.SysPasswordResetRequestDO;
 import com.scott.payment.component.db.auth.mapper.SysAccountMapper;
 import com.scott.payment.component.db.auth.mapper.SysAccountMfaMapper;
+import com.scott.payment.component.db.auth.mapper.SysAccountMfaTokenMapper;
 import com.scott.payment.component.db.auth.mapper.SysAppMapper;
 import com.scott.payment.component.db.auth.mapper.SysLoginSessionMapper;
 import com.scott.payment.component.db.auth.mapper.SysMerchantUserMapper;
@@ -128,6 +129,7 @@ public class MerchantPasswordResetServiceImpl implements MerchantPasswordResetSe
     private final SysMerchantUserMapper merchantUserMapper;
     private final SysAccountMapper accountMapper;
     private final SysAccountMfaMapper mfaMapper;
+    private final SysAccountMfaTokenMapper mfaTokenMapper;
     private final SysLoginSessionMapper sessionMapper;
     private final SysPasswordResetRequestMapper resetRequestMapper;
     private final MerchantTemplateEmailService emailService;
@@ -143,6 +145,7 @@ public class MerchantPasswordResetServiceImpl implements MerchantPasswordResetSe
                                             SysMerchantUserMapper merchantUserMapper,
                                             SysAccountMapper accountMapper,
                                             SysAccountMfaMapper mfaMapper,
+                                            SysAccountMfaTokenMapper mfaTokenMapper,
                                             SysLoginSessionMapper sessionMapper,
                                             SysPasswordResetRequestMapper resetRequestMapper,
                                             MerchantTemplateEmailService emailService,
@@ -154,6 +157,7 @@ public class MerchantPasswordResetServiceImpl implements MerchantPasswordResetSe
         this.merchantUserMapper = merchantUserMapper;
         this.accountMapper = accountMapper;
         this.mfaMapper = mfaMapper;
+        this.mfaTokenMapper = mfaTokenMapper;
         this.sessionMapper = sessionMapper;
         this.resetRequestMapper = resetRequestMapper;
         this.emailService = emailService;
@@ -371,6 +375,7 @@ public class MerchantPasswordResetServiceImpl implements MerchantPasswordResetSe
         account.setUpdatedAt(now);
         account.setUpdatedBy(account.getId());
         accountMapper.updateById(account);
+        mfaTokenMapper.revokeLoginTickets(row.getAppId(), account.getId(), now);
         sessionMapper.logoutAllActive(row.getAppId(), account.getId(), now);
         row.setState(STATE_COMPLETED);
         row.setCompletedAt(now);

@@ -86,7 +86,7 @@ public class MerchantDataExportTaskInternalController {
     public void download(@Valid @RequestBody DownloadRequest request,
                          HttpServletResponse response) throws IOException {
         applyMerchantOwnership(request);
-        TaskSummary summary = applicationService.detail(request);
+        TaskSummary summary = applicationService.prepareDownload(request);
         String fileName = summary.getFileName() == null ? "export.xlsx" : summary.getFileName();
         response.setCharacterEncoding(StandardCharsets.UTF_8.name());
         response.setContentType(MediaType.APPLICATION_OCTET_STREAM_VALUE);

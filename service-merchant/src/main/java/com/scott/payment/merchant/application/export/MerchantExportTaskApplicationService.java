@@ -44,6 +44,8 @@ import java.util.Locale;
  */
 @Service
 public class MerchantExportTaskApplicationService {
+    private static final String PAYMENT_LINK = "MERCHANT_PAYMENT_LINK";
+    private static final String PAYMENT_LINK_EXPORT_PERMISSION = "merchant:transaction:payment-link:export";
     /** 商户端交易操作导出的任务类型；提交和读取结果均限定当前商户。 */
     public static final String MERCHANT_TRANSACTION_OPERATION = "MERCHANT_TRANSACTION_OPERATION";
     /** 商户端退款导出的任务类型；提交和读取结果均限定当前商户。 */
@@ -215,13 +217,18 @@ public class MerchantExportTaskApplicationService {
                          HttpServletRequest servletRequest,
                          HttpServletResponse servletResponse) {
         InternalAuthAccount account = currentAccount();
-        requireSettlementExportGrant(account, dataClient.detail(taskRequest(taskNo, null)));
+        TaskSummary task = dataClient.detail(taskRequest(taskNo, null));
+        requireSettlementExportGrant(account, task);
         DownloadRequest command = new DownloadRequest();
         command.setTaskNo(requireTaskNo(taskNo));
         command.setCreatorAccountId(account.getAccountId());
         command.setMerchantId(account.getMerchantId());
         command.setOperatorName(operatorName(account));
         command.setClientIp(servletRequest == null ? null : servletRequest.getRemoteAddr());
+        if (PAYMENT_LINK.equals(task.getTaskType())) {
+            requirePermission(account, PAYMENT_LINK_EXPORT_PERMISSION);
+            command.setPaymentLinkExportAllowed(true);
+        }
         dataClient.download(command, servletResponse);
     }
 

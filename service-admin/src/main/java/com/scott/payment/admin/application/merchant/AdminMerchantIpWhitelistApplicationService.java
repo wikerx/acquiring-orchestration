@@ -7,7 +7,10 @@ import com.scott.payment.admin.dto.merchant.AdminMerchantIpWhitelistDTOs.Merchan
 import com.scott.payment.admin.dto.merchant.AdminMerchantIpWhitelistDTOs.MerchantIpWhitelistResponse;
 import com.scott.payment.admin.dto.merchant.AdminMerchantIpWhitelistDTOs.MerchantIpWhitelistUpdateRequest;
 import com.scott.payment.admin.dto.export.MerchantIpWhitelistExportRow;
+import com.scott.payment.admin.service.AdminMerchantDataScope;
+import com.scott.payment.admin.service.AdminMerchantDataScopeResolver;
 import com.scott.payment.admin.service.AdminMerchantIpWhitelistService;
+import com.scott.payment.component.core.auth.InternalAuthContextHolder;
 import com.scott.payment.component.core.model.PageResult;
 import com.scott.payment.component.excel.model.ExcelExportRequest;
 import com.scott.payment.component.excel.service.ExcelExportService;
@@ -32,6 +35,7 @@ public class AdminMerchantIpWhitelistApplicationService {
     private static final DateTimeFormatter EXPORT_TIME_FORMATTER = DateTimeFormatter.ofPattern("yyyyMMddHHmmss");
 
     private final AdminMerchantIpWhitelistService whitelistService;
+    private final AdminMerchantDataScopeResolver merchantDataScopeResolver;
     private final ExcelExportService excelExportService;
     private final ExcelI18nMessageResolver excelI18nMessageResolver;
     private final ExcelLocaleResolver excelLocaleResolver;
@@ -40,15 +44,18 @@ public class AdminMerchantIpWhitelistApplicationService {
      * 创建商户 IP 白名单应用服务。
      *
      * @param whitelistService          白名单领域服务
+     * @param merchantDataScopeResolver  当前操作员商户范围解析器
      * @param excelExportService        Excel 导出服务
      * @param excelI18nMessageResolver  Excel 文案解析器
      * @param excelLocaleResolver       Excel 语言解析器
      */
     public AdminMerchantIpWhitelistApplicationService(AdminMerchantIpWhitelistService whitelistService,
+                                                      AdminMerchantDataScopeResolver merchantDataScopeResolver,
                                                       ExcelExportService excelExportService,
                                                       ExcelI18nMessageResolver excelI18nMessageResolver,
                                                       ExcelLocaleResolver excelLocaleResolver) {
         this.whitelistService = whitelistService;
+        this.merchantDataScopeResolver = merchantDataScopeResolver;
         this.excelExportService = excelExportService;
         this.excelI18nMessageResolver = excelI18nMessageResolver;
         this.excelLocaleResolver = excelLocaleResolver;
@@ -61,7 +68,18 @@ public class AdminMerchantIpWhitelistApplicationService {
      * @return 分页结果
      */
     public PageResult<MerchantIpWhitelistResponse> pageWhitelists(MerchantIpWhitelistQuery query) {
-        return whitelistService.pageWhitelists(query);
+        return whitelistService.pageWhitelists(query, currentMerchantScope());
+    }
+
+    /**
+     * 按异步导出任务中已冻结的商户权限读取一页，与页面查询共用聚合逻辑。
+     * @param query 任务冻结的筛选和分页条件
+     * @param scope 由受信内部取数请求还原的任务商户范围
+     * @return 商户维度的白名单分页结果
+     */
+    public PageResult<MerchantIpWhitelistResponse> pageWhitelistsForExport(MerchantIpWhitelistQuery query,
+                                                                          AdminMerchantDataScope scope) {
+        return whitelistService.pageWhitelists(query, scope);
     }
 
     /**
@@ -73,7 +91,7 @@ public class AdminMerchantIpWhitelistApplicationService {
      */
     public void exportWhitelists(MerchantIpWhitelistQuery query, String operator, HttpServletResponse response) {
         Locale locale = excelLocaleResolver.resolveCurrentLocale();
-        List<MerchantIpWhitelistExportRow> rows = whitelistService.listWhitelists(query).stream()
+        List<MerchantIpWhitelistExportRow> rows = whitelistService.listWhitelists(query, currentMerchantScope()).stream()
                 .map(row -> toExportRow(row, locale))
                 .toList();
         LocalDateTime now = LocalDateTime.now();
@@ -102,7 +120,7 @@ public class AdminMerchantIpWhitelistApplicationService {
      * @return 白名单详情
      */
     public MerchantIpWhitelistResponse getWhitelist(Long id) {
-        return whitelistService.getWhitelist(id);
+        return whitelistService.getWhitelist(id, currentMerchantScope());
     }
 
     /**
@@ -112,7 +130,7 @@ public class AdminMerchantIpWhitelistApplicationService {
      * @return 新增后的记录集合
      */
     public List<MerchantIpWhitelistResponse> createWhitelists(MerchantIpWhitelistCreateRequest request) {
-        return whitelistService.createWhitelists(request);
+        return whitelistService.createWhitelists(request, currentMerchantScope());
     }
 
     /**
@@ -123,7 +141,7 @@ public class AdminMerchantIpWhitelistApplicationService {
      * @return 更新后的记录
      */
     public MerchantIpWhitelistResponse updateWhitelist(Long id, MerchantIpWhitelistUpdateRequest request) {
-        return whitelistService.updateWhitelist(id, request);
+        return whitelistService.updateWhitelist(id, request, currentMerchantScope());
     }
 
     /**
@@ -134,7 +152,7 @@ public class AdminMerchantIpWhitelistApplicationService {
      * @return 更新后的记录
      */
     public MerchantIpWhitelistResponse updateWhitelistStatus(Long id, Integer status) {
-        return whitelistService.updateWhitelistStatus(id, status);
+        return whitelistService.updateWhitelistStatus(id, status, currentMerchantScope());
     }
 
     /**
@@ -145,7 +163,7 @@ public class AdminMerchantIpWhitelistApplicationService {
      * @return 审批后的记录
      */
     public MerchantIpWhitelistResponse approveWhitelist(Long id, MerchantIpWhitelistApprovalRequest request) {
-        return whitelistService.approveWhitelist(id, request);
+        return whitelistService.approveWhitelist(id, request, currentMerchantScope());
     }
 
     /**
@@ -154,7 +172,11 @@ public class AdminMerchantIpWhitelistApplicationService {
      * @param id 白名单记录 ID
      */
     public void deleteWhitelist(Long id) {
-        whitelistService.deleteWhitelist(id);
+        whitelistService.deleteWhitelist(id, currentMerchantScope());
+    }
+
+    private AdminMerchantDataScope currentMerchantScope() {
+        return merchantDataScopeResolver.resolve(InternalAuthContextHolder.get());
     }
 
     /**

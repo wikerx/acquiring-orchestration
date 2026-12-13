@@ -5,6 +5,7 @@ import com.scott.payment.admin.application.base.AdminBaseCountryApplicationServi
 import com.scott.payment.admin.application.base.AdminBaseCurrencyApplicationService;
 import com.scott.payment.admin.application.base.AdminBaseMccApplicationService;
 import com.scott.payment.admin.application.base.AdminBaseRegionCurrencyApplicationService;
+import com.scott.payment.admin.application.merchant.AdminMerchantIpWhitelistApplicationService;
 import com.scott.payment.admin.application.monitor.AdminJobSchedulerApplicationService;
 import com.scott.payment.admin.dto.base.CardBinDTOs.CardBinQueryRequest;
 import com.scott.payment.admin.dto.base.CardBinDTOs.CardBinResponse;
@@ -14,6 +15,7 @@ import com.scott.payment.admin.dto.exporttask.AdminPlatformExportInternalDTOs.Co
 import com.scott.payment.admin.dto.exporttask.AdminPlatformExportInternalDTOs.CurrencyPageRequest;
 import com.scott.payment.admin.dto.exporttask.AdminPlatformExportInternalDTOs.JobRunLogPageRequest;
 import com.scott.payment.admin.dto.exporttask.AdminPlatformExportInternalDTOs.JobRunLogQuery;
+import com.scott.payment.admin.dto.exporttask.AdminPlatformExportInternalDTOs.MerchantIpWhitelistPageRequest;
 import com.scott.payment.admin.dto.exporttask.AdminPlatformExportInternalDTOs.MccCodePageRequest;
 import com.scott.payment.admin.dto.exporttask.AdminPlatformExportInternalDTOs.RegionCurrencyPageRequest;
 import com.scott.payment.admin.dto.exporttask.AdminPlatformExportInternalDTOs.SecurityInterceptEventPageRequest;
@@ -21,6 +23,7 @@ import com.scott.payment.admin.dto.exporttask.AdminPlatformExportInternalDTOs.Se
 import com.scott.payment.admin.dto.monitor.JobRunLogQueryRequest;
 import com.scott.payment.admin.dto.monitor.JobRunLogResponse;
 import com.scott.payment.admin.dto.security.SecurityInterceptEventDTOs.SecurityInterceptEventResponse;
+import com.scott.payment.admin.service.AdminMerchantDataScope;
 import com.scott.payment.component.core.model.PageResult;
 import com.scott.payment.admin.service.AdminSecurityInterceptEventService;
 import jakarta.validation.constraints.Max;
@@ -40,6 +43,29 @@ import static org.mockito.Mockito.when;
  * 平台级异步导出来源测试，验证内部分页覆盖和敏感字段裁剪。
  */
 class AdminPlatformExportSourceApplicationServiceTest {
+
+    private final AdminMerchantIpWhitelistApplicationService whitelistSource = mock(AdminMerchantIpWhitelistApplicationService.class);
+
+    @Test
+    void whitelistsKeepMultipleFrozenMerchantsWhenTheExportFilterIsBlank() {
+        var request = new MerchantIpWhitelistPageRequest();
+        request.setCreatorAccountId(88L);
+        request.setMerchantIds(Set.of("M1001", "M1002"));
+        request.setQuery(new com.scott.payment.admin.dto.exporttask.AdminPlatformExportInternalDTOs.MerchantIpWhitelistQuery());
+        request.setPageNo(2);
+        request.setPageSize(100);
+        when(whitelistSource.pageWhitelistsForExport(any(), any())).thenReturn(PageResult.of(0L, 2L, 100L, List.of()));
+
+        service(mock(AdminBaseCardBinApplicationService.class), mock(AdminJobSchedulerApplicationService.class),
+                mock(AdminSecurityInterceptEventService.class)).pageMerchantIpWhitelists(request);
+
+        var query = ArgumentCaptor.forClass(com.scott.payment.admin.dto.merchant.AdminMerchantIpWhitelistDTOs.MerchantIpWhitelistQuery.class);
+        var scope = ArgumentCaptor.forClass(AdminMerchantDataScope.class);
+        verify(whitelistSource).pageWhitelistsForExport(query.capture(), scope.capture());
+        assertThat(query.getValue().getMerchantId()).isNull();
+        assertThat(query.getValue().getPageNo()).isEqualTo(2);
+        assertThat(scope.getValue()).isEqualTo(AdminMerchantDataScope.limited(Set.of("M1001", "M1002")));
+    }
 
     /**
      * 平台级大数据导出内部页必须允许 500 行，减少全量导出的跨服务调用次数。
@@ -218,7 +244,7 @@ class AdminPlatformExportSourceApplicationServiceTest {
                 mock(com.scott.payment.admin.service.AdminHolidayCalendarService.class),
                 mock(com.scott.payment.admin.application.system.AdminUserApplicationService.class),
                 mock(com.scott.payment.admin.application.system.AdminConfigApplicationService.class),
-                mock(com.scott.payment.admin.application.merchant.AdminMerchantIpWhitelistApplicationService.class),
+                whitelistSource,
                 new com.scott.payment.admin.application.system.SystemConfigExportValuePolicy());
     }
 }

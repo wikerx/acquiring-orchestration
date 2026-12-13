@@ -21,6 +21,7 @@ import com.scott.payment.component.db.auth.dto.AuthLoginResponse;
 import com.scott.payment.component.db.auth.constant.AuthConstants;
 import com.scott.payment.component.web.auth.BrowserSessionCookieSupport;
 import com.scott.payment.component.db.auth.dto.AuthMfaBindConfirmRequest;
+import com.scott.payment.component.db.auth.dto.AuthMfaBindInfoRequest;
 import com.scott.payment.component.db.auth.dto.AuthMfaBindInfoResponse;
 import com.scott.payment.component.db.auth.dto.AuthMfaVerifyRequest;
 import com.scott.payment.component.db.auth.dto.AuthPasswordChangeRequest;
@@ -34,10 +35,10 @@ import com.scott.payment.component.web.operation.constant.OperationTypeConstants
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
+import org.springframework.http.HttpHeaders;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
-import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
@@ -183,12 +184,15 @@ public class AdminAuthController {
     /**
      * 获取管理后台 OTP 绑定信息。
      *
-     * @param loginTicket 短期登录票据
+     * @param request 包含短期登录票据的请求正文
+     * @param response 包含待绑定信息的禁缓存响应
      * @return OTP 绑定信息
      */
-    @GetMapping("/mfa/bind-info")
-    public CommonResult<AuthMfaBindInfoResponse> mfaBindInfo(@RequestParam("loginTicket") String loginTicket) {
-        return success(adminAuthApplicationService.mfaBindInfo(loginTicket));
+    @PostMapping("/mfa/bind-info")
+    public CommonResult<AuthMfaBindInfoResponse> mfaBindInfo(@Valid @RequestBody AuthMfaBindInfoRequest request,
+                                                             HttpServletResponse response) {
+        response.setHeader(HttpHeaders.CACHE_CONTROL, "no-store");
+        return success(adminAuthApplicationService.mfaBindInfo(request.loginTicket()));
     }
 
     /**

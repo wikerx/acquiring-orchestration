@@ -23,7 +23,7 @@ class ExportTaskDownloadHeaderControllerTest {
     void shouldEncodeAdminDownloadFileNameWithRfc5987Space() throws Exception {
         DataExportTaskApplicationService applicationService = mock(DataExportTaskApplicationService.class);
         DownloadRequest request = downloadRequest();
-        when(applicationService.detail(request)).thenReturn(taskSummary());
+        when(applicationService.prepareDownload(request)).thenReturn(taskSummary());
         MockHttpServletResponse response = new MockHttpServletResponse();
 
         new DataExportTaskInternalController(applicationService).download(request, response);
@@ -38,7 +38,7 @@ class ExportTaskDownloadHeaderControllerTest {
     void shouldEncodeMerchantDownloadFileNameWithRfc5987Space() throws Exception {
         DataExportTaskApplicationService applicationService = mock(DataExportTaskApplicationService.class);
         DownloadRequest request = downloadRequest();
-        when(applicationService.detail(request)).thenReturn(taskSummary());
+        when(applicationService.prepareDownload(request)).thenReturn(taskSummary());
         MockHttpServletResponse response = new MockHttpServletResponse();
 
         new MerchantDataExportTaskInternalController(applicationService).download(request, response);

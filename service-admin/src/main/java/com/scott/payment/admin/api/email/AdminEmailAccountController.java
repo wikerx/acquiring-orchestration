@@ -74,7 +74,8 @@ public class AdminEmailAccountController {
      */
     @PostMapping
     @RequiresPermission("email:account:add")
-    @OperationLog(moduleName = "发件账户配置", businessType = OperationTypeConstants.CREATE, operation = "新增邮件发件账户")
+    @OperationLog(moduleName = "发件账户配置", businessType = OperationTypeConstants.CREATE,
+            operation = "新增邮件发件账户", recordRequest = false, recordResponse = false)
     public CommonResult<EmailAccountResponse> createAccount(@Valid @RequestBody EmailAccountSaveRequest request) {
         return success(emailApplicationService.createAccount(request));
     }
@@ -88,7 +89,8 @@ public class AdminEmailAccountController {
      */
     @PutMapping("/{id}")
     @RequiresPermission("email:account:edit")
-    @OperationLog(moduleName = "发件账户配置", businessType = OperationTypeConstants.UPDATE, operation = "修改邮件发件账户")
+    @OperationLog(moduleName = "发件账户配置", businessType = OperationTypeConstants.UPDATE,
+            operation = "修改邮件发件账户", recordRequest = false, recordResponse = false)
     public CommonResult<EmailAccountResponse> updateAccount(@PathVariable("id") Long id,
                                                             @Valid @RequestBody EmailAccountSaveRequest request) {
         return success(emailApplicationService.updateAccount(id, request));

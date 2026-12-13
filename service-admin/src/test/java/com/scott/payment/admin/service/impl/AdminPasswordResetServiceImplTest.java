@@ -21,6 +21,7 @@ import com.scott.payment.component.db.auth.entity.SysAppDO;
 import com.scott.payment.component.db.auth.entity.SysPasswordResetRequestDO;
 import com.scott.payment.component.db.auth.mapper.SysAccountMapper;
 import com.scott.payment.component.db.auth.mapper.SysAccountMfaMapper;
+import com.scott.payment.component.db.auth.mapper.SysAccountMfaTokenMapper;
 import com.scott.payment.component.db.auth.mapper.SysAppMapper;
 import com.scott.payment.component.db.auth.mapper.SysLoginSessionMapper;
 import com.scott.payment.component.db.auth.mapper.SysPasswordResetRequestMapper;
@@ -71,6 +72,7 @@ class AdminPasswordResetServiceImplTest {
     private final SysAppMapper appMapper = mock(SysAppMapper.class);
     private final SysAccountMapper accountMapper = mock(SysAccountMapper.class);
     private final SysAccountMfaMapper mfaMapper = mock(SysAccountMfaMapper.class);
+    private final SysAccountMfaTokenMapper mfaTokenMapper = mock(SysAccountMfaTokenMapper.class);
     private final SysLoginSessionMapper sessionMapper = mock(SysLoginSessionMapper.class);
     private final SysPasswordResetRequestMapper resetRequestMapper = mock(SysPasswordResetRequestMapper.class);
     private final AdminEmailService emailService = mock(AdminEmailService.class);
@@ -91,6 +93,7 @@ class AdminPasswordResetServiceImplTest {
                 appMapper,
                 accountMapper,
                 mfaMapper,
+                mfaTokenMapper,
                 sessionMapper,
                 resetRequestMapper,
                 emailService,
@@ -356,6 +359,8 @@ class AdminPasswordResetServiceImplTest {
         verify(passwordHistoryService).assertNotRecentlyUsed(account, NEW_PASSWORD);
         verify(passwordHistoryService).recordCurrentPassword(org.mockito.ArgumentMatchers.eq(account),
                 any(LocalDateTime.class));
+        verify(mfaTokenMapper).revokeLoginTickets(org.mockito.ArgumentMatchers.eq(1L),
+                org.mockito.ArgumentMatchers.eq(101L), any(LocalDateTime.class));
         verify(sessionMapper).logoutAllActive(org.mockito.ArgumentMatchers.eq(1L),
                 org.mockito.ArgumentMatchers.eq(101L), any(LocalDateTime.class));
         verify(emailService).sendByTemplate(any());

@@ -2,6 +2,7 @@ package com.scott.payment.admin.application.export;
 
 import com.scott.payment.admin.client.data.DataExportTaskInternalClient;
 import com.scott.payment.admin.client.data.dto.AdminDataExportTaskClientDTOs.CreateRequest;
+import com.scott.payment.admin.client.data.dto.AdminDataExportTaskClientDTOs.DownloadRequest;
 import com.scott.payment.admin.client.data.dto.AdminDataExportTaskClientDTOs.SearchRequestDTO;
 import com.scott.payment.admin.dto.exporttask.AdminExportTaskDTOs.RefundSubmitRequest;
 import com.scott.payment.admin.dto.exporttask.AdminExportTaskDTOs.CardBinSubmitRequest;
@@ -69,11 +70,14 @@ import org.springframework.context.i18n.LocaleContextHolder;
 
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -91,6 +95,58 @@ class AdminExportTaskApplicationServiceTest {
     void clearContext() {
         InternalAuthContextHolder.clear();
         LocaleContextHolder.resetLocaleContext();
+    }
+
+    /**
+     * 支付链接历史文件只接受当前业务导出权限和当前商户范围。
+     */
+    @Test
+    void shouldResolveCurrentPaymentLinkDownloadGrant() {
+        var client = mock(DataExportTaskInternalClient.class);
+        var resolver = mock(AdminMerchantDataScopeResolver.class);
+        var service = new AdminExportTaskApplicationService(client, resolver);
+        var account = adminAccount();
+        account.setPermissions(List.of("operations:export-task:download"));
+        InternalAuthContextHolder.set(account);
+        var task = new TaskSummary();
+        task.setTaskType("ADMIN_PAYMENT_LINK");
+        when(client.detail(any())).thenReturn(task);
+
+        assertThatThrownBy(() -> service.download("EXP-LINK", null, null)).isInstanceOf(ServiceException.class);
+        verify(client, never()).download(any(), any());
+        verify(resolver, never()).resolve(any());
+
+        account.setPermissions(List.of("transaction:payment-link:export"));
+        when(resolver.resolve(account)).thenReturn(AdminMerchantDataScope.limited(Set.of("M1001")));
+        service.download("EXP-LINK", null, null);
+
+        var command = ArgumentCaptor.forClass(DownloadRequest.class);
+        verify(client).download(command.capture(), isNull());
+        assertThat(command.getValue().isPaymentLinkExportAllowed()).isTrue();
+        assertThat(command.getValue().isPaymentLinkAllMerchants()).isFalse();
+        assertThat(command.getValue().getPaymentLinkMerchantIds()).containsExactly("M1001");
+        assertThat(command.getValue().getCreatorAccountId()).isEqualTo(account.getAccountId());
+    }
+
+    /**
+     * 通用下载中心中其他来源的文件沿用原有下载授权。
+     */
+    @Test
+    void shouldKeepOtherExportDownloadsIndependentOfPaymentLinkGrant() {
+        var client = mock(DataExportTaskInternalClient.class);
+        var resolver = mock(AdminMerchantDataScopeResolver.class);
+        var service = new AdminExportTaskApplicationService(client, resolver);
+        InternalAuthContextHolder.set(adminAccount());
+        var task = new TaskSummary();
+        task.setTaskType("ADMIN_MERCHANT_IP_WHITELIST");
+        when(client.detail(any())).thenReturn(task);
+
+        service.download("EXP-WHITELIST", null, null);
+
+        var command = ArgumentCaptor.forClass(DownloadRequest.class);
+        verify(client).download(command.capture(), isNull());
+        assertThat(command.getValue().isPaymentLinkExportAllowed()).isFalse();
+        verify(resolver, never()).resolve(any());
     }
 
     /**

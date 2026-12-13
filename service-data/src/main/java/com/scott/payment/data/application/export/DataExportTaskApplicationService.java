@@ -63,6 +63,13 @@ public class DataExportTaskApplicationService {
     }
 
     /**
+     * 校验当前下载授权，并为已授权响应提供文件名、大小和摘要。
+     */
+    public TaskSummary prepareDownload(DownloadRequest request) {
+        return exportTaskService.prepareDownload(request);
+    }
+
+    /**
      * 将已完成且未过期的私有文件写入经过内部鉴权的响应流。
      */
     public TaskSummary download(DownloadRequest request, OutputStream outputStream) {

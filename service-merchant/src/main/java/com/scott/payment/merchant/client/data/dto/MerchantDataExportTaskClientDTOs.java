@@ -203,6 +203,8 @@ public final class MerchantDataExportTaskClientDTOs {
         private static final long serialVersionUID = 1L;
         private String clientIp;
         private String operatorName;
+        /** 当前认证商户账号仍持有固定支付链接导出列的权限。 */
+        private boolean paymentLinkExportAllowed;
     }
     /** 支付链接导出冻结条件，不含分页和操作者数据范围。 */
     @Data

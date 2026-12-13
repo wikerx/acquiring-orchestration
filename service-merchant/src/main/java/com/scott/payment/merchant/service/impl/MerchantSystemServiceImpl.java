@@ -855,7 +855,7 @@ public class MerchantSystemServiceImpl implements MerchantSystemService {
     public AccountMfaStatusResponse requireAccountMfa(Long id, AccountMfaActionRequest request) {
         SysAppDO app = merchantApp();
         String merchantId = currentMerchantId();
-        SysAccountDO account = getAccount(app.getId(), merchantId, id);
+        SysAccountDO account = getAccount(app.getId(), merchantId, id, true);
         SysAccountMfaDO mfa = ensureMfa(app, account, LocalDateTime.now());
         String beforePolicy = mfa.getMfaPolicy();
         String beforeStatus = mfa.getMfaStatus();
@@ -900,7 +900,7 @@ public class MerchantSystemServiceImpl implements MerchantSystemService {
     public AccountMfaStatusResponse resetAccountMfa(Long id, AccountMfaActionRequest request) {
         SysAppDO app = merchantApp();
         String merchantId = currentMerchantId();
-        SysAccountDO account = getAccount(app.getId(), merchantId, id);
+        SysAccountDO account = getAccount(app.getId(), merchantId, id, true);
         assertNotSelf(account.getId(), "不能重置当前登录账号自己的 MFA");
         SysAccountMfaDO mfa = ensureMfa(app, account, LocalDateTime.now());
         String beforePolicy = mfa.getMfaPolicy();
@@ -943,7 +943,7 @@ public class MerchantSystemServiceImpl implements MerchantSystemService {
     public AccountMfaStatusResponse exemptAccountMfa(Long id, AccountMfaExemptRequest request) {
         SysAppDO app = merchantApp();
         String merchantId = currentMerchantId();
-        SysAccountDO account = getAccount(app.getId(), merchantId, id);
+        SysAccountDO account = getAccount(app.getId(), merchantId, id, true);
         assertNotSelf(account.getId(), "不能豁免当前登录账号自己的 MFA");
         SysAccountMfaDO mfa = ensureMfa(app, account, LocalDateTime.now());
         String beforePolicy = mfa.getMfaPolicy();
@@ -983,7 +983,7 @@ public class MerchantSystemServiceImpl implements MerchantSystemService {
     public AccountMfaStatusResponse disableAccountMfa(Long id, AccountMfaActionRequest request) {
         SysAppDO app = merchantApp();
         String merchantId = currentMerchantId();
-        SysAccountDO account = getAccount(app.getId(), merchantId, id);
+        SysAccountDO account = getAccount(app.getId(), merchantId, id, true);
         assertNotSelf(account.getId(), "不能停用当前登录账号自己的 MFA");
         SysAccountMfaDO mfa = ensureMfa(app, account, LocalDateTime.now());
         String beforePolicy = mfa.getMfaPolicy();
@@ -1021,7 +1021,7 @@ public class MerchantSystemServiceImpl implements MerchantSystemService {
     public AccountMfaStatusResponse unlockAccountMfa(Long id, AccountMfaActionRequest request) {
         SysAppDO app = merchantApp();
         String merchantId = currentMerchantId();
-        SysAccountDO account = getAccount(app.getId(), merchantId, id);
+        SysAccountDO account = getAccount(app.getId(), merchantId, id, true);
         SysAccountMfaDO mfa = ensureMfa(app, account, LocalDateTime.now());
         String beforePolicy = mfa.getMfaPolicy();
         String beforeStatus = mfa.getMfaStatus();
@@ -1054,7 +1054,7 @@ public class MerchantSystemServiceImpl implements MerchantSystemService {
     public AccountMfaStatusResponse resendAccountMfaBindMail(Long id, AccountMfaActionRequest request) {
         SysAppDO app = merchantApp();
         String merchantId = currentMerchantId();
-        SysAccountDO account = getAccount(app.getId(), merchantId, id);
+        SysAccountDO account = getAccount(app.getId(), merchantId, id, true);
         SysAccountMfaDO mfa = ensureMfa(app, account, LocalDateTime.now());
         if (!AuthConstants.MFA_STATUS_PENDING_BIND.equals(mfa.getMfaStatus())
                 && !AuthConstants.MFA_STATUS_RESET_REQUIRED.equals(mfa.getMfaStatus())) {
@@ -1661,7 +1661,7 @@ public class MerchantSystemServiceImpl implements MerchantSystemService {
      * 读取或初始化账号 MFA 状态记录。
      */
     private SysAccountMfaDO ensureMfa(SysAppDO app, SysAccountDO account, LocalDateTime now) {
-        SysAccountMfaDO mfa = loadMfa(app.getId(), account.getId());
+        SysAccountMfaDO mfa = sysAccountMfaMapper.selectByAccountForUpdate(app.getId(), account.getId());
         if (mfa != null) {
             return mfa;
         }
@@ -2176,12 +2176,19 @@ public class MerchantSystemServiceImpl implements MerchantSystemService {
      * 查询当前商户应用中的有效账号，记录不存在时返回业务错误。
      */
     private SysAccountDO getAccount(Long appId, String merchantId, Long id) {
+        return getAccount(appId, merchantId, id, false);
+    }
+
+    /**
+     * MFA 管理写入先锁定同商户账号，再变更 MFA 配置和登录票据，与登录验证锁顺序一致。
+     */
+    private SysAccountDO getAccount(Long appId, String merchantId, Long id, boolean forUpdate) {
         SysAccountDO account = sysAccountMapper.selectOne(Wrappers.<SysAccountDO>lambdaQuery()
                 .eq(SysAccountDO::getAppId, appId)
                 .eq(SysAccountDO::getMerchantId, merchantId)
                 .eq(SysAccountDO::getId, id)
                 .eq(SysAccountDO::getDeleted, AuthConstants.NOT_DELETED)
-                .last("LIMIT 1"));
+                .last(forUpdate ? "LIMIT 1 FOR UPDATE" : "LIMIT 1"));
         if (account == null) {
             throw new ServiceException(ApiResultEnum.NOT_FOUND.getCode(), "account not found");
         }
