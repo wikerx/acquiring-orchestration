@@ -1,5 +1,7 @@
 package com.scott.payment.admin.service.impl;
 
+import com.baomidou.mybatisplus.core.MybatisConfiguration;
+import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
 import com.scott.payment.admin.dto.merchant.AdminMerchantResponseKeyRequest;
 import com.scott.payment.admin.mapper.BaseMccCodeMapper;
 import com.scott.payment.admin.mapper.BaseMccLevel1Mapper;
@@ -7,6 +9,7 @@ import com.scott.payment.admin.mapper.BaseMccLevel2Mapper;
 import com.scott.payment.admin.mapper.FeePlanMapper;
 import com.scott.payment.admin.mapper.MerchantFundAccountMapper;
 import com.scott.payment.component.core.cache.PaymentCacheNames;
+import com.scott.payment.component.core.exception.ServiceException;
 import com.scott.payment.component.db.auth.entity.BaseMerchantInfoDO;
 import com.scott.payment.component.db.auth.entity.BaseMerchantJwtKeyDO;
 import com.scott.payment.component.db.auth.entity.BaseMerchantResponseKeyDO;
@@ -16,27 +19,28 @@ import com.scott.payment.component.db.auth.mapper.BaseMerchantJwtKeyMapper;
 import com.scott.payment.component.db.auth.mapper.BaseMerchantResponseKeyMapper;
 import com.scott.payment.component.db.auth.mapper.BasePlatformPayloadKeyMapper;
 import com.scott.payment.component.db.auth.service.MerchantRuntimeProfileCacheService;
+import com.scott.payment.component.db.auth.support.MerchantKeyCipher;
 import com.scott.payment.component.db.cache.service.ManagedCacheInvalidationCoordinator;
-import com.scott.payment.component.db.iso.service.IsoDictionaryService;
 import com.scott.payment.component.db.iso.mapper.IsoCountryMapper;
 import com.scott.payment.component.db.iso.mapper.IsoCurrencyMapper;
+import com.scott.payment.component.db.iso.service.IsoDictionaryService;
 import com.scott.payment.component.db.mcc.service.MccOptionCacheReader;
-import com.scott.payment.component.security.key.OpenApiKeyMaterialFactory;
 import com.scott.payment.component.security.key.OpenApiKeyMaterialFactory.MerchantJwtKey;
 import com.scott.payment.component.security.key.OpenApiKeyMaterialFactory.RsaKeyMaterial;
-import com.baomidou.mybatisplus.core.MybatisConfiguration;
-import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
+import com.scott.payment.component.security.key.OpenApiKeyMaterialFactory;
 import org.apache.ibatis.builder.MapperBuilderAssistant;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
-import org.junit.jupiter.api.extension.ExtendWith;
 
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 /**
@@ -96,6 +100,7 @@ class AdminMerchantKeyMetadataInvalidationTests {
         initializeTableInfo(BasePlatformPayloadKeyDO.class);
         initializeTableInfo(BaseMerchantResponseKeyDO.class);
         service = new AdminMerchantInfoServiceImpl(
+                new MerchantKeyCipher(new java.security.SecureRandom().generateSeed(32), true),
                 merchantInfoMapper,
                 jwtKeyMapper,
                 platformPayloadKeyMapper,
@@ -149,7 +154,8 @@ class AdminMerchantKeyMetadataInvalidationTests {
     @Test
     void shouldPrepareInvalidationBeforeUpdatingResponseKey() {
         AdminMerchantResponseKeyRequest request = new AdminMerchantResponseKeyRequest();
-        request.setPublicKeyX509Base64("AQID");
+        request.setPublicKeyX509Base64(new OpenApiKeyMaterialFactory()
+                .generateMerchantResponseRsaKey("200045").publicKeyX509Base64());
         request.setEnabled(1);
 
         service.updateMerchantResponseKey("200045", request);
@@ -212,5 +218,27 @@ class AdminMerchantKeyMetadataInvalidationTests {
         MapperBuilderAssistant assistant = new MapperBuilderAssistant(new MybatisConfiguration(), "");
         assistant.setCurrentNamespace(getClass().getName() + "." + entityType.getSimpleName());
         TableInfoHelper.initTableInfo(assistant, entityType);
+    }
+
+    @Test
+    void historyBlocksInitializationBeforeAnyMutation() {
+        when(merchantInfoMapper.hasKeyHistory("200045")).thenReturn(true);
+        assertThatThrownBy(() -> service.provisionSecurityMaterial("200045"))
+                .isInstanceOf(ServiceException.class);
+        verifyNoInteractions(jwtKeyMapper, platformPayloadKeyMapper, responseKeyMapper, cacheInvalidationCoordinator);
+    }
+
+    @Test
+    void malformedOrUnpairedKeysCannotChangeTheActivePair() {
+        var request = new AdminMerchantResponseKeyRequest();
+        request.setPublicKeyX509Base64("AQID");
+        assertThatThrownBy(() -> service.updateMerchantResponseKey("200045", request))
+                .isInstanceOf(ServiceException.class);
+        var factory = new OpenApiKeyMaterialFactory();
+        request.setPublicKeyX509Base64(factory.generateMerchantResponseRsaKey("200045").publicKeyX509Base64());
+        request.setPrivateKeyPkcs8Base64(factory.generateMerchantResponseRsaKey("200045").privateKeyPkcs8Base64());
+        assertThatThrownBy(() -> service.updateMerchantResponseKey("200045", request))
+                .isInstanceOf(ServiceException.class);
+        verifyNoInteractions(responseKeyMapper, cacheInvalidationCoordinator);
     }
 }

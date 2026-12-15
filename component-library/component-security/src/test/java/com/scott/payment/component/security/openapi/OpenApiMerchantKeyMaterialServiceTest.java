@@ -1,5 +1,6 @@
 package com.scott.payment.component.security.openapi;
 
+import com.scott.payment.component.core.exception.ServiceException;
 import com.scott.payment.component.db.auth.entity.BaseMerchantInfoDO;
 import com.scott.payment.component.db.auth.entity.BaseMerchantJwtKeyDO;
 import com.scott.payment.component.db.auth.entity.BaseMerchantResponseKeyDO;
@@ -8,15 +9,22 @@ import com.scott.payment.component.db.auth.mapper.BaseMerchantInfoMapper;
 import com.scott.payment.component.db.auth.mapper.BaseMerchantJwtKeyMapper;
 import com.scott.payment.component.db.auth.mapper.BaseMerchantResponseKeyMapper;
 import com.scott.payment.component.db.auth.mapper.BasePlatformPayloadKeyMapper;
-import com.scott.payment.component.core.exception.ServiceException;
-import com.scott.payment.component.security.key.OpenApiKeyMaterialFactory;
+import com.scott.payment.component.db.auth.support.MerchantKeyCipher.Purpose;
+import com.scott.payment.component.db.auth.support.MerchantKeyCipher;
 import com.scott.payment.component.security.key.OpenApiKeyMaterialFactory.OpenApiMerchantOnboardingMaterial;
 import com.scott.payment.component.security.key.OpenApiKeyMaterialFactory.RsaKeyMaterial;
+import com.scott.payment.component.security.key.OpenApiKeyMaterialFactory;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 
+import java.io.ByteArrayInputStream;
+import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -24,7 +32,6 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
-
 
 /**
  * Open API Merchant Key Material Service Test 自动化测试类，位于 公共组件库，验证当前模块的正常路径、异常边界和回归场景。
@@ -48,6 +55,7 @@ class OpenApiMerchantKeyMaterialServiceTest {
     private BasePlatformPayloadKeyMapper platformPayloadKeyMapper;
     private OpenApiMerchantKeyMaterialService materialService;
     private OpenApiMerchantOnboardingMaterial material;
+    private final MerchantKeyCipher cipher = new MerchantKeyCipher(new java.security.SecureRandom().generateSeed(32), true);
 
     @BeforeEach
     void setUp() {
@@ -71,6 +79,7 @@ class OpenApiMerchantKeyMaterialServiceTest {
 
         OpenApiKeyExportService exportService = new OpenApiKeyExportService(exportProperties);
         materialService = new OpenApiMerchantKeyMaterialService(
+                cipher,
                 merchantInfoMapper,
                 jwtKeyMapper,
                 platformPayloadKeyMapper,
@@ -153,14 +162,16 @@ class OpenApiMerchantKeyMaterialServiceTest {
     }
 
     /**
-     * 管理端查看平台公钥、平台私钥、响应公钥和响应私钥时必须分别读取自己的原始字段。
+     * 按类型交付商户材料，平台请求解密私钥一律禁止导出。
      */
     @Test
     void shouldCopyEachSingleKeyMaterialFromItsOwnSource() {
         assertThat(copy(OpenApiKeyType.PLATFORM_PUBLIC_KEY))
                 .isEqualTo(material.platformPayloadKey().publicKeyX509Base64());
-        assertThat(copy(OpenApiKeyType.PLATFORM_PRIVATE_KEY))
-                .isEqualTo(material.platformPayloadKey().privateKeyPkcs8Base64());
+        assertThatThrownBy(() -> copy(OpenApiKeyType.PLATFORM_PRIVATE_KEY))
+                .isInstanceOf(ServiceException.class);
+        assertThatThrownBy(() -> materialService.download(MERCHANT_ID, OpenApiKeyType.PLATFORM_PRIVATE_KEY,
+                OpenApiKeyExportFormat.PEM)).isInstanceOf(ServiceException.class);
         assertThat(copy(OpenApiKeyType.MERCHANT_RESPONSE_PUBLIC_KEY))
                 .isEqualTo(material.merchantResponseKey().publicKeyX509Base64());
         assertThat(copy(OpenApiKeyType.MERCHANT_RESPONSE_PRIVATE_KEY))
@@ -204,6 +215,7 @@ class OpenApiMerchantKeyMaterialServiceTest {
         exportProperties.setCryptoMode("RSA-OAEP-256+A256GCM");
         OpenApiKeyExportService exportService = new OpenApiKeyExportService(() -> gatewayBaseUrl);
         OpenApiMerchantKeyMaterialService service = new OpenApiMerchantKeyMaterialService(
+                cipher,
                 mockMerchantInfoMapper(),
                 mockJwtKeyMapper(),
                 mockPlatformPayloadKeyMapper(),
@@ -273,6 +285,37 @@ class OpenApiMerchantKeyMaterialServiceTest {
         assertThatThrownBy(() -> copy(OpenApiKeyType.MERCHANT_CONFIG))
                 .isInstanceOf(ServiceException.class)
                 .hasMessageContaining("商户响应私钥未配置");
+    }
+
+    @Test
+    void encryptedRowsProduceExactlyTheThreeExpectedCredentialsInKit() throws Exception {
+        BaseMerchantJwtKeyDO jwt = jwtKey();
+        jwt.setKeyVersion("jwt-v1");
+        jwt.setMerchantKey(cipher.seal(Purpose.JWT, MERCHANT_ID, jwt.getKeyVersion(), jwt.getMerchantKey()));
+        BaseMerchantResponseKeyDO response = responseKey(true);
+        response.setPrivateKeyPkcs8Base64(cipher.seal(Purpose.MERCHANT_RESPONSE, MERCHANT_ID,
+                response.getPublicKeyX509Base64(), response.getPrivateKeyPkcs8Base64()));
+        when(jwtKeyMapper.selectOne(any())).thenReturn(jwt);
+        when(responseKeyMapper.selectOne(any())).thenReturn(response);
+        byte[] content = materialService.download(MERCHANT_ID, OpenApiKeyType.SDK_KIT, OpenApiKeyExportFormat.ZIP)
+                .getContent();
+        Map<String, String> files = new HashMap<>();
+        try (ZipInputStream zip = new ZipInputStream(new ByteArrayInputStream(content))) {
+            ZipEntry entry;
+            while ((entry = zip.getNextEntry()) != null) {
+                files.put(entry.getName(), new String(zip.readAllBytes(), StandardCharsets.UTF_8));
+            }
+        }
+        assertThat(files.keySet()).containsExactlyInAnyOrder("merchant-config.properties",
+                "merchant-config-text.properties", "keys/platform-public-key.pem",
+                "keys/merchant-response-private-key.pem", "README-KEYS.txt");
+        assertThat(files.get("merchant-config.properties")).contains(material.merchantCredential().merchantKey());
+        assertThat(files.get("keys/platform-public-key.pem"))
+                .isEqualTo(OpenApiPemUtils.toPublicKeyPem(material.platformPayloadKey().publicKeyX509Base64()));
+        assertThat(files.get("keys/merchant-response-private-key.pem"))
+                .isEqualTo(OpenApiPemUtils.toPrivateKeyPem(material.merchantResponseKey().privateKeyPkcs8Base64()));
+        assertThat(String.join("", files.values()).replace("\n", ""))
+                .doesNotContain(material.platformPayloadKey().privateKeyPkcs8Base64(), "vexra:1:");
     }
 
     private String copy(OpenApiKeyType keyType) {

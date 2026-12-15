@@ -5,17 +5,18 @@ import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.scott.payment.component.core.cache.PaymentCacheNames;
 import com.scott.payment.component.core.exception.ApiException;
 import com.scott.payment.component.core.openapi.result.OpenApiResultCode;
-import com.scott.payment.openapi.result.OpenApiContextualException;
 import com.scott.payment.component.db.auth.model.MerchantRuntimeProfile;
 import com.scott.payment.component.db.auth.service.MerchantKeyMetadataCacheService;
 import com.scott.payment.component.db.auth.service.MerchantRuntimeProfileCacheService;
+import com.scott.payment.component.db.auth.support.MerchantKeyCipher.Purpose;
+import com.scott.payment.component.db.auth.support.MerchantKeyCipher;
 import com.scott.payment.component.db.cache.service.ManagedCacheInvalidationCoordinator;
 import com.scott.payment.component.db.constant.DataSourceName;
 import com.scott.payment.component.security.crypto.OpenApiPayloadCrypto;
-import com.scott.payment.component.security.key.OpenApiKeyMaterialFactory;
-import com.scott.payment.component.security.key.OpenApiKeyMaterialFactory.MerchantOpenApiCredential;
 import com.scott.payment.component.security.key.OpenApiKeyMaterialFactory.MerchantJwtKey;
+import com.scott.payment.component.security.key.OpenApiKeyMaterialFactory.MerchantOpenApiCredential;
 import com.scott.payment.component.security.key.OpenApiKeyMaterialFactory.RsaKeyMaterial;
+import com.scott.payment.component.security.key.OpenApiKeyMaterialFactory;
 import com.scott.payment.openapi.dto.security.MerchantInfoDTO;
 import com.scott.payment.openapi.dto.security.MerchantKeyRevisionDTO;
 import com.scott.payment.openapi.dto.security.MerchantSecurityMaterialDTO;
@@ -31,6 +32,7 @@ import com.scott.payment.openapi.mapper.MerchantInfoMapper;
 import com.scott.payment.openapi.mapper.MerchantJwtKeyMapper;
 import com.scott.payment.openapi.mapper.MerchantResponseKeyMapper;
 import com.scott.payment.openapi.mapper.PlatformPayloadKeyMapper;
+import com.scott.payment.openapi.result.OpenApiContextualException;
 import com.scott.payment.openapi.security.OpenApiMerchantSecretCache;
 import com.scott.payment.openapi.service.MerchantSecurityService;
 import org.springframework.context.annotation.Primary;
@@ -44,13 +46,14 @@ import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
 
-
 /**
  * 管理商户 JWT 密钥、平台请求解密密钥和商户响应公钥，并协调密钥轮换后的缓存失效。
  */
 @Primary
 @Service
 public class MerchantSecurityServiceImpl implements MerchantSecurityService {
+
+    private final MerchantKeyCipher keyCipher;
 
     /**
      * 当前 JWT 标准算法。
@@ -170,6 +173,7 @@ public class MerchantSecurityServiceImpl implements MerchantSecurityService {
     /**
      * 创建商户安全材料服务实现。
      *
+     * @param keyCipher 商户密钥字段加解密组件
      * @param merchantInfoMapper        商户基础信息 Mapper
      * @param merchantJwtKeyMapper      商户 JWT 密钥 Mapper
      * @param platformPayloadKeyMapper  平台请求体 RSA 密钥 Mapper
@@ -181,7 +185,8 @@ public class MerchantSecurityServiceImpl implements MerchantSecurityService {
      * @param cacheInvalidationCoordinator 永久缓存可靠失效协调器
      * @param merchantSecretCache OpenAPI 单实例短时敏感密钥缓存
      */
-    public MerchantSecurityServiceImpl(MerchantInfoMapper merchantInfoMapper,
+    public MerchantSecurityServiceImpl(MerchantKeyCipher keyCipher,
+                                       MerchantInfoMapper merchantInfoMapper,
                                        MerchantJwtKeyMapper merchantJwtKeyMapper,
                                        PlatformPayloadKeyMapper platformPayloadKeyMapper,
                                        MerchantResponseKeyMapper merchantResponseKeyMapper,
@@ -191,6 +196,7 @@ public class MerchantSecurityServiceImpl implements MerchantSecurityService {
                                        MerchantKeyMetadataCacheService merchantKeyMetadataCacheService,
                                        ManagedCacheInvalidationCoordinator cacheInvalidationCoordinator,
                                        OpenApiMerchantSecretCache merchantSecretCache) {
+        this.keyCipher = keyCipher;
         this.merchantInfoMapper = merchantInfoMapper;
         this.merchantJwtKeyMapper = merchantJwtKeyMapper;
         this.platformPayloadKeyMapper = platformPayloadKeyMapper;
@@ -228,7 +234,7 @@ public class MerchantSecurityServiceImpl implements MerchantSecurityService {
         upsertMerchantInfo(seedDTO, now);
         upsertMerchantJwtKey(seedDTO.getMerchantId(), merchantCredential.merchantKey(), now);
         upsertPlatformPayloadKey(seedDTO.getMerchantId(), platformPayloadKey, now);
-        upsertMerchantResponseKey(seedDTO.getMerchantId(), merchantResponseKey.publicKeyX509Base64(), now);
+        upsertMerchantResponseKey(seedDTO.getMerchantId(), merchantResponseKey, now);
         refreshSecurityMaterialCaches(seedDTO.getMerchantId(), true);
 
         MerchantSecurityMaterialDTO materialDTO = new MerchantSecurityMaterialDTO();
@@ -350,7 +356,7 @@ public class MerchantSecurityServiceImpl implements MerchantSecurityService {
         MerchantJwtKeyDO entity = new MerchantJwtKeyDO();
         entity.setMerchantId(merchantId);
         entity.setKeyVersion(keyVersion);
-        entity.setMerchantKey(merchantJwtKey.merchantKey());
+        entity.setMerchantKey(keyCipher.seal(Purpose.JWT, merchantId, entity.getKeyVersion(), merchantJwtKey.merchantKey()));
         entity.setAlgorithm(JWT_ALGORITHM);
         entity.setExpiresSeconds(JWT_EXPIRES_SECONDS);
         entity.setEnabled(ENABLED);
@@ -553,7 +559,7 @@ public class MerchantSecurityServiceImpl implements MerchantSecurityService {
         MerchantJwtKeyDO entity = new MerchantJwtKeyDO();
         entity.setMerchantId(merchantId);
         entity.setKeyVersion(DEFAULT_JWT_KEY_VERSION);
-        entity.setMerchantKey(merchantKey);
+        entity.setMerchantKey(keyCipher.seal(Purpose.JWT, merchantId, entity.getKeyVersion(), merchantKey));
         entity.setAlgorithm(JWT_ALGORITHM);
         entity.setExpiresSeconds(JWT_EXPIRES_SECONDS);
         entity.setEnabled(ENABLED);
@@ -573,7 +579,8 @@ public class MerchantSecurityServiceImpl implements MerchantSecurityService {
         PlatformPayloadKeyDO entity = new PlatformPayloadKeyDO();
         entity.setMerchantId(merchantId);
         entity.setPublicKeyX509Base64(platformPayloadKey.publicKeyX509Base64());
-        entity.setPrivateKeyPkcs8Base64(platformPayloadKey.privateKeyPkcs8Base64());
+        entity.setPrivateKeyPkcs8Base64(keyCipher.seal(Purpose.PLATFORM_REQUEST, merchantId,
+                platformPayloadKey.publicKeyX509Base64(), platformPayloadKey.privateKeyPkcs8Base64()));
         entity.setAlgorithm(PAYLOAD_ALGORITHM);
         entity.setKeySize(platformPayloadKey.keySize());
         entity.setEnabled(ENABLED);
@@ -582,18 +589,20 @@ public class MerchantSecurityServiceImpl implements MerchantSecurityService {
     }
 
     /**
-     * 将商户响应公钥写入响应加密密钥实体。
+     * 原子替换同一对商户响应公钥和托管私钥，防止轮换后残留旧私钥。
      *
      * @param merchantId          支付框架颁发的商户号
-     * @param publicKeyX509Base64 商户响应 X.509 DER Base64 公钥
+     * @param responseKey         新生成的响应密钥对
      * @param now                 当前写库时间
      */
     private void upsertMerchantResponseKey(String merchantId,
-                                           String publicKeyX509Base64,
+                                           RsaKeyMaterial responseKey,
                                            LocalDateTime now) {
         MerchantResponseKeyDO entity = new MerchantResponseKeyDO();
         entity.setMerchantId(merchantId);
-        entity.setPublicKeyX509Base64(publicKeyX509Base64);
+        entity.setPublicKeyX509Base64(responseKey.publicKeyX509Base64());
+        entity.setPrivateKeyPkcs8Base64(keyCipher.seal(Purpose.MERCHANT_RESPONSE, merchantId,
+                responseKey.publicKeyX509Base64(), responseKey.privateKeyPkcs8Base64()));
         entity.setAlgorithm(PAYLOAD_ALGORITHM);
         entity.setKeySize(RSA_KEY_SIZE);
         entity.setEnabled(ENABLED);
@@ -801,7 +810,8 @@ public class MerchantSecurityServiceImpl implements MerchantSecurityService {
         MerchantSecurityMaterialDTO dto = new MerchantSecurityMaterialDTO();
         dto.setMerchantId(merchantInfoDO.getMerchantId());
         dto.setMerchantName(merchantInfoDO.getMerchantName());
-        dto.setMerchantKey(jwtKeyDO.getMerchantKey());
+        dto.setMerchantKey(keyCipher.open(Purpose.JWT, merchantInfoDO.getMerchantId(),
+                jwtKeyDO.getKeyVersion(), jwtKeyDO.getMerchantKey()));
         dto.setJwtAlgorithm(jwtKeyDO.getAlgorithm());
         dto.setJwtExpiresSeconds(jwtKeyDO.getExpiresSeconds());
         dto.setPlatformPublicKeyX509Base64(platformKeyDO.getPublicKeyX509Base64());
@@ -827,12 +837,14 @@ public class MerchantSecurityServiceImpl implements MerchantSecurityService {
                                                                MerchantResponseKeyDO responseKeyDO) {
         ServerSecurityMaterialDTO dto = new ServerSecurityMaterialDTO();
         dto.setMerchantId(merchantInfoDO.getMerchantId());
-        dto.setMerchantKey(jwtKeyDO.getMerchantKey());
-        dto.setMerchantKeyFingerprint(keyMaterialFactory.fingerprint(jwtKeyDO.getMerchantKey()));
+        dto.setMerchantKey(keyCipher.open(Purpose.JWT, merchantInfoDO.getMerchantId(),
+                jwtKeyDO.getKeyVersion(), jwtKeyDO.getMerchantKey()));
+        dto.setMerchantKeyFingerprint(keyMaterialFactory.fingerprint(dto.getMerchantKey()));
         dto.setJwtAlgorithm(jwtKeyDO.getAlgorithm());
         dto.setJwtExpiresSeconds(jwtKeyDO.getExpiresSeconds());
         dto.setPlatformPublicKeyX509Base64(platformKeyDO.getPublicKeyX509Base64());
-        dto.setPlatformPrivateKeyPkcs8Base64(platformKeyDO.getPrivateKeyPkcs8Base64());
+        dto.setPlatformPrivateKeyPkcs8Base64(keyCipher.open(Purpose.PLATFORM_REQUEST, merchantInfoDO.getMerchantId(),
+                platformKeyDO.getPublicKeyX509Base64(), platformKeyDO.getPrivateKeyPkcs8Base64()));
         dto.setPlatformKeyFingerprint(keyMaterialFactory.fingerprint(platformKeyDO.getPublicKeyX509Base64()));
         if (responseKeyDO != null) {
             dto.setMerchantResponsePublicKeyX509Base64(responseKeyDO.getPublicKeyX509Base64());
@@ -853,7 +865,8 @@ public class MerchantSecurityServiceImpl implements MerchantSecurityService {
         dto.setKeyType(KEY_TYPE_JWT);
         dto.setKeyVersion(entity.getKeyVersion());
         dto.setAlgorithm(entity.getAlgorithm());
-        dto.setKeyFingerprint(keyMaterialFactory.fingerprint(entity.getMerchantKey()));
+        dto.setKeyFingerprint(keyMaterialFactory.fingerprint(keyCipher.open(Purpose.JWT,
+                entity.getMerchantId(), entity.getKeyVersion(), entity.getMerchantKey())));
         dto.setEnabled(Integer.valueOf(ENABLED).equals(entity.getEnabled()));
         dto.setEffectiveTime(entity.getEffectiveTime());
         dto.setExpireTime(entity.getExpireTime());

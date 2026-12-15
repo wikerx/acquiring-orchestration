@@ -6,6 +6,8 @@ import com.scott.payment.component.db.auth.mapper.BaseMerchantJwtKeyMapper;
 import com.scott.payment.component.db.auth.mapper.BaseMerchantResponseKeyMapper;
 import com.scott.payment.component.db.auth.model.MerchantKeyMetadata;
 import com.scott.payment.component.db.auth.service.MerchantKeyMetadataCacheService;
+import com.scott.payment.component.db.auth.support.MerchantKeyCipher.Purpose;
+import com.scott.payment.component.db.auth.support.MerchantKeyCipher;
 import com.scott.payment.data.config.DataMerchantNotificationProperties;
 import com.scott.payment.data.model.MerchantCallbackSecurityMaterial;
 import org.junit.jupiter.api.Test;
@@ -24,6 +26,19 @@ import static org.mockito.Mockito.when;
  * 验证商户回调密钥只在 JVM 按 revision 做有界短时缓存，版本变化和 TTL 到期均回源主库
  */
 class JdbcMerchantCallbackSecurityMaterialProviderTests {
+
+    private final MerchantKeyCipher cipher = new MerchantKeyCipher(new java.security.SecureRandom().generateSeed(32), true);
+
+    @Test
+    void callbackUsesOriginalJwtAfterMigration() {
+        Fixture fixture = fixture(2, Duration.ofMinutes(2));
+        when(fixture.metadataService().findKeyMetadata("200045"))
+                .thenReturn(metadata("200045", "r1", 11L, 21L));
+        BaseMerchantJwtKeyDO row = jwtKey(cipher.seal(Purpose.JWT, "200045", "jwt-1", "fixture"));
+        row.setKeyVersion("jwt-1");
+        when(fixture.jwtKeyMapper().selectOne(any())).thenReturn(row);
+        assertThat(fixture.provider().load("200045").getJwtSecret()).isEqualTo("fixture");
+    }
 
     /**
      * 相同 revision 在 TTL 内复用本地材料，Redis 元数据仍会在每次调用时校验。
@@ -118,6 +133,7 @@ class JdbcMerchantCallbackSecurityMaterialProviderTests {
         AtomicLong clock = new AtomicLong();
         JdbcMerchantCallbackSecurityMaterialProvider provider =
                 new JdbcMerchantCallbackSecurityMaterialProvider(
+                        cipher,
                         metadataService, jwtKeyMapper, responseKeyMapper, properties, clock::get);
         return new Fixture(provider, metadataService, jwtKeyMapper, responseKeyMapper, clock);
     }

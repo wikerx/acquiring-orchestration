@@ -24,7 +24,7 @@ HTTPS + JWT HS256 + RSA-OAEP-256 + AES-256-GCM + 响应 data 强制加密
 | --- | --- | --- |
 | `merchantKey` | 生成 JWT HS256 签名 | 平台开户生成后交付商户，只允许保存在商户服务端 |
 | 平台公钥 | 加密请求体 AES 会话密钥 | 每个商户独立一把平台公钥，平台按 `merchantId` 关联 |
-| 商户响应私钥 | 解密响应体 `data` | 商户独立保存，平台不保存、不接触 |
+| 商户响应私钥 | 解密响应体 `data` | 同时用于交易结果回调解密。可选择商户自持，或由平台加密托管并按需交付 |
 
 ### 2.2 平台侧保存
 
@@ -154,7 +154,7 @@ base64url(protectedHeader).base64url(encryptedKey).base64url(iv).base64url(ciphe
 2. `data` 使用商户响应公钥加密。
 3. 商户使用自己的响应私钥解密 `data`。
 4. 失败响应如果 `data == null`，不做加密，直接返回错误码和错误说明。
-5. 平台不保存商户响应私钥。
+5. 商户自持时只提交公钥，原托管私钥同步清除。托管模式下，查看、复制和下载均需验证操作者身份和商户范围。
 
 ## 6. 数据库设计
 
@@ -165,7 +165,7 @@ base64url(protectedHeader).base64url(encryptedKey).base64url(iv).base64url(ciphe
 | `base_merchant_info` | `merchant_id`、`merchant_name`、`merchant_status`、`risk_level`、`country_code`、`gmt_create`、`gmt_modified`、`deleted` | 商户基础资料；`merchant_status` 使用数字码：1 正常、2 冻结、3 关闭，`risk_level` 使用数字码：1 低、2 普通、3 高 |
 | `base_merchant_jwt_key` | `merchant_id`、`key_version`、`merchant_key`、`algorithm`、`enabled`、`effective_time`、`expire_time` | 按商户号查询 JWT 验签密钥 |
 | `base_platform_payload_key` | `merchant_id`、`public_key_x509_base64`、`private_key_pkcs8_base64`、`algorithm`、`key_size`、`enabled`、`gmt_create`、`gmt_modified`、`deleted` | 每个商户独立的平台请求体 RSA 密钥对 |
-| `base_merchant_response_key` | `merchant_id`、`public_key_x509_base64`、`algorithm`、`key_size`、`enabled`、`gmt_create`、`gmt_modified`、`deleted` | 商户响应公钥，平台用于加密响应 `data` |
+| `base_merchant_response_key` | `merchant_id`、`public_key_x509_base64`、`private_key_pkcs8_base64`（仅托管密文）、`algorithm`、`key_size`、`enabled`、`gmt_create`、`gmt_modified`、`deleted` | 商户响应公钥，平台用于加密响应 `data` |
 
 测试 SQL 位置：
 
@@ -200,7 +200,7 @@ component-library/component-security/src/main/java/com/scott/payment/component/s
 交付边界：
 
 1. 交付商户：`merchantKey`、平台公钥、商户响应私钥。
-2. 平台保留：`merchantKey`、平台私钥、商户响应公钥。
+2. 平台加密保存 JWT 共享密钥和平台私钥，保存商户响应公钥。托管的商户响应私钥另行加密保存，参见[保护与迁移手册](../../deployment/merchant-key-protection.md)。
 3. 双方关联：全部通过 `merchantId` 关联，不在请求体或响应体中传 `keyId`。
 
 ## 8. OpenAPI 授权接口示例

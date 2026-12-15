@@ -17,6 +17,7 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
@@ -35,6 +36,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Properties;
 import java.util.Set;
 
 import static java.nio.file.attribute.PosixFilePermission.OWNER_READ;
@@ -688,12 +690,16 @@ class MerchantOpenApiMpgsLiveFlowTests {
     }
 
     /**
-     * 读取真实验收商户的 OpenAPI 密钥材料。
+     * 使用经授权的商户文本版配置。旧测试库在未迁移时保留兼容路径，客户端无需平台主密钥。
      *
      * @return 商户密钥材料
      * @throws SQLException 数据库查询异常
      */
-    private MerchantLiveSecurityMaterial loadMerchantMaterial() throws SQLException {
+    private MerchantLiveSecurityMaterial loadMerchantMaterial() throws SQLException, IOException {
+        String config = System.getProperty("openapi.live.text-config-file");
+        if (config != null) {
+            return readMerchantConfig(Path.of(config), MERCHANT_ID);
+        }
         String sql = """
                 SELECT jwt.merchant_key, payload.public_key_x509_base64, response.private_key_pkcs8_base64
                   FROM base_merchant_jwt_key jwt
@@ -714,11 +720,8 @@ class MerchantOpenApiMpgsLiveFlowTests {
             statement.setString(1, MERCHANT_ID);
             try (ResultSet rs = statement.executeQuery()) {
                 assertThat(rs.next()).as("merchant openapi material").isTrue();
-                return new MerchantLiveSecurityMaterial(
-                        rs.getString("merchant_key"),
-                        rs.getString("public_key_x509_base64"),
-                        rs.getString("private_key_pkcs8_base64")
-                );
+                return new MerchantLiveSecurityMaterial(rs.getString("merchant_key"),
+                        rs.getString("public_key_x509_base64"), rs.getString("private_key_pkcs8_base64"));
             }
         }
     }
@@ -1002,15 +1005,44 @@ class MerchantOpenApiMpgsLiveFlowTests {
     }
 
     /**
-     * 本地 DB 中的商户 OpenAPI 密钥材料。
+     * 仅从本地授权配置读取三个商户侧字段，不能用配置文件覆盖测试目标地址或商户号。
+     */
+    static MerchantLiveSecurityMaterial readMerchantConfig(Path file, String merchantId) throws IOException {
+        Properties properties = new Properties();
+        try (var reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
+            properties.load(reader);
+        }
+        if (!merchantId.equals(properties.getProperty("merchant.id"))) {
+            throw new IllegalArgumentException("验收商户与接入配置不一致");
+        }
+        return new MerchantLiveSecurityMaterial(properties.getProperty("merchant.jwt.secret"),
+                properties.getProperty("merchant.platform.public-key"),
+                properties.getProperty("merchant.response.private-key"));
+    }
+
+    /**
+     * 商户侧验收材料，不得记录正文，也不得将服务端密文误当成签名密钥。
      *
      * @param merchantKey 商户 JWT HS256 密钥
      * @param platformPublicKeyX509Base64 平台请求体加密公钥
      * @param merchantResponsePrivateKeyPkcs8Base64 商户响应解密私钥
      */
-    private record MerchantLiveSecurityMaterial(String merchantKey,
-                                                String platformPublicKeyX509Base64,
-                                                String merchantResponsePrivateKeyPkcs8Base64) {
+    record MerchantLiveSecurityMaterial(String merchantKey,
+                                        String platformPublicKeyX509Base64,
+                                        String merchantResponsePrivateKeyPkcs8Base64) {
+        MerchantLiveSecurityMaterial {
+            for (String field : new String[]{merchantKey, platformPublicKeyX509Base64, merchantResponsePrivateKeyPkcs8Base64}) {
+                if (field == null || field.isBlank() || field.startsWith("vexra:")) {
+                    throw new IllegalArgumentException(
+                            "请用 openapi.live.text-config-file 指定本商户授权的 merchant-config-text.properties");
+                }
+            }
+        }
+
+        @Override
+        public String toString() {
+            return "MerchantLiveSecurityMaterial[redacted]";
+        }
     }
 
     /**

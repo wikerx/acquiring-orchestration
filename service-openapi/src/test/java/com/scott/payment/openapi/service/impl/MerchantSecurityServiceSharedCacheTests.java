@@ -5,6 +5,7 @@ import com.scott.payment.component.core.openapi.result.OpenApiResultCode;
 import com.scott.payment.component.db.auth.model.MerchantRuntimeProfile;
 import com.scott.payment.component.db.auth.service.MerchantKeyMetadataCacheService;
 import com.scott.payment.component.db.auth.service.MerchantRuntimeProfileCacheService;
+import com.scott.payment.component.db.auth.support.MerchantKeyCipher;
 import com.scott.payment.component.db.cache.service.ManagedCacheInvalidationCoordinator;
 import com.scott.payment.component.security.crypto.OpenApiPayloadCrypto;
 import com.scott.payment.component.security.key.OpenApiKeyMaterialFactory;
@@ -105,6 +106,7 @@ class MerchantSecurityServiceSharedCacheTests {
                 mock(MerchantRuntimeProfileCacheService.class);
         OpenApiMerchantSecretCache merchantSecretCache = mock(OpenApiMerchantSecretCache.class);
         MerchantSecurityServiceImpl service = new MerchantSecurityServiceImpl(
+                new MerchantKeyCipher(new java.security.SecureRandom().generateSeed(32), true),
                 merchantInfoMapper,
                 mock(MerchantJwtKeyMapper.class),
                 mock(PlatformPayloadKeyMapper.class),

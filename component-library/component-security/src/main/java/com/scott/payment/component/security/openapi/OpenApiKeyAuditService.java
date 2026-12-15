@@ -23,7 +23,7 @@ public class OpenApiKeyAuditService {
     /**
      * 判断材料是否属于需要二次确认和审计的高敏感材料。
      * <p>
-     * merchantKey 是 JWT 共享签名密钥，需要确认和审计，但不按“私钥材料导出”权限拦截。
+     * JWT 共享签名密钥与托管私钥同样要求敏感材料权限和操作 MFA。
      *
      * @param keyType 密钥材料类型
      * @return true 表示前端操作前应二次确认

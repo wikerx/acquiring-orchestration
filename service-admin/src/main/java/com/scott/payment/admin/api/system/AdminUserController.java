@@ -3,8 +3,8 @@ package com.scott.payment.admin.api.system;
 import com.scott.payment.admin.application.system.AdminUserApplicationService;
 import com.scott.payment.admin.dto.AdminUserProfileDTO;
 import com.scott.payment.admin.dto.SysUserAccountCreateRequest;
-import com.scott.payment.admin.dto.SysUserAccountDetailRequest;
 import com.scott.payment.admin.dto.SysUserAccountDTO;
+import com.scott.payment.admin.dto.SysUserAccountDetailRequest;
 import com.scott.payment.admin.dto.SysUserAccountQueryRequest;
 import com.scott.payment.admin.dto.SysUserAccountResetPasswordRequest;
 import com.scott.payment.admin.dto.SysUserAccountStatusRequest;
@@ -16,11 +16,12 @@ import com.scott.payment.component.core.auth.InternalAuthAccount;
 import com.scott.payment.component.core.auth.InternalAuthContextHolder;
 import com.scott.payment.component.core.model.CommonResult;
 import com.scott.payment.component.core.model.PageResult;
+import com.scott.payment.component.web.auth.annotation.OperationMfa;
 import com.scott.payment.component.web.auth.annotation.RequiresPermission;
 import com.scott.payment.component.web.operation.annotation.OperationLog;
 import com.scott.payment.component.web.operation.constant.OperationTypeConstants;
-import jakarta.servlet.http.HttpServletResponse;
 import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -148,6 +149,7 @@ public class AdminUserController {
      * @param request 重置密码请求
      * @return 空响应
      */
+    @OperationMfa("PASSWORD_RESET")
     @PostMapping("/reset-password")
     @RequiresPermission("system:user:resetPwd")
     @OperationLog(moduleName = "用户管理", businessType = OperationTypeConstants.UPDATE,

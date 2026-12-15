@@ -1,5 +1,6 @@
 package com.scott.payment.openapi.entity;
 
+import com.baomidou.mybatisplus.annotation.TableField;
 import com.baomidou.mybatisplus.annotation.TableName;
 import com.scott.payment.component.db.entity.BaseEntity;
 import lombok.Data;
@@ -26,9 +27,13 @@ public class MerchantResponseKeyDO extends BaseEntity {
     /**
      * 商户 RSA X.509 DER Base64 响应公钥。
      * <p>
-     * 平台只保存商户响应公钥；响应私钥由商户自己保存，用于解密平台响应 data。
+     * 响应与回调加密均使用此公钥。
      */
     private String publicKeyX509Base64;
+
+    /** 仅为平台生成的商户响应密钥托管密文，OpenAPI 日常读路径不加载该字段。 */
+    @TableField(select = false)
+    private String privateKeyPkcs8Base64;
 
     /**
      * 响应加密算法，当前固定为 RSA-OAEP-256 + AES-256-GCM。

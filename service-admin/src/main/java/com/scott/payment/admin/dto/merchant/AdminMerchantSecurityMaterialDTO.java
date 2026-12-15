@@ -1,12 +1,12 @@
 package com.scott.payment.admin.dto.merchant;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import lombok.Data;
 
 /**
  * 管理后台商户 OpenAPI 对接材料响应 DTO
  *
- * <p>用于一次性返回商户 OpenAPI 对接所需的敏感安全材料，
- * 包含对称密钥、公钥和私钥等高敏感信息，调用方必须受控存储。</p>
+ * <p>初始化或轮换只返回摘要及公钥，旧版敏感字段保留兼容但禁止序列化。</p>
  */
 @Data
 public class AdminMerchantSecurityMaterialDTO {
@@ -24,6 +24,7 @@ public class AdminMerchantSecurityMaterialDTO {
     /**
      * 商户 JWT 对称密钥原文，属于高敏感字段。
      */
+    @JsonIgnore
     private String merchantKey;
 
     /**
@@ -54,10 +55,11 @@ public class AdminMerchantSecurityMaterialDTO {
     /**
      * 商户响应私钥，PKCS8 Base64 编码，属于高敏感字段。
      */
+    @JsonIgnore
     private String merchantResponsePrivateKeyPkcs8Base64;
 
     /**
-     * 是否为一次性敏感材料响应，true 表示调用方应立即妥善保存。
+     * 兼容字段，初始化和轮换固定返回 false。
      */
     private Boolean oneTimeSecret;
 }

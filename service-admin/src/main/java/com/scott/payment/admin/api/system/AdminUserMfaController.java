@@ -8,6 +8,7 @@ import com.scott.payment.admin.dto.AdminUserMfaDTOs.UserMfaLogResponse;
 import com.scott.payment.admin.dto.AdminUserMfaDTOs.UserMfaStatusResponse;
 import com.scott.payment.component.core.model.CommonResult;
 import com.scott.payment.component.core.model.PageResult;
+import com.scott.payment.component.web.auth.annotation.OperationMfa;
 import com.scott.payment.component.web.auth.annotation.RequiresPermission;
 import com.scott.payment.component.web.operation.annotation.OperationLog;
 import com.scott.payment.component.web.operation.constant.OperationTypeConstants;
@@ -43,6 +44,7 @@ public class AdminUserMfaController {
      * @param request 目标用户及操作原因
      * @return 更新后的 MFA 状态
      */
+    @OperationMfa("MFA_ENABLE")
     @PostMapping("/require")
     @RequiresPermission("sys:user:mfa:require")
     @OperationLog(moduleName = "用户 MFA 管理", businessType = OperationTypeConstants.UPDATE,
@@ -57,6 +59,7 @@ public class AdminUserMfaController {
      * @param request 目标用户及操作原因
      * @return 重置后的 MFA 状态
      */
+    @OperationMfa("MFA_RESET")
     @PostMapping("/reset")
     @RequiresPermission("sys:user:mfa:reset")
     @OperationLog(moduleName = "用户 MFA 管理", businessType = OperationTypeConstants.UPDATE,
@@ -99,6 +102,7 @@ public class AdminUserMfaController {
      * @param request 目标用户及操作原因
      * @return 解锁后的 MFA 状态
      */
+    @OperationMfa("MFA_UNLOCK")
     @PostMapping("/unlock")
     @RequiresPermission("sys:user:mfa:unlock")
     @OperationLog(moduleName = "用户 MFA 管理", businessType = OperationTypeConstants.UPDATE,

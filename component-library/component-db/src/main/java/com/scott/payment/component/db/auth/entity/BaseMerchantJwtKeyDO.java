@@ -1,6 +1,8 @@
 package com.scott.payment.component.db.auth.entity;
 
+import com.baomidou.mybatisplus.annotation.FieldStrategy;
 import com.baomidou.mybatisplus.annotation.IdType;
+import com.baomidou.mybatisplus.annotation.TableField;
 import com.baomidou.mybatisplus.annotation.TableId;
 import com.baomidou.mybatisplus.annotation.TableName;
 import lombok.Data;
@@ -56,6 +58,7 @@ public class BaseMerchantJwtKeyDO {
     /**
      * 业务配置、令牌或缓存条目的失效时刻。
      */
+    @TableField(updateStrategy = FieldStrategy.ALWAYS)
     private LocalDateTime expireTime;
 
     /**

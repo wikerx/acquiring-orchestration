@@ -33,6 +33,9 @@ logs/
 *.log
 
 # Runtime / secrets
+merchant-keys-v1
+merchant-keys-v1.*
+db-*.sql.gcm
 .env
 .env.*
 !.env.example

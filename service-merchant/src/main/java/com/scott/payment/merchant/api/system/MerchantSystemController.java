@@ -2,9 +2,11 @@ package com.scott.payment.merchant.api.system;
 
 import com.scott.payment.component.core.model.CommonResult;
 import com.scott.payment.component.core.model.PageResult;
+import com.scott.payment.component.web.auth.annotation.OperationMfa;
 import com.scott.payment.component.web.auth.annotation.RequiresPermission;
 import com.scott.payment.component.web.operation.annotation.OperationLog;
 import com.scott.payment.component.web.operation.constant.OperationTypeConstants;
+import com.scott.payment.merchant.application.auth.MerchantClientIpResolver;
 import com.scott.payment.merchant.dto.system.MerchantSystemDTOs.AccountBaseSaveRequest;
 import com.scott.payment.merchant.dto.system.MerchantSystemDTOs.AccountDTO;
 import com.scott.payment.merchant.dto.system.MerchantSystemDTOs.AccountMfaActionRequest;
@@ -30,7 +32,6 @@ import com.scott.payment.merchant.dto.system.MerchantSystemDTOs.RoleQueryRequest
 import com.scott.payment.merchant.dto.system.MerchantSystemDTOs.RoleSaveRequest;
 import com.scott.payment.merchant.dto.system.MerchantSystemDTOs.StatusRequest;
 import com.scott.payment.merchant.service.MerchantSystemService;
-import com.scott.payment.merchant.application.auth.MerchantClientIpResolver;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
 import org.springframework.web.bind.annotation.DeleteMapping;
@@ -276,9 +277,11 @@ public class MerchantSystemController {
      * @param request 重置密码请求
      * @return 空结果
      */
+    @OperationMfa("PASSWORD_RESET")
     @PostMapping("/accounts/{id}/reset-password")
     @RequiresPermission("merchant:system:account:resetPassword")
-    @OperationLog(moduleName = "商户员工管理", businessType = OperationTypeConstants.UPDATE, operation = "重置商户员工密码")
+    @OperationLog(moduleName = "商户员工管理", businessType = OperationTypeConstants.UPDATE, operation = "重置商户员工密码",
+            recordRequest = false, recordResponse = false)
     public CommonResult<Void> resetAccountPassword(@PathVariable("id") Long id,
                                                    @Valid @RequestBody AccountResetPasswordRequest request,
                                                    HttpServletRequest servletRequest) {
@@ -370,9 +373,11 @@ public class MerchantSystemController {
      * @param request 操作请求
      * @return MFA 状态
      */
+    @OperationMfa("MFA_ENABLE")
     @PostMapping("/accounts/{id}/mfa/require")
     @RequiresPermission("merchant:system:account:mfa:require")
-    @OperationLog(moduleName = "商户员工 MFA", businessType = OperationTypeConstants.UPDATE, operation = "强制启用商户员工 MFA")
+    @OperationLog(moduleName = "商户员工 MFA", businessType = OperationTypeConstants.UPDATE, operation = "强制启用商户员工 MFA",
+            recordRequest = false, recordResponse = false)
     public CommonResult<AccountMfaStatusResponse> requireAccountMfa(@PathVariable("id") Long id,
                                                                     @Valid @RequestBody AccountMfaActionRequest request) {
         return success(merchantSystemService.requireAccountMfa(id, request));
@@ -385,9 +390,11 @@ public class MerchantSystemController {
      * @param request 操作请求
      * @return MFA 状态
      */
+    @OperationMfa("MFA_RESET")
     @PostMapping("/accounts/{id}/mfa/reset")
     @RequiresPermission("merchant:system:account:mfa:reset")
-    @OperationLog(moduleName = "商户员工 MFA", businessType = OperationTypeConstants.UPDATE, operation = "重置商户员工 MFA")
+    @OperationLog(moduleName = "商户员工 MFA", businessType = OperationTypeConstants.UPDATE, operation = "重置商户员工 MFA",
+            recordRequest = false, recordResponse = false)
     public CommonResult<AccountMfaStatusResponse> resetAccountMfa(@PathVariable("id") Long id,
                                                                   @Valid @RequestBody AccountMfaActionRequest request) {
         return success(merchantSystemService.resetAccountMfa(id, request));
@@ -430,9 +437,11 @@ public class MerchantSystemController {
      * @param request 操作请求
      * @return MFA 状态
      */
+    @OperationMfa("MFA_UNLOCK")
     @PostMapping("/accounts/{id}/mfa/unlock")
     @RequiresPermission("merchant:system:account:mfa:unlock")
-    @OperationLog(moduleName = "商户员工 MFA", businessType = OperationTypeConstants.UPDATE, operation = "解锁商户员工 MFA")
+    @OperationLog(moduleName = "商户员工 MFA", businessType = OperationTypeConstants.UPDATE, operation = "解锁商户员工 MFA",
+            recordRequest = false, recordResponse = false)
     public CommonResult<AccountMfaStatusResponse> unlockAccountMfa(@PathVariable("id") Long id,
                                                                    @Valid @RequestBody AccountMfaActionRequest request) {
         return success(merchantSystemService.unlockAccountMfa(id, request));

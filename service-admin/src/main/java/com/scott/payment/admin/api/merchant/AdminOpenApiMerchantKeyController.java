@@ -11,14 +11,16 @@ import com.scott.payment.component.core.enums.ApiResultEnum;
 import com.scott.payment.component.core.exception.ServiceException;
 import com.scott.payment.component.core.model.CommonResult;
 import com.scott.payment.component.core.model.PageResult;
+import com.scott.payment.component.security.openapi.OpenApiKeyAuditService;
 import com.scott.payment.component.security.openapi.OpenApiKeyCopyResponse;
 import com.scott.payment.component.security.openapi.OpenApiKeyDownloadFile;
 import com.scott.payment.component.security.openapi.OpenApiKeyExportFormat;
 import com.scott.payment.component.security.openapi.OpenApiKeyExportRequest;
 import com.scott.payment.component.security.openapi.OpenApiKeyType;
-import com.scott.payment.component.security.openapi.OpenApiKeyAuditService;
 import com.scott.payment.component.security.openapi.OpenApiMerchantKeyMaterialService;
 import com.scott.payment.component.security.openapi.OpenApiMerchantKeyMaterialVO;
+import com.scott.payment.component.web.auth.annotation.ApplicationPermissionCheck;
+import com.scott.payment.component.web.auth.annotation.OperationMfa;
 import com.scott.payment.component.web.auth.annotation.RequiresPermission;
 import com.scott.payment.component.web.operation.annotation.OperationLog;
 import com.scott.payment.component.web.operation.constant.OperationTypeConstants;
@@ -86,6 +88,7 @@ public class AdminOpenApiMerchantKeyController {
     @GetMapping("/{merchantId}")
     @RequiresPermission("merchant:material:view")
     public CommonResult<OpenApiMerchantKeyMaterialVO> getMaterial(@PathVariable("merchantId") String merchantId) {
+        merchantInfoApplicationService.requireMaterialScope(merchantId);
         return success(keyMaterialService.queryMaterial(merchantId));
     }
 
@@ -96,11 +99,14 @@ public class AdminOpenApiMerchantKeyController {
      * @param request    复制请求
      * @return 可复制文本
      */
+    @OperationMfa("KEY_COPY")
     @PostMapping("/{merchantId}/copy")
     @RequiresPermission("merchant:material:copy")
-    @OperationLog(moduleName = "OpenAPI对接材料", businessType = OperationTypeConstants.EXPORT, operation = "复制商户OpenAPI对接材料")
+    @OperationLog(moduleName = "OpenAPI对接材料", businessType = OperationTypeConstants.EXPORT, operation = "复制商户OpenAPI对接材料",
+            recordRequest = false, recordResponse = false)
     public CommonResult<OpenApiKeyCopyResponse> copy(@PathVariable("merchantId") String merchantId,
                                                      @RequestBody OpenApiKeyExportRequest request) {
+        merchantInfoApplicationService.requireMaterialScope(merchantId);
         requirePrivateMaterialPermission(request == null ? null : request.getKeyType());
         return success(keyMaterialService.copy(merchantId, request));
     }
@@ -112,11 +118,14 @@ public class AdminOpenApiMerchantKeyController {
      * @param request    查看请求
      * @return 可查看文本
      */
+    @OperationMfa("KEY_VIEW")
     @PostMapping("/{merchantId}/view")
     @RequiresPermission("merchant:material:copy")
-    @OperationLog(moduleName = "OpenAPI对接材料", businessType = OperationTypeConstants.QUERY, operation = "查看商户OpenAPI对接材料")
+    @OperationLog(moduleName = "OpenAPI对接材料", businessType = OperationTypeConstants.QUERY, operation = "查看商户OpenAPI对接材料",
+            recordRequest = false, recordResponse = false)
     public CommonResult<OpenApiKeyCopyResponse> view(@PathVariable("merchantId") String merchantId,
                                                      @RequestBody OpenApiKeyExportRequest request) {
+        merchantInfoApplicationService.requireMaterialScope(merchantId);
         requirePrivateMaterialPermission(request == null ? null : request.getKeyType());
         return success(keyMaterialService.copy(merchantId, request));
     }
@@ -129,12 +138,15 @@ public class AdminOpenApiMerchantKeyController {
      * @param format     下载格式
      * @return 附件文件
      */
+    @OperationMfa("KEY_DOWNLOAD")
     @GetMapping("/{merchantId}/download")
     @RequiresPermission("merchant:material:download")
-    @OperationLog(moduleName = "OpenAPI对接材料", businessType = OperationTypeConstants.EXPORT, operation = "下载商户OpenAPI对接材料")
+    @OperationLog(moduleName = "OpenAPI对接材料", businessType = OperationTypeConstants.EXPORT, operation = "下载商户OpenAPI对接材料",
+            recordRequest = false, recordResponse = false)
     public ResponseEntity<byte[]> download(@PathVariable("merchantId") String merchantId,
                                            @RequestParam("keyType") OpenApiKeyType keyType,
                                            @RequestParam(value = "format", required = false) OpenApiKeyExportFormat format) {
+        merchantInfoApplicationService.requireMaterialScope(merchantId);
         requirePrivateMaterialPermission(keyType);
         return toDownloadResponse(keyMaterialService.download(merchantId, keyType, format));
     }
@@ -144,11 +156,13 @@ public class AdminOpenApiMerchantKeyController {
      *
      * @param merchantId 商户号
      * @param request    轮换请求
-     * @return 最新一次性安全材料
+     * @return 轮换后的非敏感概要
      */
+    @OperationMfa("KEY_ROTATE")
     @PostMapping("/{merchantId}/rotate")
-    @RequiresPermission("merchant:key:rotate")
-    @OperationLog(moduleName = "OpenAPI对接材料", businessType = OperationTypeConstants.UPDATE, operation = "轮换商户OpenAPI密钥")
+    @ApplicationPermissionCheck
+    @OperationLog(moduleName = "OpenAPI对接材料", businessType = OperationTypeConstants.UPDATE, operation = "轮换商户OpenAPI密钥",
+            recordRequest = false, recordResponse = false)
     public CommonResult<AdminMerchantSecurityMaterialDTO> rotate(@PathVariable("merchantId") String merchantId,
                                                                  @RequestBody OpenApiKeyExportRequest request) {
         OpenApiKeyType keyType = request == null ? null : request.getKeyType();
@@ -172,9 +186,11 @@ public class AdminOpenApiMerchantKeyController {
      * @param enabled true 启用，false 停用
      * @return 空成功结果
      */
+    @OperationMfa("KEY_STATUS")
     @PostMapping("/{merchantId}/status")
-    @RequiresPermission("merchant:key:rotate")
-    @OperationLog(moduleName = "OpenAPI对接材料", businessType = OperationTypeConstants.UPDATE, operation = "启停商户OpenAPI密钥")
+    @ApplicationPermissionCheck
+    @OperationLog(moduleName = "OpenAPI对接材料", businessType = OperationTypeConstants.UPDATE, operation = "启停商户OpenAPI密钥",
+            recordRequest = false, recordResponse = false)
     public CommonResult<Void> updateStatus(@PathVariable("merchantId") String merchantId,
                                            @RequestParam("keyType") OpenApiKeyType keyType,
                                            @RequestParam("enabled") boolean enabled) {
@@ -193,6 +209,7 @@ public class AdminOpenApiMerchantKeyController {
     @RequiresPermission("merchant:material:logs")
     public CommonResult<PageResult<SysOperLogDTO>> logs(@PathVariable("merchantId") String merchantId,
                                                         @RequestBody(required = false) SysOperLogQueryRequest request) {
+        merchantInfoApplicationService.requireMaterialScope(merchantId);
         SysOperLogQueryRequest query = request == null ? new SysOperLogQueryRequest() : request;
         query.setMerchantId(merchantId);
         query.setModuleName(OPENAPI_KEY_MODULE_NAME);
@@ -206,11 +223,15 @@ public class AdminOpenApiMerchantKeyController {
      * @throws ServiceException 当前账号缺少私钥材料导出权限时抛出
      */
     private void requirePrivateMaterialPermission(OpenApiKeyType keyType) {
-        if (!keyAuditService.isPrivateMaterial(keyType)) {
+        if (keyType == OpenApiKeyType.PLATFORM_PRIVATE_KEY) {
+            throw new ServiceException(ApiResultEnum.FORBIDDEN);
+        }
+        if (!keyAuditService.isSensitiveMaterial(keyType)) {
             return;
         }
         InternalAuthAccount account = InternalAuthContextHolder.get();
-        List<String> permissions = account == null ? List.of() : account.getPermissions();
+        List<String> permissions = account == null || account.getPermissions() == null
+                ? List.of() : account.getPermissions();
         if (!permissions.contains("*:*:*") && !permissions.contains("merchant:material:private")) {
             throw new ServiceException(ApiResultEnum.FORBIDDEN.getCode(), "缺少私钥材料导出权限");
         }

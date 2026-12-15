@@ -1,9 +1,9 @@
 package com.scott.payment.admin.service.impl;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.scott.payment.admin.dto.merchant.AdminMerchantFormOptionsDTO;
 import com.scott.payment.admin.dto.merchant.AdminMerchantInfoDTO;
 import com.scott.payment.admin.dto.merchant.AdminMerchantSaveRequest;
@@ -15,24 +15,25 @@ import com.scott.payment.admin.mapper.BaseMccLevel1Mapper;
 import com.scott.payment.admin.mapper.BaseMccLevel2Mapper;
 import com.scott.payment.admin.mapper.FeePlanMapper;
 import com.scott.payment.admin.mapper.MerchantFundAccountMapper;
+import com.scott.payment.component.core.iso.IsoCountryInfo;
+import com.scott.payment.component.core.iso.IsoCurrencyInfo;
 import com.scott.payment.component.db.auth.entity.BaseMerchantInfoDO;
 import com.scott.payment.component.db.auth.entity.BaseMerchantJwtKeyDO;
 import com.scott.payment.component.db.auth.entity.BaseMerchantResponseKeyDO;
 import com.scott.payment.component.db.auth.entity.BasePlatformPayloadKeyDO;
 import com.scott.payment.component.db.auth.mapper.BaseMerchantInfoMapper;
-import com.scott.payment.component.db.auth.service.MerchantRuntimeProfileCacheService;
-import com.scott.payment.component.db.cache.service.ManagedCacheInvalidationCoordinator;
 import com.scott.payment.component.db.auth.mapper.BaseMerchantJwtKeyMapper;
 import com.scott.payment.component.db.auth.mapper.BaseMerchantResponseKeyMapper;
 import com.scott.payment.component.db.auth.mapper.BasePlatformPayloadKeyMapper;
 import com.scott.payment.component.db.auth.mapper.SysAccountMapper;
-import com.scott.payment.component.core.iso.IsoCountryInfo;
-import com.scott.payment.component.core.iso.IsoCurrencyInfo;
-import com.scott.payment.component.db.iso.service.IsoDictionaryService;
+import com.scott.payment.component.db.auth.service.MerchantRuntimeProfileCacheService;
+import com.scott.payment.component.db.auth.support.MerchantKeyCipher;
+import com.scott.payment.component.db.cache.service.ManagedCacheInvalidationCoordinator;
 import com.scott.payment.component.db.iso.entity.IsoCountryDO;
 import com.scott.payment.component.db.iso.entity.IsoCurrencyDO;
 import com.scott.payment.component.db.iso.mapper.IsoCountryMapper;
 import com.scott.payment.component.db.iso.mapper.IsoCurrencyMapper;
+import com.scott.payment.component.db.iso.service.IsoDictionaryService;
 import com.scott.payment.component.db.mcc.model.MccOptionSnapshot;
 import com.scott.payment.component.db.mcc.service.MccOptionCacheReader;
 import com.scott.payment.component.security.key.OpenApiKeyMaterialFactory;
@@ -41,8 +42,8 @@ import org.apache.ibatis.builder.MapperBuilderAssistant;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
-import org.mockito.Mock;
 import org.mockito.InOrder;
+import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
 import java.math.BigDecimal;
@@ -53,9 +54,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -173,6 +174,7 @@ class AdminMerchantInfoServiceImplTest {
         TableInfoHelper.initTableInfo(assistant, BasePlatformPayloadKeyDO.class);
         TableInfoHelper.initTableInfo(assistant, BaseMerchantResponseKeyDO.class);
         service = new AdminMerchantInfoServiceImpl(
+                new MerchantKeyCipher(new java.security.SecureRandom().generateSeed(32), true),
                 merchantInfoMapper,
                 jwtKeyMapper,
                 platformPayloadKeyMapper,

@@ -12,12 +12,13 @@ import com.scott.payment.admin.dto.merchant.AdminMerchantStatusRequest;
 import com.scott.payment.admin.dto.merchant.MerchantOnboardingDTOs;
 import com.scott.payment.component.core.model.CommonResult;
 import com.scott.payment.component.core.model.PageResult;
+import com.scott.payment.component.web.auth.annotation.OperationMfa;
 import com.scott.payment.component.web.auth.annotation.RequiresPermission;
 import com.scott.payment.component.web.operation.annotation.OperationLog;
 import com.scott.payment.component.web.operation.constant.OperationTypeConstants;
 import jakarta.validation.Valid;
-import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.DeleteMapping;
+import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.PutMapping;
@@ -188,11 +189,13 @@ public class AdminMerchantInfoController {
      * 初始化商户 OpenAPI 对接材料。
      *
      * @param merchantId 商户号
-     * @return 一次性安全材料
+     * @return 初始化后的脱敏摘要和公钥
      */
+    @OperationMfa("KEY_INIT")
     @PostMapping("/{merchantId}/security-material/provision")
-    @RequiresPermission("merchant:material:view")
-    @OperationLog(moduleName = "商户信息管理", businessType = OperationTypeConstants.UPDATE, operation = "生成商户OpenAPI对接材料")
+    @RequiresPermission("merchant:key:rotate")
+    @OperationLog(moduleName = "商户信息管理", businessType = OperationTypeConstants.UPDATE, operation = "生成商户OpenAPI对接材料",
+            recordRequest = false, recordResponse = false)
     public CommonResult<AdminMerchantSecurityMaterialDTO> provisionSecurityMaterial(@PathVariable("merchantId") String merchantId) {
         return success(adminMerchantInfoApplicationService.provisionSecurityMaterial(merchantId));
     }
@@ -215,9 +218,11 @@ public class AdminMerchantInfoController {
      * @param merchantId 商户号
      * @return 轮换后的安全材料
      */
+    @OperationMfa("JWT_ROTATE")
     @PostMapping("/{merchantId}/jwt-key/rotate")
     @RequiresPermission("merchant:key:rotate")
-    @OperationLog(moduleName = "商户信息管理", businessType = OperationTypeConstants.UPDATE, operation = "轮换商户JWT密钥")
+    @OperationLog(moduleName = "商户信息管理", businessType = OperationTypeConstants.UPDATE, operation = "轮换商户JWT密钥",
+            recordRequest = false, recordResponse = false)
     public CommonResult<AdminMerchantSecurityMaterialDTO> rotateJwtKey(@PathVariable("merchantId") String merchantId) {
         return success(adminMerchantInfoApplicationService.rotateJwtKey(merchantId));
     }
@@ -228,9 +233,11 @@ public class AdminMerchantInfoController {
      * @param merchantId 商户号
      * @return 轮换后的安全材料
      */
+    @OperationMfa("PLATFORM_ROTATE")
     @PostMapping("/{merchantId}/platform-payload-key/rotate")
     @RequiresPermission("merchant:platform-payload-key:rotate")
-    @OperationLog(moduleName = "商户信息管理", businessType = OperationTypeConstants.UPDATE, operation = "轮换平台请求体密钥")
+    @OperationLog(moduleName = "商户信息管理", businessType = OperationTypeConstants.UPDATE, operation = "轮换平台请求体密钥",
+            recordRequest = false, recordResponse = false)
     public CommonResult<AdminMerchantSecurityMaterialDTO> rotatePlatformPayloadKey(@PathVariable("merchantId") String merchantId) {
         return success(adminMerchantInfoApplicationService.rotatePlatformPayloadKey(merchantId));
     }
@@ -241,9 +248,11 @@ public class AdminMerchantInfoController {
      * @param merchantId 商户号
      * @return 轮换后的安全材料
      */
+    @OperationMfa("RESPONSE_ROTATE")
     @PostMapping("/{merchantId}/response-key/rotate")
     @RequiresPermission("merchant:response-key:update")
-    @OperationLog(moduleName = "商户信息管理", businessType = OperationTypeConstants.UPDATE, operation = "生成商户响应密钥")
+    @OperationLog(moduleName = "商户信息管理", businessType = OperationTypeConstants.UPDATE, operation = "生成商户响应密钥",
+            recordRequest = false, recordResponse = false)
     public CommonResult<AdminMerchantSecurityMaterialDTO> rotateMerchantResponseKey(@PathVariable("merchantId") String merchantId) {
         return success(adminMerchantInfoApplicationService.rotateMerchantResponseKey(merchantId));
     }
@@ -255,6 +264,7 @@ public class AdminMerchantInfoController {
      * @param request    响应公钥更新请求
      * @return 更新后的商户资料
      */
+    @OperationMfa("RESPONSE_UPDATE")
     @PutMapping("/{merchantId}/response-key")
     @RequiresPermission("merchant:response-key:update")
     @OperationLog(moduleName = "商户信息管理", businessType = OperationTypeConstants.UPDATE,

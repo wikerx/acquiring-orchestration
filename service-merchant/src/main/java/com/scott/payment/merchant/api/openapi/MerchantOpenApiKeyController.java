@@ -5,20 +5,21 @@ import com.scott.payment.component.core.auth.InternalAuthContextHolder;
 import com.scott.payment.component.core.enums.ApiResultEnum;
 import com.scott.payment.component.core.exception.ServiceException;
 import com.scott.payment.component.core.model.CommonResult;
+import com.scott.payment.component.core.model.PageResult;
+import com.scott.payment.component.security.openapi.OpenApiKeyAuditService;
 import com.scott.payment.component.security.openapi.OpenApiKeyCopyResponse;
 import com.scott.payment.component.security.openapi.OpenApiKeyDownloadFile;
 import com.scott.payment.component.security.openapi.OpenApiKeyExportFormat;
 import com.scott.payment.component.security.openapi.OpenApiKeyExportRequest;
 import com.scott.payment.component.security.openapi.OpenApiKeyType;
-import com.scott.payment.component.security.openapi.OpenApiKeyAuditService;
 import com.scott.payment.component.security.openapi.OpenApiMerchantKeyMaterialVO;
+import com.scott.payment.component.web.auth.annotation.OperationMfa;
 import com.scott.payment.component.web.auth.annotation.RequiresPermission;
 import com.scott.payment.component.web.operation.annotation.OperationLog;
 import com.scott.payment.component.web.operation.constant.OperationTypeConstants;
-import com.scott.payment.component.core.model.PageResult;
+import com.scott.payment.merchant.application.openapi.MerchantOpenApiKeyApplicationService;
 import com.scott.payment.merchant.dto.SysOperLogDTO;
 import com.scott.payment.merchant.dto.SysOperLogQueryRequest;
-import com.scott.payment.merchant.application.openapi.MerchantOpenApiKeyApplicationService;
 import com.scott.payment.merchant.service.MerchantOperLogService;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
@@ -83,10 +84,23 @@ public class MerchantOpenApiKeyController {
      * @param request 复制请求
      * @return 可复制文本
      */
+    @OperationMfa("KEY_COPY")
     @PostMapping("/copy")
     @RequiresPermission("merchant:openapi:key:copy")
-    @OperationLog(moduleName = "商户OpenAPI密钥", businessType = OperationTypeConstants.EXPORT, operation = "复制OpenAPI接入材料")
+    @OperationLog(moduleName = "商户OpenAPI密钥", businessType = OperationTypeConstants.EXPORT, operation = "复制OpenAPI接入材料",
+            recordRequest = false, recordResponse = false)
     public CommonResult<OpenApiKeyCopyResponse> copy(@RequestBody OpenApiKeyExportRequest request) {
+        requireCopyPermission(request == null ? null : request.getKeyType());
+        return success(keyApplicationService.copy(currentMerchantId(), request));
+    }
+
+    /** 完整查看与复制独立验证，沿用敏感材料的专项权限。 */
+    @OperationMfa("KEY_VIEW")
+    @PostMapping("/view")
+    @RequiresPermission("merchant:openapi:key:copy")
+    @OperationLog(moduleName = "商户OpenAPI密钥", businessType = OperationTypeConstants.QUERY, operation = "查看OpenAPI接入材料",
+            recordRequest = false, recordResponse = false)
+    public CommonResult<OpenApiKeyCopyResponse> view(@RequestBody OpenApiKeyExportRequest request) {
         requireCopyPermission(request == null ? null : request.getKeyType());
         return success(keyApplicationService.copy(currentMerchantId(), request));
     }
@@ -98,9 +112,11 @@ public class MerchantOpenApiKeyController {
      * @param format  下载格式
      * @return 附件文件
      */
+    @OperationMfa("KEY_DOWNLOAD")
     @GetMapping("/download")
     @RequiresPermission("merchant:openapi:key:download")
-    @OperationLog(moduleName = "商户OpenAPI密钥", businessType = OperationTypeConstants.EXPORT, operation = "下载OpenAPI接入材料")
+    @OperationLog(moduleName = "商户OpenAPI密钥", businessType = OperationTypeConstants.EXPORT, operation = "下载OpenAPI接入材料",
+            recordRequest = false, recordResponse = false)
     public ResponseEntity<byte[]> download(@RequestParam("keyType") OpenApiKeyType keyType,
                                            @RequestParam(value = "format", required = false) OpenApiKeyExportFormat format) {
         requireDownloadPermission(keyType);
@@ -113,9 +129,11 @@ public class MerchantOpenApiKeyController {
      * @param request 轮换请求
      * @return 轮换后的密钥概要
      */
+    @OperationMfa("KEY_ROTATE")
     @PostMapping("/rotate")
     @RequiresPermission("merchant:openapi:key:view")
-    @OperationLog(moduleName = "商户OpenAPI密钥", businessType = OperationTypeConstants.UPDATE, operation = "轮换OpenAPI密钥")
+    @OperationLog(moduleName = "商户OpenAPI密钥", businessType = OperationTypeConstants.UPDATE, operation = "轮换OpenAPI密钥",
+            recordRequest = false, recordResponse = false)
     public CommonResult<OpenApiMerchantKeyMaterialVO> rotate(@RequestBody OpenApiKeyExportRequest request) {
         OpenApiKeyType keyType = request == null ? null : request.getKeyType();
         requireRotatePermission(keyType);
@@ -129,9 +147,11 @@ public class MerchantOpenApiKeyController {
      * @param enabled true 启用，false 停用
      * @return 空成功结果
      */
+    @OperationMfa("KEY_STATUS")
     @PostMapping("/status")
     @RequiresPermission("merchant:openapi:key:view")
-    @OperationLog(moduleName = "商户OpenAPI密钥", businessType = OperationTypeConstants.UPDATE, operation = "启停OpenAPI密钥")
+    @OperationLog(moduleName = "商户OpenAPI密钥", businessType = OperationTypeConstants.UPDATE, operation = "启停OpenAPI密钥",
+            recordRequest = false, recordResponse = false)
     public CommonResult<Void> updateStatus(@RequestParam("keyType") OpenApiKeyType keyType,
                                            @RequestParam("enabled") boolean enabled) {
         requireRotatePermission(keyType);
@@ -235,7 +255,8 @@ public class MerchantOpenApiKeyController {
      */
     private void requirePermission(String permission, String message) {
         InternalAuthAccount account = InternalAuthContextHolder.get();
-        List<String> permissions = account == null ? List.of() : account.getPermissions();
+        List<String> permissions = account == null || account.getPermissions() == null
+                ? List.of() : account.getPermissions();
         if (!permissions.contains("*:*:*") && !permissions.contains(permission)) {
             throw new ServiceException(ApiResultEnum.FORBIDDEN.getCode(), message);
         }

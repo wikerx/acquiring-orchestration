@@ -1,12 +1,12 @@
 package com.scott.payment.admin.service.impl;
 
 import com.baomidou.dynamic.datasource.annotation.DS;
-import com.scott.payment.admin.application.merchantpayment.AdminMerchantAdmissionInitialization;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
-import com.scott.payment.admin.dto.merchant.AdminMerchantInfoDTO;
+import com.scott.payment.admin.application.merchantpayment.AdminMerchantAdmissionInitialization;
 import com.scott.payment.admin.dto.merchant.AdminMerchantFormOptionsDTO;
+import com.scott.payment.admin.dto.merchant.AdminMerchantInfoDTO;
 import com.scott.payment.admin.dto.merchant.AdminMerchantKeyBundleDTO;
 import com.scott.payment.admin.dto.merchant.AdminMerchantKeyMaterialDTO;
 import com.scott.payment.admin.dto.merchant.AdminMerchantKeySummaryDTO;
@@ -15,15 +15,16 @@ import com.scott.payment.admin.dto.merchant.AdminMerchantResponseKeyRequest;
 import com.scott.payment.admin.dto.merchant.AdminMerchantSaveRequest;
 import com.scott.payment.admin.dto.merchant.AdminMerchantSecurityMaterialDTO;
 import com.scott.payment.admin.dto.merchant.MerchantOnboardingDTOs;
-import com.scott.payment.admin.service.AdminMerchantInfoService;
 import com.scott.payment.admin.entity.fee.FeeEntities.FeePlanDO;
 import com.scott.payment.admin.entity.fund.FundAccountEntities.MerchantFundAccountDO;
 import com.scott.payment.admin.mapper.FeePlanMapper;
 import com.scott.payment.admin.mapper.MerchantFundAccountMapper;
+import com.scott.payment.admin.service.AdminMerchantInfoService;
+import com.scott.payment.component.core.cache.PaymentCacheNames;
 import com.scott.payment.component.core.enums.ApiResultEnum;
 import com.scott.payment.component.core.exception.ServiceException;
+import com.scott.payment.component.core.iso.IsoCurrencyInfo;
 import com.scott.payment.component.core.model.PageResult;
-import com.scott.payment.component.core.cache.PaymentCacheNames;
 import com.scott.payment.component.db.auth.entity.BaseMerchantInfoDO;
 import com.scott.payment.component.db.auth.entity.BaseMerchantJwtKeyDO;
 import com.scott.payment.component.db.auth.entity.BaseMerchantResponseKeyDO;
@@ -36,16 +37,18 @@ import com.scott.payment.component.db.auth.mapper.BasePlatformPayloadKeyMapper;
 import com.scott.payment.component.db.auth.mapper.SysAccountMapper;
 import com.scott.payment.component.db.auth.model.MerchantRuntimeProfile;
 import com.scott.payment.component.db.auth.service.MerchantRuntimeProfileCacheService;
+import com.scott.payment.component.db.auth.support.MerchantKeyCipher.Purpose;
+import com.scott.payment.component.db.auth.support.MerchantKeyCipher;
 import com.scott.payment.component.db.auth.support.MerchantLocaleSupport;
+import com.scott.payment.component.db.auth.support.MerchantResponseKeyPair;
 import com.scott.payment.component.db.cache.service.ManagedCacheInvalidationCoordinator;
 import com.scott.payment.component.db.constant.DataSourceName;
-import com.scott.payment.component.core.iso.IsoCurrencyInfo;
 import com.scott.payment.component.db.iso.service.IsoDictionaryService;
 import com.scott.payment.component.db.mcc.model.MccOptionSnapshot;
 import com.scott.payment.component.db.mcc.service.MccOptionCacheReader;
-import com.scott.payment.component.security.key.OpenApiKeyMaterialFactory;
 import com.scott.payment.component.security.key.OpenApiKeyMaterialFactory.MerchantJwtKey;
 import com.scott.payment.component.security.key.OpenApiKeyMaterialFactory.RsaKeyMaterial;
+import com.scott.payment.component.security.key.OpenApiKeyMaterialFactory;
 import com.scott.payment.component.security.openapi.OpenApiKeyType;
 import com.scott.payment.component.security.openapi.OpenApiMerchantKeyMaterialService;
 import org.springframework.stereotype.Service;
@@ -71,6 +74,8 @@ import java.util.stream.Collectors;
  */
 @Service
 public class AdminMerchantInfoServiceImpl implements AdminMerchantInfoService {
+
+    private final MerchantKeyCipher keyCipher;
 
     private static final int NOT_DELETED = 0;
     private static final int ENABLED = 1;
@@ -168,6 +173,7 @@ public class AdminMerchantInfoServiceImpl implements AdminMerchantInfoService {
     /**
      * 创建管理后台商户信息服务实现。
      *
+     * @param keyCipher 商户密钥字段加解密组件
      * @param merchantInfoMapper        商户基础资料 Mapper
      * @param jwtKeyMapper              商户 JWT 密钥 Mapper
      * @param platformPayloadKeyMapper  平台请求体密钥 Mapper
@@ -187,7 +193,8 @@ public class AdminMerchantInfoServiceImpl implements AdminMerchantInfoService {
      * @param merchantIdAllocationService 六位商户号数据库年度序列分配服务
      * @param merchantAdmissionInitialization 根据部署阶段设置新商户的准入模式
      */
-    public AdminMerchantInfoServiceImpl(BaseMerchantInfoMapper merchantInfoMapper,
+    public AdminMerchantInfoServiceImpl(MerchantKeyCipher keyCipher,
+                                        BaseMerchantInfoMapper merchantInfoMapper,
                                         BaseMerchantJwtKeyMapper jwtKeyMapper,
                                         BasePlatformPayloadKeyMapper platformPayloadKeyMapper,
                                         BaseMerchantResponseKeyMapper responseKeyMapper,
@@ -206,6 +213,7 @@ public class AdminMerchantInfoServiceImpl implements AdminMerchantInfoService {
                                         MerchantOnboardingService merchantOnboardingService,
                                         MerchantIdAllocationService merchantIdAllocationService,
                                         AdminMerchantAdmissionInitialization merchantAdmissionInitialization) {
+        this.keyCipher = keyCipher;
         this.merchantInfoMapper = merchantInfoMapper;
         this.jwtKeyMapper = jwtKeyMapper;
         this.platformPayloadKeyMapper = platformPayloadKeyMapper;
@@ -581,13 +589,17 @@ public class AdminMerchantInfoServiceImpl implements AdminMerchantInfoService {
      * 一次性初始化商户的 JWT、平台请求体和响应密钥材料。
      *
      * @param merchantId 商户号
-     * @return 一次性安全材料
+     * @return 初始化后的脱敏摘要和公钥
      */
     @Override
     @DS(DataSourceName.MASTER)
     @Transactional(rollbackFor = Exception.class)
     public AdminMerchantSecurityMaterialDTO provisionSecurityMaterial(String merchantId) {
-        BaseMerchantInfoDO merchant = requireMerchantByMerchantId(merchantId);
+        BaseMerchantInfoDO merchant = lockMerchantForKeys(merchantId);
+        // 包括停用、逻辑删除及仅初始化部分材料的历史商户。当前读避免沿用旧快照。
+        if (merchantInfoMapper.hasKeyHistory(merchant.getMerchantId())) {
+            throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(), "已存在密钥记录，请按类型轮换");
+        }
         prepareKeyMetadataInvalidation(merchant.getMerchantId());
         MerchantJwtKey jwtKey = rotateJwtKeyInternal(merchant.getMerchantId());
         RsaKeyMaterial platformKey = rotatePlatformKeyInternal(merchant.getMerchantId());
@@ -595,14 +607,12 @@ public class AdminMerchantInfoServiceImpl implements AdminMerchantInfoService {
         AdminMerchantSecurityMaterialDTO dto = new AdminMerchantSecurityMaterialDTO();
         dto.setMerchantId(merchant.getMerchantId());
         dto.setMerchantName(merchant.getMerchantName());
-        dto.setMerchantKey(jwtKey.merchantKey());
         dto.setMerchantKeyMasked(mask(jwtKey.merchantKey()));
         dto.setJwtAlgorithm(jwtKey.algorithm());
         dto.setJwtExpiresSeconds(jwtKey.expiresSeconds());
         dto.setPlatformPublicKeyX509Base64(platformKey.publicKeyX509Base64());
         dto.setMerchantResponsePublicKeyX509Base64(responseKey.publicKeyX509Base64());
-        dto.setMerchantResponsePrivateKeyPkcs8Base64(responseKey.privateKeyPkcs8Base64());
-        dto.setOneTimeSecret(true);
+        dto.setOneTimeSecret(false);
         securityNotificationService.sendAfterCommit(merchant,
                 AdminMerchantSecurityNotificationService.TEMPLATE_CREATED,
                 "OpenAPI 接入密钥套件",
@@ -652,15 +662,14 @@ public class AdminMerchantInfoServiceImpl implements AdminMerchantInfoService {
     @DS(DataSourceName.MASTER)
     @Transactional(rollbackFor = Exception.class)
     public AdminMerchantSecurityMaterialDTO rotateJwtKey(String merchantId) {
-        BaseMerchantInfoDO merchant = requireMerchantByMerchantId(merchantId);
+        BaseMerchantInfoDO merchant = lockMerchantForKeys(merchantId);
         prepareKeyMetadataInvalidation(merchant.getMerchantId());
         MerchantJwtKey jwtKey = rotateJwtKeyInternal(merchant.getMerchantId());
         AdminMerchantSecurityMaterialDTO dto = baseMaterial(merchant);
-        dto.setMerchantKey(jwtKey.merchantKey());
         dto.setMerchantKeyMasked(mask(jwtKey.merchantKey()));
         dto.setJwtAlgorithm(jwtKey.algorithm());
         dto.setJwtExpiresSeconds(jwtKey.expiresSeconds());
-        dto.setOneTimeSecret(true);
+        dto.setOneTimeSecret(false);
         securityNotificationService.sendAfterCommit(merchant,
                 AdminMerchantSecurityNotificationService.TEMPLATE_RESET,
                 "JWT 签名密钥",
@@ -678,7 +687,7 @@ public class AdminMerchantInfoServiceImpl implements AdminMerchantInfoService {
     @DS(DataSourceName.MASTER)
     @Transactional(rollbackFor = Exception.class)
     public AdminMerchantSecurityMaterialDTO rotatePlatformPayloadKey(String merchantId) {
-        BaseMerchantInfoDO merchant = requireMerchantByMerchantId(merchantId);
+        BaseMerchantInfoDO merchant = lockMerchantForKeys(merchantId);
         prepareKeyMetadataInvalidation(merchant.getMerchantId());
         RsaKeyMaterial platformKey = rotatePlatformKeyInternal(merchant.getMerchantId());
         AdminMerchantSecurityMaterialDTO dto = baseMaterial(merchant);
@@ -701,13 +710,12 @@ public class AdminMerchantInfoServiceImpl implements AdminMerchantInfoService {
     @DS(DataSourceName.MASTER)
     @Transactional(rollbackFor = Exception.class)
     public AdminMerchantSecurityMaterialDTO rotateMerchantResponseKey(String merchantId) {
-        BaseMerchantInfoDO merchant = requireMerchantByMerchantId(merchantId);
+        BaseMerchantInfoDO merchant = lockMerchantForKeys(merchantId);
         prepareKeyMetadataInvalidation(merchant.getMerchantId());
         RsaKeyMaterial responseKey = rotateResponseKeyInternal(merchant.getMerchantId());
         AdminMerchantSecurityMaterialDTO dto = baseMaterial(merchant);
         dto.setMerchantResponsePublicKeyX509Base64(responseKey.publicKeyX509Base64());
-        dto.setMerchantResponsePrivateKeyPkcs8Base64(responseKey.privateKeyPkcs8Base64());
-        dto.setOneTimeSecret(true);
+        dto.setOneTimeSecret(false);
         securityNotificationService.sendAfterCommit(merchant,
                 AdminMerchantSecurityNotificationService.TEMPLATE_RESET,
                 "商户响应密钥",
@@ -726,7 +734,7 @@ public class AdminMerchantInfoServiceImpl implements AdminMerchantInfoService {
     @DS(DataSourceName.MASTER)
     @Transactional(rollbackFor = Exception.class)
     public void setOpenApiKeyEnabled(String merchantId, OpenApiKeyType keyType, boolean enabled) {
-        BaseMerchantInfoDO merchant = requireMerchantByMerchantId(merchantId);
+        BaseMerchantInfoDO merchant = lockMerchantForKeys(merchantId);
         prepareKeyMetadataInvalidation(merchant.getMerchantId());
         openApiKeyMaterialService.setEnabled(merchant.getMerchantId(), keyType, enabled);
         securityNotificationService.sendAfterCommit(
@@ -750,8 +758,14 @@ public class AdminMerchantInfoServiceImpl implements AdminMerchantInfoService {
     @DS(DataSourceName.MASTER)
     @Transactional(rollbackFor = Exception.class)
     public AdminMerchantInfoDTO updateMerchantResponseKey(String merchantId, AdminMerchantResponseKeyRequest request) {
-        BaseMerchantInfoDO merchant = requireMerchantByMerchantId(merchantId);
+        BaseMerchantInfoDO merchant = lockMerchantForKeys(merchantId);
         String publicKey = normalizeBase64(request.getPublicKeyX509Base64(), "响应公钥格式不正确");
+        String privateKey = StringUtils.hasText(request.getPrivateKeyPkcs8Base64())
+                ? normalizeOptionalBase64(request.getPrivateKeyPkcs8Base64(), "响应私钥格式不正确") : null;
+        int bits = MerchantResponseKeyPair.validate(publicKey, privateKey);
+        if (request.getEnabled() != null && request.getEnabled() != ENABLED && request.getEnabled() != DISABLED) {
+            throw new ServiceException(ApiResultEnum.PARAM_INVALID);
+        }
         prepareKeyMetadataInvalidation(merchant.getMerchantId());
         BaseMerchantResponseKeyDO row = selectResponseKey(merchant.getMerchantId());
         LocalDateTime now = LocalDateTime.now();
@@ -762,17 +776,20 @@ public class AdminMerchantInfoServiceImpl implements AdminMerchantInfoService {
             row.setDeleted(NOT_DELETED);
         }
         row.setPublicKeyX509Base64(publicKey);
-        if (StringUtils.hasText(request.getPrivateKeyPkcs8Base64())) {
-            row.setPrivateKeyPkcs8Base64(normalizeOptionalBase64(request.getPrivateKeyPkcs8Base64(), "响应私钥格式不正确"));
-        }
+        row.setPrivateKeyPkcs8Base64(privateKey == null ? null : keyCipher.seal(
+                Purpose.MERCHANT_RESPONSE, merchant.getMerchantId(), publicKey, privateKey));
         row.setAlgorithm(PAYLOAD_ALGORITHM);
-        row.setKeySize(DEFAULT_KEY_SIZE);
+        row.setKeySize(bits);
         row.setEnabled(request.getEnabled() == null ? ENABLED : request.getEnabled());
         row.setGmtModified(now);
         if (row.getId() == null) {
             responseKeyMapper.insert(row);
         } else {
-            responseKeyMapper.updateById(row);
+            // 显式更新 NULL，避免 MyBatis 默认忽略空值导致旧私钥随新公钥交付。
+            responseKeyMapper.update(row, Wrappers.<BaseMerchantResponseKeyDO>lambdaUpdate()
+                    .eq(BaseMerchantResponseKeyDO::getId, row.getId())
+                    .eq(BaseMerchantResponseKeyDO::getMerchantId, merchant.getMerchantId())
+                    .set(privateKey == null, BaseMerchantResponseKeyDO::getPrivateKeyPkcs8Base64, null));
         }
         return toDTO(merchant);
     }
@@ -802,8 +819,7 @@ public class AdminMerchantInfoServiceImpl implements AdminMerchantInfoService {
     /**
      * 使商户当前启用 JWT 密钥立即过期并创建新的对称密钥记录。
      *
-     * <p>生成的密钥属于一次性敏感材料，仅允许由受控上层响应交付，
-     * 禁止写入日志或在后续查询接口中再次返回明文。</p>
+     * <p>生成的密钥加密持久化，仅经操作 MFA 保护的单商户交付入口返回正文。</p>
      *
      * @param merchantId 已确认存在的商户号
      * @return 新生成的 JWT 密钥及有效期
@@ -821,7 +837,7 @@ public class AdminMerchantInfoServiceImpl implements AdminMerchantInfoService {
         BaseMerchantJwtKeyDO row = new BaseMerchantJwtKeyDO();
         row.setMerchantId(merchantId);
         row.setKeyVersion("jwt-" + now.format(KEY_VERSION_FORMATTER));
-        row.setMerchantKey(generated.merchantKey());
+        row.setMerchantKey(keyCipher.seal(Purpose.JWT, merchantId, row.getKeyVersion(), generated.merchantKey()));
         row.setAlgorithm(JWT_ALGORITHM);
         row.setExpiresSeconds(generated.expiresSeconds());
         row.setEnabled(ENABLED);
@@ -853,7 +869,8 @@ public class AdminMerchantInfoServiceImpl implements AdminMerchantInfoService {
             row.setDeleted(NOT_DELETED);
         }
         row.setPublicKeyX509Base64(generated.publicKeyX509Base64());
-        row.setPrivateKeyPkcs8Base64(generated.privateKeyPkcs8Base64());
+        row.setPrivateKeyPkcs8Base64(keyCipher.seal(Purpose.PLATFORM_REQUEST, merchantId,
+                generated.publicKeyX509Base64(), generated.privateKeyPkcs8Base64()));
         row.setAlgorithm(PAYLOAD_ALGORITHM);
         row.setKeySize(generated.keySize());
         row.setEnabled(ENABLED);
@@ -867,7 +884,7 @@ public class AdminMerchantInfoServiceImpl implements AdminMerchantInfoService {
     }
 
     /**
-     * 轮换商户响应加密密钥并返回一次性结果。
+     * 轮换商户响应密钥对并加密保存私钥，对外响应只包含公钥。
      */
     private RsaKeyMaterial rotateResponseKeyInternal(String merchantId) {
         LocalDateTime now = LocalDateTime.now();
@@ -880,7 +897,8 @@ public class AdminMerchantInfoServiceImpl implements AdminMerchantInfoService {
             row.setDeleted(NOT_DELETED);
         }
         row.setPublicKeyX509Base64(generated.publicKeyX509Base64());
-        row.setPrivateKeyPkcs8Base64(generated.privateKeyPkcs8Base64());
+        row.setPrivateKeyPkcs8Base64(keyCipher.seal(Purpose.MERCHANT_RESPONSE, merchantId,
+                generated.publicKeyX509Base64(), generated.privateKeyPkcs8Base64()));
         row.setAlgorithm(PAYLOAD_ALGORITHM);
         row.setKeySize(generated.keySize());
         row.setEnabled(ENABLED);
@@ -1227,8 +1245,13 @@ public class AdminMerchantInfoServiceImpl implements AdminMerchantInfoService {
     }
 
     /**
-     * 将商户 JWT 密钥实体转换为不含私钥的摘要响应。
+     * 解封后仅在本地计算商户 JWT 的指纹，概览不交付密钥正文。
      */
+    private String jwtSecret(BaseMerchantJwtKeyDO row) {
+        return keyCipher.open(Purpose.JWT, row.getMerchantId(), row.getKeyVersion(), row.getMerchantKey());
+    }
+
+    /** JWT 摘要仅使用明文指纹，避免迁移加密造成展示值变化。 */
     private AdminMerchantKeySummaryDTO toJwtSummary(BaseMerchantJwtKeyDO row) {
         if (row == null) {
             return null;
@@ -1239,7 +1262,7 @@ public class AdminMerchantInfoServiceImpl implements AdminMerchantInfoService {
         dto.setAlgorithm(row.getAlgorithm());
         dto.setExpiresSeconds(row.getExpiresSeconds());
         dto.setEnabled(row.getEnabled());
-        dto.setFingerprint(fingerprint(row.getMerchantKey()));
+        dto.setFingerprint(fingerprint(jwtSecret(row)));
         dto.setEffectiveTime(row.getEffectiveTime());
         dto.setExpireTime(row.getExpireTime());
         dto.setGmtModified(row.getGmtModified());
@@ -1294,7 +1317,7 @@ public class AdminMerchantInfoServiceImpl implements AdminMerchantInfoService {
         dto.setExpiresSeconds(row.getExpiresSeconds());
         dto.setEnabled(row.getEnabled());
         dto.setMerchantKey(null);
-        dto.setFingerprint(fingerprint(row.getMerchantKey()));
+        dto.setFingerprint(fingerprint(jwtSecret(row)));
         dto.setStored(StringUtils.hasText(row.getMerchantKey()));
         dto.setEffectiveTime(row.getEffectiveTime());
         dto.setExpireTime(row.getExpireTime());
@@ -1354,6 +1377,18 @@ public class AdminMerchantInfoServiceImpl implements AdminMerchantInfoService {
             throw new ServiceException(ApiResultEnum.NOT_FOUND.getCode(), "商户不存在");
         }
         return row;
+    }
+
+    /** 同一商户所有密钥写操作按商户主记录串行，两个门户共用同一把行锁。 */
+    private BaseMerchantInfoDO lockMerchantForKeys(String merchantId) {
+        BaseMerchantInfoDO merchant = merchantInfoMapper.selectOne(Wrappers.<BaseMerchantInfoDO>lambdaQuery()
+                .eq(BaseMerchantInfoDO::getMerchantId, merchantId)
+                .eq(BaseMerchantInfoDO::getDeleted, NOT_DELETED)
+                .last("LIMIT 1 FOR UPDATE"));
+        if (merchant == null || !merchant.getMerchantId().equals(merchantId)) {
+            throw new ServiceException(ApiResultEnum.NOT_FOUND);
+        }
+        return merchant;
     }
 
     /**
@@ -1425,7 +1460,7 @@ public class AdminMerchantInfoServiceImpl implements AdminMerchantInfoService {
     private String keyFingerprintSource(String merchantId, OpenApiKeyType keyType) {
         if (keyType == OpenApiKeyType.JWT_KEY) {
             BaseMerchantJwtKeyDO row = selectLatestJwtKey(merchantId);
-            return row == null ? null : row.getMerchantKey();
+            return row == null ? null : jwtSecret(row);
         }
         if (keyType == OpenApiKeyType.PLATFORM_PUBLIC_KEY || keyType == OpenApiKeyType.PLATFORM_PAYLOAD_KEY) {
             BasePlatformPayloadKeyDO row = selectPlatformKey(merchantId);

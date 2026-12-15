@@ -1,16 +1,17 @@
 package com.scott.payment.merchant.config;
 
-import com.scott.payment.component.security.crypto.OpenApiPayloadCrypto;
-import com.scott.payment.component.security.key.OpenApiKeyMaterialFactory;
-import com.scott.payment.component.security.openapi.OpenApiKeyAuditService;
-import com.scott.payment.component.security.openapi.OpenApiBaseUrlResolver;
-import com.scott.payment.component.security.openapi.OpenApiKeyExportService;
-import com.scott.payment.component.security.openapi.OpenApiMerchantKeyExportProperties;
-import com.scott.payment.component.security.openapi.OpenApiMerchantKeyMaterialService;
 import com.scott.payment.component.db.auth.mapper.BaseMerchantInfoMapper;
 import com.scott.payment.component.db.auth.mapper.BaseMerchantJwtKeyMapper;
 import com.scott.payment.component.db.auth.mapper.BaseMerchantResponseKeyMapper;
 import com.scott.payment.component.db.auth.mapper.BasePlatformPayloadKeyMapper;
+import com.scott.payment.component.db.auth.support.MerchantKeyCipher;
+import com.scott.payment.component.security.crypto.OpenApiPayloadCrypto;
+import com.scott.payment.component.security.key.OpenApiKeyMaterialFactory;
+import com.scott.payment.component.security.openapi.OpenApiBaseUrlResolver;
+import com.scott.payment.component.security.openapi.OpenApiKeyAuditService;
+import com.scott.payment.component.security.openapi.OpenApiKeyExportService;
+import com.scott.payment.component.security.openapi.OpenApiMerchantKeyExportProperties;
+import com.scott.payment.component.security.openapi.OpenApiMerchantKeyMaterialService;
 import com.scott.payment.merchant.service.MerchantConfigService;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
@@ -83,6 +84,8 @@ public class MerchantOpenApiSecurityConfig {
     /**
      * 注册商户端 OpenAPI 密钥材料服务，仅用于当前商户查看和下载自己的接入材料。
      *
+     * @param keyCipher                商户凭据字段加解密组件
+     * @param keyCipher                商户密钥字段加解密组件
      * @param merchantInfoMapper       商户基础资料 Mapper
      * @param jwtKeyMapper             商户 JWT 密钥 Mapper
      * @param platformPayloadKeyMapper 平台请求加密密钥 Mapper
@@ -94,7 +97,8 @@ public class MerchantOpenApiSecurityConfig {
      * @return OpenAPI 商户密钥材料服务
      */
     @Bean
-    public OpenApiMerchantKeyMaterialService openApiMerchantKeyMaterialService(BaseMerchantInfoMapper merchantInfoMapper,
+    public OpenApiMerchantKeyMaterialService openApiMerchantKeyMaterialService(MerchantKeyCipher keyCipher,
+                                                                               BaseMerchantInfoMapper merchantInfoMapper,
                                                                                BaseMerchantJwtKeyMapper jwtKeyMapper,
                                                                                BasePlatformPayloadKeyMapper platformPayloadKeyMapper,
                                                                                BaseMerchantResponseKeyMapper responseKeyMapper,
@@ -102,7 +106,7 @@ public class MerchantOpenApiSecurityConfig {
                                                                                OpenApiKeyExportService keyExportService,
                                                                                OpenApiMerchantKeyExportProperties exportProperties,
                                                                                OpenApiBaseUrlResolver openApiBaseUrlResolver) {
-        return new OpenApiMerchantKeyMaterialService(merchantInfoMapper, jwtKeyMapper, platformPayloadKeyMapper,
+        return new OpenApiMerchantKeyMaterialService(keyCipher, merchantInfoMapper, jwtKeyMapper, platformPayloadKeyMapper,
                 responseKeyMapper, keyMaterialFactory, keyExportService, exportProperties, openApiBaseUrlResolver);
     }
 }

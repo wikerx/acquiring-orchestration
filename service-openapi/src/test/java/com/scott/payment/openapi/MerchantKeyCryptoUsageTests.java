@@ -1,6 +1,7 @@
 package com.scott.payment.openapi;
 
 import com.scott.payment.component.core.openapi.result.OpenApiResultCode;
+import com.scott.payment.component.db.auth.mapper.BaseMerchantInfoMapper;
 import com.scott.payment.component.db.auth.service.MerchantKeyMetadataCacheService;
 import com.scott.payment.component.db.auth.service.MerchantRuntimeProfileCacheService;
 import com.scott.payment.component.security.crypto.OpenApiPayloadCrypto;
@@ -11,6 +12,7 @@ import com.scott.payment.openapi.support.MerchantOpenApiTestSupport;
 import lombok.extern.slf4j.Slf4j;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.annotation.DirtiesContext;
@@ -104,6 +106,28 @@ class MerchantKeyCryptoUsageTests extends OpenApiIsolatedMysqlIntegrationTest {
         keyMetadataCacheService.evictKeyMetadata(REPROVISION_MERCHANT_ID);
         runtimeProfileCacheService.evictRuntimeProfile(MERCHANT_ID);
         runtimeProfileCacheService.evictRuntimeProfile(REPROVISION_MERCHANT_ID);
+    }
+
+    /** 正式 Mapper 在 MySQL 上识别历史记录，三类凭据在表中均只保存封装后的内容。 */
+    @Test
+    void encryptedOnboardingAndHistoricalMaterialFence(@Autowired BaseMerchantInfoMapper merchants) {
+        assertThat(merchants.hasKeyHistory(MERCHANT_ID)).isFalse();
+        merchantSecurityService.provisionMerchantSecurityMaterial(MerchantOpenApiTestSupport.buildMerchantSeed(MERCHANT_ID));
+        Integer protectedRows = jdbcTemplate.queryForObject("""
+                SELECT COUNT(*) FROM (
+                    SELECT merchant_key AS material FROM base_merchant_jwt_key WHERE merchant_id = ?
+                    UNION ALL
+                    SELECT private_key_pkcs8_base64 FROM base_platform_payload_key WHERE merchant_id = ?
+                    UNION ALL
+                    SELECT private_key_pkcs8_base64 FROM base_merchant_response_key WHERE merchant_id = ?
+                ) protected_fields WHERE material LIKE 'vexra:1:%'
+                """, Integer.class, MERCHANT_ID, MERCHANT_ID, MERCHANT_ID);
+        assertThat(protectedRows).isEqualTo(3);
+        assertThat(merchants.hasKeyHistory(MERCHANT_ID)).isTrue();
+        jdbcTemplate.update("DELETE FROM base_merchant_jwt_key WHERE merchant_id = ?", MERCHANT_ID);
+        jdbcTemplate.update("DELETE FROM base_platform_payload_key WHERE merchant_id = ?", MERCHANT_ID);
+        jdbcTemplate.update("UPDATE base_merchant_response_key SET enabled = 0, deleted = 1 WHERE merchant_id = ?", MERCHANT_ID);
+        assertThat(merchants.hasKeyHistory(MERCHANT_ID)).isTrue();
     }
 
     /**

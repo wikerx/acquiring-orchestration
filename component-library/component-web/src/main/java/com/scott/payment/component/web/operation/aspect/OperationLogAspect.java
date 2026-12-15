@@ -6,6 +6,7 @@ import com.scott.payment.component.core.enums.ApiResultEnum;
 import com.scott.payment.component.core.exception.ServiceException;
 import com.scott.payment.component.core.json.JsonUtils;
 import com.scott.payment.component.core.util.SensitiveDataMaskUtils;
+import com.scott.payment.component.web.auth.OperationMfaAspect;
 import com.scott.payment.component.web.operation.annotation.OperationLog;
 import com.scott.payment.component.web.operation.constant.OperationTypeConstants;
 import com.scott.payment.component.web.operation.dto.OperationLogRecord;
@@ -140,9 +141,12 @@ public class OperationLogAspect {
             OperationLogRecord record = new OperationLogRecord();
             record.setTraceId(header(request, HEADER_TRACE_ID));
             record.setRequestId(header(request, HEADER_REQUEST_ID));
-            record.setMerchantId(resolveMerchantId(account));
+            Object target = request == null ? null : request.getAttribute(OperationMfaAspect.AUDIT_MERCHANT);
+            Object material = request == null ? null : request.getAttribute(OperationMfaAspect.AUDIT_MATERIAL);
+            record.setMerchantId(target instanceof String merchant ? merchant : resolveMerchantId(account));
             record.setModuleName(operation.moduleName());
-            record.setOperationName(operation.operation());
+            record.setOperationName(material instanceof String type
+                    ? operation.operation() + " [" + type + "]" : operation.operation());
             record.setBusinessType(operation.businessType());
             record.setMethodName(methodName(point));
             record.setRequestMethod(request == null ? null : request.getMethod());

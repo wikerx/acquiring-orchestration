@@ -9,7 +9,6 @@ import java.nio.charset.StandardCharsets;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
-
 /**
  * 生成商户 OpenAPI 的配置、密钥文件和完整接入包；私钥只进入受控下载内容，不写日志或平台请求私钥。
  */
@@ -63,24 +62,6 @@ public class OpenApiKeyExportService {
             return textFile(merchantId + "-platform-public-key.txt", publicKey);
         }
         throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(), "平台公钥仅支持 TXT 或 PEM");
-    }
-
-    /**
-     * 生成平台请求解密私钥文件。该材料只能在平台管理端受控导出，不能进入商户接入包。
-     *
-     * @param merchantId 商户号
-     * @param privateKey 平台请求 PKCS#8 私钥 Base64
-     * @param format     导出格式
-     * @return 下载文件
-     */
-    public OpenApiKeyDownloadFile platformPrivateKeyFile(String merchantId, String privateKey, OpenApiKeyExportFormat format) {
-        if (format == OpenApiKeyExportFormat.PEM) {
-            return textFile("platform-private-key.pem", OpenApiPemUtils.toPrivateKeyPem(privateKey));
-        }
-        if (format == OpenApiKeyExportFormat.TXT || format == OpenApiKeyExportFormat.TEXT) {
-            return textFile(merchantId + "-platform-private-key.txt", privateKey);
-        }
-        throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(), "平台请求私钥仅支持 TXT 或 PEM");
     }
 
     /**

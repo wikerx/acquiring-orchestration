@@ -12,11 +12,13 @@ import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.MySQLContainer;
 import org.testcontainers.utility.DockerImageName;
 
+import java.security.SecureRandom;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.Base64;
 
 /**
  * Shared MySQL test boundary for OpenAPI integration tests that require real MySQL semantics.
@@ -25,6 +27,10 @@ import java.sql.Statement;
 abstract class OpenApiIsolatedMysqlIntegrationTest {
 
     private static final int REDIS_PORT = 6379;
+
+    /** 仅供本轮容器中的数据使用，避免测试访问开发机的密钥文件。 */
+    private static final String TEST_MASTER_KEY =
+            Base64.getEncoder().encodeToString(new SecureRandom().generateSeed(32));
 
     private static final MySQLContainer<?> MYSQL = new MySQLContainer<>(DockerImageName.parse("mysql:8.4"))
             .withDatabaseName("openapi_integration")
@@ -47,6 +53,8 @@ abstract class OpenApiIsolatedMysqlIntegrationTest {
             startContainer();
             initializeReferenceData();
             TestPropertyValues.of(
+                    "payment.merchant-keys.master-key=" + TEST_MASTER_KEY,
+                    "payment.merchant-keys.allow-legacy-read=false",
                     "spring.datasource.dynamic.primary=master",
                     "spring.datasource.dynamic.strict=true",
                     "spring.datasource.dynamic.datasource.master.type=com.zaxxer.hikari.HikariDataSource",

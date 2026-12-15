@@ -42,6 +42,7 @@
 
 ## 4. 部署配置
 
+* [商户接入密钥保护与迁移手册](deployment/merchant-key-protection.md)（含本机主密钥位置、钥匙串备份和恢复步骤）
 * [Nacos 配置说明](deployment/nacos/README.md)
 * [ShardingSphere 发布、灰度与回滚手册](deployment/shardingsphere-rollout-rollback-runbook.md)
 * [Redis 监控与告警处置手册](deployment/prometheus/redis-monitoring-runbook.md)

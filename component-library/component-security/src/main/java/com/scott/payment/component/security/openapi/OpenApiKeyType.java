@@ -1,10 +1,11 @@
 package com.scott.payment.component.security.openapi;
 
+import com.scott.payment.component.core.auth.OperationMaterial;
 
 /**
  * OpenAPI 密钥类型枚举，位于 公共组件库，集中定义该状态或类型的受控取值，禁止业务代码使用未声明字符串替代。
  */
-public enum OpenApiKeyType {
+public enum OpenApiKeyType implements OperationMaterial {
 
     /**
      * 商户 JWT HS256 签名密钥。
@@ -17,7 +18,7 @@ public enum OpenApiKeyType {
     PLATFORM_PUBLIC_KEY,
 
     /**
-     * 平台请求解密私钥，平台使用它解密商户请求 data，仅管理端可受控查看和导出。
+     * 平台请求解密私钥，平台使用它解密商户请求 data，保留旧枚举用于明确拒绝两端导出。
      */
     PLATFORM_PRIVATE_KEY,
 
@@ -54,5 +55,10 @@ public enum OpenApiKeyType {
     /**
      * 包含配置文件和 PEM 文件的完整 SDK 接入材料包。
      */
-    SDK_KIT
+    SDK_KIT;
+
+    @Override
+    public OpenApiKeyType auditMaterialType() {
+        return this;
+    }
 }

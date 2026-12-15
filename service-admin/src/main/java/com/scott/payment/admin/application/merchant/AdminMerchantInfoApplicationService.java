@@ -8,7 +8,13 @@ import com.scott.payment.admin.dto.merchant.AdminMerchantResponseKeyRequest;
 import com.scott.payment.admin.dto.merchant.AdminMerchantSaveRequest;
 import com.scott.payment.admin.dto.merchant.AdminMerchantSecurityMaterialDTO;
 import com.scott.payment.admin.dto.merchant.MerchantOnboardingDTOs;
+import com.scott.payment.admin.service.AdminMerchantDataScope;
+import com.scott.payment.admin.service.AdminMerchantDataScopeResolver;
 import com.scott.payment.admin.service.AdminMerchantInfoService;
+import com.scott.payment.component.core.auth.InternalAuthAccount;
+import com.scott.payment.component.core.auth.InternalAuthContextHolder;
+import com.scott.payment.component.core.enums.ApiResultEnum;
+import com.scott.payment.component.core.exception.ServiceException;
 import com.scott.payment.component.core.model.PageResult;
 import com.scott.payment.component.security.openapi.OpenApiKeyType;
 import org.springframework.stereotype.Service;
@@ -26,13 +32,17 @@ public class AdminMerchantInfoApplicationService {
      * 商户接入资料领域服务。
      */
     private final AdminMerchantInfoService adminMerchantInfoService;
+    private final AdminMerchantDataScopeResolver scopes;
 
     /**
      * 创建商户接入资料应用服务。
      *
+     * @param scopes 当前操作人的商户范围解析器
      * @param adminMerchantInfoService 商户接入资料领域服务
      */
-    public AdminMerchantInfoApplicationService(AdminMerchantInfoService adminMerchantInfoService) {
+    public AdminMerchantInfoApplicationService(AdminMerchantInfoService adminMerchantInfoService,
+                                               AdminMerchantDataScopeResolver scopes) {
+        this.scopes = scopes;
         this.adminMerchantInfoService = adminMerchantInfoService;
     }
 
@@ -144,6 +154,8 @@ public class AdminMerchantInfoApplicationService {
      * @return 安全材料
      */
     public AdminMerchantSecurityMaterialDTO provisionSecurityMaterial(String merchantId) {
+        requireWrite(merchantId, OpenApiKeyType.JWT_KEY, OpenApiKeyType.PLATFORM_PAYLOAD_KEY,
+                OpenApiKeyType.MERCHANT_RESPONSE_KEY);
         return adminMerchantInfoService.provisionSecurityMaterial(merchantId);
     }
 
@@ -154,6 +166,7 @@ public class AdminMerchantInfoApplicationService {
      * @return 密钥材料集合
      */
     public AdminMerchantKeyBundleDTO getMerchantKeys(String merchantId) {
+        requireMaterialScope(merchantId);
         return adminMerchantInfoService.getMerchantKeys(merchantId);
     }
 
@@ -164,6 +177,7 @@ public class AdminMerchantInfoApplicationService {
      * @return 最新安全材料
      */
     public AdminMerchantSecurityMaterialDTO rotateJwtKey(String merchantId) {
+        requireWrite(merchantId, OpenApiKeyType.JWT_KEY);
         return adminMerchantInfoService.rotateJwtKey(merchantId);
     }
 
@@ -174,6 +188,7 @@ public class AdminMerchantInfoApplicationService {
      * @return 最新安全材料
      */
     public AdminMerchantSecurityMaterialDTO rotatePlatformPayloadKey(String merchantId) {
+        requireWrite(merchantId, OpenApiKeyType.PLATFORM_PAYLOAD_KEY);
         return adminMerchantInfoService.rotatePlatformPayloadKey(merchantId);
     }
 
@@ -184,6 +199,7 @@ public class AdminMerchantInfoApplicationService {
      * @return 最新安全材料
      */
     public AdminMerchantSecurityMaterialDTO rotateMerchantResponseKey(String merchantId) {
+        requireWrite(merchantId, OpenApiKeyType.MERCHANT_RESPONSE_KEY);
         return adminMerchantInfoService.rotateMerchantResponseKey(merchantId);
     }
 
@@ -195,6 +211,7 @@ public class AdminMerchantInfoApplicationService {
      * @param enabled true 启用，false 停用
      */
     public void setOpenApiKeyEnabled(String merchantId, OpenApiKeyType keyType, boolean enabled) {
+        requireWrite(merchantId, keyType);
         adminMerchantInfoService.setOpenApiKeyEnabled(merchantId, keyType, enabled);
     }
 
@@ -206,6 +223,38 @@ public class AdminMerchantInfoApplicationService {
      * @return 商户详情
      */
     public AdminMerchantInfoDTO updateMerchantResponseKey(String merchantId, AdminMerchantResponseKeyRequest request) {
+        requireWrite(merchantId, OpenApiKeyType.MERCHANT_RESPONSE_KEY);
         return adminMerchantInfoService.updateMerchantResponseKey(merchantId, request);
+    }
+
+    /** 概览、明文、历史日志和写操作都必须按精确商户号授权。 */
+    public void requireMaterialScope(String merchantId) {
+        AdminMerchantDataScope scope = scopes.resolve(InternalAuthContextHolder.get());
+        if (merchantId == null || merchantId.isBlank() || !merchantId.equals(merchantId.trim())
+                || (!scope.allMerchants() && !scope.merchantIds().contains(merchantId))) {
+            throw new ServiceException(ApiResultEnum.FORBIDDEN);
+        }
+    }
+
+    /** 兼容入口和专项入口使用同一授权矩阵，初始化必须同时具备三种密钥的写权限。 */
+    private void requireWrite(String merchantId, OpenApiKeyType... types) {
+        requireMaterialScope(merchantId);
+        InternalAuthAccount actor = InternalAuthContextHolder.get();
+        for (OpenApiKeyType type : types) {
+            if (type == null) {
+                throw new ServiceException(ApiResultEnum.PARAM_INVALID);
+            }
+            String permission = switch (type) {
+                case JWT_KEY -> "merchant:key:rotate";
+                case PLATFORM_PUBLIC_KEY, PLATFORM_PAYLOAD_KEY -> "merchant:platform-payload-key:rotate";
+                case MERCHANT_RESPONSE_PRIVATE_KEY, MERCHANT_RESPONSE_PUBLIC_KEY, MERCHANT_RESPONSE_KEY ->
+                        "merchant:response-key:update";
+                default -> throw new ServiceException(ApiResultEnum.FORBIDDEN);
+            };
+            if (actor == null || actor.getPermissions() == null
+                    || !(actor.getPermissions().contains("*:*:*") || actor.getPermissions().contains(permission))) {
+                throw new ServiceException(ApiResultEnum.FORBIDDEN);
+            }
+        }
     }
 }

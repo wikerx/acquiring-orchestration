@@ -63,7 +63,7 @@ public class MerchantOpenApiKeyApplicationService {
     }
 
     /**
-     * 从只读库生成当前商户主动请求复制的接入材料。
+     * 从主库同一快照生成当前商户主动请求复制的接入材料。
      *
      * <p>权限校验和敏感操作审计由 Controller 完成，返回内容不得记录日志或持久化到浏览器存储。</p>
      *
@@ -71,20 +71,20 @@ public class MerchantOpenApiKeyApplicationService {
      * @param request 导出类型与格式
      * @return 有短时展示语义的复制内容
      */
-    @DS(DataSourceName.SLAVE)
+    @DS(DataSourceName.MASTER)
     public OpenApiKeyCopyResponse copy(String merchantId, OpenApiKeyExportRequest request) {
         return keyMaterialService.copy(merchantId, request);
     }
 
     /**
-     * 从只读库生成当前商户主动请求下载的接入文件。
+     * 从主库同一快照生成当前商户主动请求下载的接入文件。
      *
      * @param merchantId 认证上下文中的商户号
      * @param keyType 材料类型
      * @param format 文件格式
      * @return 仅供当前 HTTP 响应下载的文件内容
      */
-    @DS(DataSourceName.SLAVE)
+    @DS(DataSourceName.MASTER)
     public OpenApiKeyDownloadFile download(String merchantId,
                                            OpenApiKeyType keyType,
                                            OpenApiKeyExportFormat format) {
@@ -96,7 +96,7 @@ public class MerchantOpenApiKeyApplicationService {
      *
      * <p>pending 门禁、Outbox 意图和密钥表变更共享提交边界。Redis 只删除
      * {@code merchant:keyMeta:{merchantId}} 对应的非敏感版本元数据，JWT Secret、RSA 私钥和其他
-     * 密钥明文始终只保存在受控密钥表并按权限返回。</p>
+     * 托管私钥按用途加密保存，仅在单商户授权通过后按需解封。</p>
      *
      * @param merchantId 认证上下文中的商户号
      * @param keyType 允许轮换的密钥类型

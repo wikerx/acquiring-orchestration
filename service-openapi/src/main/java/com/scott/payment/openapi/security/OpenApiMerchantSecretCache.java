@@ -4,9 +4,10 @@ import com.baomidou.dynamic.datasource.annotation.DS;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.scott.payment.component.core.exception.ApiException;
 import com.scott.payment.component.core.openapi.result.OpenApiResultCode;
-import com.scott.payment.openapi.result.OpenApiContextualException;
 import com.scott.payment.component.db.auth.model.MerchantKeyMetadata;
 import com.scott.payment.component.db.auth.service.MerchantKeyMetadataCacheService;
+import com.scott.payment.component.db.auth.support.MerchantKeyCipher.Purpose;
+import com.scott.payment.component.db.auth.support.MerchantKeyCipher;
 import com.scott.payment.component.db.constant.DataSourceName;
 import com.scott.payment.component.security.crypto.OpenApiPayloadCrypto;
 import com.scott.payment.openapi.config.OpenApiMerchantSecretCacheProperties;
@@ -16,6 +17,7 @@ import com.scott.payment.openapi.entity.PlatformPayloadKeyDO;
 import com.scott.payment.openapi.mapper.MerchantJwtKeyMapper;
 import com.scott.payment.openapi.mapper.MerchantResponseKeyMapper;
 import com.scott.payment.openapi.mapper.PlatformPayloadKeyMapper;
+import com.scott.payment.openapi.result.OpenApiContextualException;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
@@ -36,6 +38,8 @@ import java.util.function.LongSupplier;
  */
 @Service
 public class OpenApiMerchantSecretCache {
+
+    private final MerchantKeyCipher keyCipher;
 
     /**
      * 数据库未删除标识。
@@ -100,6 +104,7 @@ public class OpenApiMerchantSecretCache {
     /**
      * 创建生产环境 OpenAPI 短时密钥缓存。
      *
+     * @param keyCipher 商户密钥字段加解密组件
      * @param metadataCacheService 共享非敏感密钥版本缓存
      * @param jwtKeyMapper 商户 JWT 密钥 Mapper
      * @param platformPayloadKeyMapper 平台请求体密钥 Mapper
@@ -108,26 +113,29 @@ public class OpenApiMerchantSecretCache {
      * @param properties 本地缓存边界配置
      */
     @Autowired
-    public OpenApiMerchantSecretCache(MerchantKeyMetadataCacheService metadataCacheService,
+    public OpenApiMerchantSecretCache(MerchantKeyCipher keyCipher,
+                                      MerchantKeyMetadataCacheService metadataCacheService,
                                       MerchantJwtKeyMapper jwtKeyMapper,
                                       PlatformPayloadKeyMapper platformPayloadKeyMapper,
                                       MerchantResponseKeyMapper responseKeyMapper,
                                       OpenApiPayloadCrypto payloadCrypto,
                                       OpenApiMerchantSecretCacheProperties properties) {
-        this(metadataCacheService, jwtKeyMapper, platformPayloadKeyMapper, responseKeyMapper,
+        this(keyCipher, metadataCacheService, jwtKeyMapper, platformPayloadKeyMapper, responseKeyMapper,
                 payloadCrypto, properties, System::nanoTime);
     }
 
     /**
      * 创建可控制单调时钟的缓存实例，供 TTL 边界测试使用。
      */
-    OpenApiMerchantSecretCache(MerchantKeyMetadataCacheService metadataCacheService,
+    OpenApiMerchantSecretCache(MerchantKeyCipher keyCipher,
+                               MerchantKeyMetadataCacheService metadataCacheService,
                                MerchantJwtKeyMapper jwtKeyMapper,
                                PlatformPayloadKeyMapper platformPayloadKeyMapper,
                                MerchantResponseKeyMapper responseKeyMapper,
                                OpenApiPayloadCrypto payloadCrypto,
                                OpenApiMerchantSecretCacheProperties properties,
                                LongSupplier nanoTime) {
+        this.keyCipher = keyCipher;
         this.metadataCacheService = Objects.requireNonNull(metadataCacheService, "metadataCacheService");
         this.jwtKeyMapper = Objects.requireNonNull(jwtKeyMapper, "jwtKeyMapper");
         this.platformPayloadKeyMapper = Objects.requireNonNull(platformPayloadKeyMapper, "platformPayloadKeyMapper");
@@ -252,9 +260,10 @@ public class OpenApiMerchantSecretCache {
         PlatformPayloadKeyDO platformKey = selectPlatformKey(merchantId, metadata.getPlatformKeyId());
         MerchantResponseKeyDO responseKey = selectResponseKey(merchantId, metadata.getResponseKeyId());
         return new SecretMaterial(
-                jwtKey == null ? null : jwtKey.getMerchantKey(),
+                jwtKey == null ? null : keyCipher.open(Purpose.JWT, merchantId, jwtKey.getKeyVersion(), jwtKey.getMerchantKey()),
                 platformKey == null || !StringUtils.hasText(platformKey.getPrivateKeyPkcs8Base64())
-                        ? null : payloadCrypto.readPrivateKey(platformKey.getPrivateKeyPkcs8Base64()),
+                        ? null : payloadCrypto.readPrivateKey(keyCipher.open(Purpose.PLATFORM_REQUEST,
+                                merchantId, platformKey.getPublicKeyX509Base64(), platformKey.getPrivateKeyPkcs8Base64())),
                 platformKey == null || !StringUtils.hasText(platformKey.getPublicKeyX509Base64())
                         ? null : payloadCrypto.readPublicKey(platformKey.getPublicKeyX509Base64()),
                 responseKey == null || !StringUtils.hasText(responseKey.getPublicKeyX509Base64())
@@ -270,7 +279,7 @@ public class OpenApiMerchantSecretCache {
             return null;
         }
         return jwtKeyMapper.selectOne(Wrappers.<MerchantJwtKeyDO>query()
-                .select("merchant_key")
+                .select("merchant_key", "key_version")
                 .eq("id", keyId)
                 .eq("merchant_id", merchantId)
                 .eq("enabled", ENABLED)

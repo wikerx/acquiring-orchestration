@@ -2,6 +2,8 @@ package com.scott.payment.openapi.security;
 
 import com.scott.payment.component.db.auth.model.MerchantKeyMetadata;
 import com.scott.payment.component.db.auth.service.MerchantKeyMetadataCacheService;
+import com.scott.payment.component.db.auth.support.MerchantKeyCipher.Purpose;
+import com.scott.payment.component.db.auth.support.MerchantKeyCipher;
 import com.scott.payment.component.security.crypto.OpenApiPayloadCrypto;
 import com.scott.payment.openapi.config.OpenApiMerchantSecretCacheProperties;
 import com.scott.payment.openapi.entity.MerchantJwtKeyDO;
@@ -26,6 +28,19 @@ import static org.mockito.Mockito.when;
  */
 @Slf4j
 class OpenApiMerchantSecretCacheTests {
+
+    private final MerchantKeyCipher cipher = new MerchantKeyCipher(new java.security.SecureRandom().generateSeed(32), true);
+
+    @Test
+    void shouldUseDecryptedJwtAfterMigration() {
+        MerchantKeyMetadataCacheService metadataService = mock(MerchantKeyMetadataCacheService.class);
+        MerchantJwtKeyMapper mapper = mock(MerchantJwtKeyMapper.class);
+        when(metadataService.findKeyMetadata("200045")).thenReturn(metadata("200045", 11L, "r1"));
+        MerchantJwtKeyDO row = jwt(cipher.seal(Purpose.JWT, "200045", "jwt-1", "fixture"));
+        row.setKeyVersion("jwt-1");
+        when(mapper.selectOne(any())).thenReturn(row);
+        assertThat(cache(metadataService, mapper, new AtomicLong(), 8).getMerchantKey("200045")).isEqualTo("fixture");
+    }
 
     /**
      * 相同 revision 应复用本地材料，revision 变化后必须立即从主库加载新材料。
@@ -124,6 +139,7 @@ class OpenApiMerchantSecretCacheTests {
         properties.setTtl(Duration.ofMinutes(2));
         properties.setMaxEntries(maxEntries);
         return new OpenApiMerchantSecretCache(
+                cipher,
                 metadataService,
                 jwtMapper,
                 mock(PlatformPayloadKeyMapper.class),

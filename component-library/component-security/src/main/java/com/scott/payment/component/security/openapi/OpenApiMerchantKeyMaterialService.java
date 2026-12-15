@@ -1,5 +1,6 @@
 package com.scott.payment.component.security.openapi;
 
+import com.baomidou.dynamic.datasource.annotation.DS;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.scott.payment.component.core.enums.ApiResultEnum;
 import com.scott.payment.component.core.exception.ServiceException;
@@ -11,10 +12,15 @@ import com.scott.payment.component.db.auth.mapper.BaseMerchantInfoMapper;
 import com.scott.payment.component.db.auth.mapper.BaseMerchantJwtKeyMapper;
 import com.scott.payment.component.db.auth.mapper.BaseMerchantResponseKeyMapper;
 import com.scott.payment.component.db.auth.mapper.BasePlatformPayloadKeyMapper;
-import com.scott.payment.component.security.key.OpenApiKeyMaterialFactory;
+import com.scott.payment.component.db.auth.support.MerchantKeyCipher.Purpose;
+import com.scott.payment.component.db.auth.support.MerchantKeyCipher;
+import com.scott.payment.component.db.auth.support.MerchantResponseKeyPair;
+import com.scott.payment.component.db.constant.DataSourceName;
 import com.scott.payment.component.security.key.OpenApiKeyMaterialFactory.MerchantJwtKey;
 import com.scott.payment.component.security.key.OpenApiKeyMaterialFactory.RsaKeyMaterial;
+import com.scott.payment.component.security.key.OpenApiKeyMaterialFactory;
 import com.scott.payment.component.security.openapi.OpenApiKeyExportService.OpenApiKeyExportContext;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.StringUtils;
 
@@ -22,11 +28,12 @@ import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.Objects;
 
-
 /**
  * openAPI商户密钥材料服务契约，位于 公共组件库，声明该业务能力的输入、返回结果和异常边界，由实现类保持一致。
  */
 public class OpenApiMerchantKeyMaterialService {
+
+    private final MerchantKeyCipher keyCipher;
 
 
     private static final int NOT_DELETED = 0;
@@ -68,6 +75,7 @@ public class OpenApiMerchantKeyMaterialService {
     /**
      * 创建 OpenAPI 商户密钥材料统一服务。
      *
+     * @param keyCipher 商户密钥字段加解密组件
      * @param merchantInfoMapper       商户基础资料 Mapper
      * @param jwtKeyMapper             商户 JWT 密钥 Mapper
      * @param platformPayloadKeyMapper 平台请求加密密钥 Mapper
@@ -76,20 +84,22 @@ public class OpenApiMerchantKeyMaterialService {
      * @param keyExportService         OpenAPI 接入材料导出服务
      * @param exportProperties         OpenAPI 商户接入材料导出配置
      */
-    public OpenApiMerchantKeyMaterialService(BaseMerchantInfoMapper merchantInfoMapper,
+    public OpenApiMerchantKeyMaterialService(MerchantKeyCipher keyCipher,
+                                             BaseMerchantInfoMapper merchantInfoMapper,
                                              BaseMerchantJwtKeyMapper jwtKeyMapper,
                                              BasePlatformPayloadKeyMapper platformPayloadKeyMapper,
                                              BaseMerchantResponseKeyMapper responseKeyMapper,
                                              OpenApiKeyMaterialFactory keyMaterialFactory,
                                              OpenApiKeyExportService keyExportService,
                                              OpenApiMerchantKeyExportProperties exportProperties) {
-        this(merchantInfoMapper, jwtKeyMapper, platformPayloadKeyMapper, responseKeyMapper, keyMaterialFactory,
+        this(keyCipher, merchantInfoMapper, jwtKeyMapper, platformPayloadKeyMapper, responseKeyMapper, keyMaterialFactory,
                 keyExportService, exportProperties, () -> exportProperties == null ? null : exportProperties.getOpenApiBaseUrl());
     }
 
     /**
      * 创建 OpenAPI 商户密钥材料统一服务。
      *
+     * @param keyCipher 商户密钥字段加解密组件
      * @param merchantInfoMapper       商户基础资料 Mapper
      * @param jwtKeyMapper             商户 JWT 密钥 Mapper
      * @param platformPayloadKeyMapper 平台请求加密密钥 Mapper
@@ -99,7 +109,8 @@ public class OpenApiMerchantKeyMaterialService {
      * @param exportProperties         OpenAPI 商户接入材料导出展示配置
      * @param baseUrlResolver          商户 OpenAPI 外部地址解析器
      */
-    public OpenApiMerchantKeyMaterialService(BaseMerchantInfoMapper merchantInfoMapper,
+    public OpenApiMerchantKeyMaterialService(MerchantKeyCipher keyCipher,
+                                             BaseMerchantInfoMapper merchantInfoMapper,
                                              BaseMerchantJwtKeyMapper jwtKeyMapper,
                                              BasePlatformPayloadKeyMapper platformPayloadKeyMapper,
                                              BaseMerchantResponseKeyMapper responseKeyMapper,
@@ -107,6 +118,7 @@ public class OpenApiMerchantKeyMaterialService {
                                              OpenApiKeyExportService keyExportService,
                                              OpenApiMerchantKeyExportProperties exportProperties,
                                              OpenApiBaseUrlResolver baseUrlResolver) {
+        this.keyCipher = keyCipher;
         this.merchantInfoMapper = merchantInfoMapper;
         this.jwtKeyMapper = jwtKeyMapper;
         this.platformPayloadKeyMapper = platformPayloadKeyMapper;
@@ -131,11 +143,12 @@ public class OpenApiMerchantKeyMaterialService {
         vo.setOpenApiBaseUrl(openApiBaseUrl());
         vo.setSdkVersion(nullToDefault(exportProperties.getSdkVersion(), "-"));
         vo.setCryptoMode(nullToDefault(exportProperties.getCryptoMode(), "-"));
-        fillJwt(vo, snapshot.jwtKey());
+        // 停用后仍允许从摘要重新启用，导出路径继续只读取当前启用的 JWT。
+        fillJwt(vo, snapshot.jwtKey() == null ? selectLatestJwtKey(merchantId) : snapshot.jwtKey());
         fillPlatform(vo, snapshot.platformKey());
         fillResponse(vo, snapshot.responseKey());
-        vo.setCanCopyPrivateKey(StringUtils.hasText(privateKey(snapshot.responseKey())));
-        vo.setCanDownloadPrivateKey(StringUtils.hasText(privateKey(snapshot.responseKey())));
+        vo.setCanCopyPrivateKey(vo.isMerchantResponsePrivateKeyAvailable());
+        vo.setCanDownloadPrivateKey(vo.isMerchantResponsePrivateKeyAvailable());
         vo.setCanRotateJwtKey(true);
         vo.setCanRotatePlatformPayloadKey(true);
         vo.setCanRotateMerchantResponseKey(true);
@@ -149,6 +162,8 @@ public class OpenApiMerchantKeyMaterialService {
      * @param request    导出请求
      * @return 可复制文本
      */
+    @DS(DataSourceName.MASTER)
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public OpenApiKeyCopyResponse copy(String merchantId, OpenApiKeyExportRequest request) {
         OpenApiKeyType keyType = requireKeyType(request);
         OpenApiKeyExportFormat format = request.getExportFormat() == null ? OpenApiKeyExportFormat.TEXT : request.getExportFormat();
@@ -160,13 +175,15 @@ public class OpenApiMerchantKeyMaterialService {
     }
 
     /**
-     * 生成下载文件。平台请求私钥只允许管理端在私钥权限保护下单独导出，不进入商户 SDK 接入包。
+     * 生成下载文件。禁止单独或通过 SDK 接入包导出平台请求解密私钥。
      *
      * @param merchantId 商户号
      * @param keyType    密钥材料类型
      * @param format     下载格式
      * @return 下载文件
      */
+    @DS(DataSourceName.MASTER)
+    @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
     public OpenApiKeyDownloadFile download(String merchantId, OpenApiKeyType keyType, OpenApiKeyExportFormat format) {
         MaterialSnapshot snapshot = loadSnapshot(merchantId);
         OpenApiKeyExportFormat exportFormat = format == null ? defaultDownloadFormat(keyType) : format;
@@ -184,9 +201,7 @@ public class OpenApiMerchantKeyMaterialService {
             case PLATFORM_PUBLIC_KEY -> {
                 return platformPublicKeyFile(snapshot, exportFormat);
             }
-            case PLATFORM_PRIVATE_KEY -> {
-                return platformPrivateKeyFile(snapshot, exportFormat);
-            }
+            case PLATFORM_PRIVATE_KEY -> throw new ServiceException(ApiResultEnum.FORBIDDEN);
             case PLATFORM_PAYLOAD_KEY -> throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(), "PLATFORM_PAYLOAD_KEY 仅支持轮换，请下载 PLATFORM_PUBLIC_KEY");
             case MERCHANT_RESPONSE_PUBLIC_KEY -> {
                 return merchantResponsePublicKeyFile(snapshot, exportFormat);
@@ -219,7 +234,7 @@ public class OpenApiMerchantKeyMaterialService {
      */
     @Transactional(rollbackFor = Exception.class)
     public OpenApiMerchantKeyMaterialVO rotate(String merchantId, OpenApiKeyType keyType) {
-        BaseMerchantInfoDO merchant = selectMerchant(merchantId);
+        BaseMerchantInfoDO merchant = lockMerchantForKeys(merchantId);
         if (keyType == OpenApiKeyType.JWT_KEY) {
             rotateJwtKey(merchant.getMerchantId());
             return queryMaterial(merchant.getMerchantId());
@@ -248,7 +263,7 @@ public class OpenApiMerchantKeyMaterialService {
      */
     @Transactional(rollbackFor = Exception.class)
     public void setEnabled(String merchantId, OpenApiKeyType keyType, boolean enabled) {
-        BaseMerchantInfoDO merchant = selectMerchant(merchantId);
+        BaseMerchantInfoDO merchant = lockMerchantForKeys(merchantId);
         LocalDateTime now = LocalDateTime.now();
         int targetStatus = enabled ? ENABLED : 0;
         if (keyType == OpenApiKeyType.JWT_KEY) {
@@ -289,24 +304,6 @@ public class OpenApiMerchantKeyMaterialService {
     }
 
     /**
-     * 当前商户响应私钥缺失时，生成新的响应密钥对并保留 JWT 与平台请求密钥不变。
-     * <p>
-     * 该方法用于修复历史只保存响应公钥、未保存响应私钥的数据；若私钥已存在则不做轮换。
-     *
-     * @param merchantId 商户号
-     * @return 最新密钥材料概要
-     */
-    @Transactional(rollbackFor = Exception.class)
-    public OpenApiMerchantKeyMaterialVO ensureMerchantResponsePrivateKey(String merchantId) {
-        BaseMerchantInfoDO merchant = selectMerchant(merchantId);
-        BaseMerchantResponseKeyDO row = selectResponseKey(merchant.getMerchantId());
-        if (row == null || !StringUtils.hasText(row.getPrivateKeyPkcs8Base64())) {
-            rotateMerchantResponseKey(merchant.getMerchantId());
-        }
-        return queryMaterial(merchant.getMerchantId());
-    }
-
-    /**
      * 停用商户当前 JWT 对称密钥并生成新版本。
      * <p>
      * 旧密钥立即标记过期，新密钥版本与材料在同一数据库事务内写入；密钥明文不得写入
@@ -328,7 +325,7 @@ public class OpenApiMerchantKeyMaterialService {
         BaseMerchantJwtKeyDO row = new BaseMerchantJwtKeyDO();
         row.setMerchantId(merchantId);
         row.setKeyVersion("jwt-" + now.format(KEY_VERSION_FORMATTER));
-        row.setMerchantKey(generated.merchantKey());
+        row.setMerchantKey(keyCipher.seal(Purpose.JWT, merchantId, row.getKeyVersion(), generated.merchantKey()));
         row.setAlgorithm(JWT_ALGORITHM);
         row.setExpiresSeconds(generated.expiresSeconds());
         row.setEnabled(ENABLED);
@@ -359,7 +356,8 @@ public class OpenApiMerchantKeyMaterialService {
             row.setDeleted(NOT_DELETED);
         }
         row.setPublicKeyX509Base64(generated.publicKeyX509Base64());
-        row.setPrivateKeyPkcs8Base64(generated.privateKeyPkcs8Base64());
+        row.setPrivateKeyPkcs8Base64(keyCipher.seal(Purpose.PLATFORM_REQUEST, merchantId,
+                generated.publicKeyX509Base64(), generated.privateKeyPkcs8Base64()));
         row.setAlgorithm(PAYLOAD_ALGORITHM);
         row.setKeySize(generated.keySize());
         row.setEnabled(ENABLED);
@@ -387,7 +385,8 @@ public class OpenApiMerchantKeyMaterialService {
             row.setDeleted(NOT_DELETED);
         }
         row.setPublicKeyX509Base64(generated.publicKeyX509Base64());
-        row.setPrivateKeyPkcs8Base64(generated.privateKeyPkcs8Base64());
+        row.setPrivateKeyPkcs8Base64(keyCipher.seal(Purpose.MERCHANT_RESPONSE, merchantId,
+                generated.publicKeyX509Base64(), generated.privateKeyPkcs8Base64()));
         row.setAlgorithm(PAYLOAD_ALGORITHM);
         row.setKeySize(generated.keySize());
         row.setEnabled(ENABLED);
@@ -410,19 +409,6 @@ public class OpenApiMerchantKeyMaterialService {
         String merchantId = snapshot.merchant().getMerchantId();
         String publicKey = requireText(publicKey(snapshot.platformKey()), "平台请求公钥未配置");
         return keyExportService.platformPublicKeyFile(merchantId, publicKey, format);
-    }
-
-    /**
-     * 根据材料快照生成平台请求私钥下载文件，仅供受控运维导出。
-     *
-     * @param snapshot 商户完整密钥材料快照
-     * @param format 下载格式
-     * @return 私钥下载文件
-     */
-    private OpenApiKeyDownloadFile platformPrivateKeyFile(MaterialSnapshot snapshot, OpenApiKeyExportFormat format) {
-        String merchantId = snapshot.merchant().getMerchantId();
-        String privateKey = requireText(platformPrivateKey(snapshot.platformKey()), "平台请求私钥未配置");
-        return keyExportService.platformPrivateKeyFile(merchantId, privateKey, format);
     }
 
     /**
@@ -472,7 +458,7 @@ public class OpenApiMerchantKeyMaterialService {
         return switch (keyType) {
             case JWT_KEY -> requireText(secret(snapshot.jwtKey()), "商户 JWT 密钥未配置");
             case PLATFORM_PUBLIC_KEY -> requireText(publicKey(snapshot.platformKey()), "平台请求公钥未配置");
-            case PLATFORM_PRIVATE_KEY -> requireText(platformPrivateKey(snapshot.platformKey()), "平台请求私钥未配置");
+            case PLATFORM_PRIVATE_KEY -> throw new ServiceException(ApiResultEnum.FORBIDDEN);
             case PLATFORM_PAYLOAD_KEY -> throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(), "PLATFORM_PAYLOAD_KEY 仅支持轮换，请复制 PLATFORM_PUBLIC_KEY");
             case MERCHANT_RESPONSE_PUBLIC_KEY -> requireText(responsePublicKey(snapshot.responseKey()), "商户响应公钥未配置");
             case MERCHANT_RESPONSE_PRIVATE_KEY -> requireText(privateKey(snapshot.responseKey()), "商户响应私钥未配置");
@@ -515,7 +501,7 @@ public class OpenApiMerchantKeyMaterialService {
         vo.setJwtKeyStatus(status(row.getEnabled()));
         vo.setJwtAlgorithm(row.getAlgorithm());
         vo.setJwtKeyVersion(row.getKeyVersion());
-        vo.setJwtKeyFingerprint(fingerprint(row.getMerchantKey()));
+        vo.setJwtKeyFingerprint(fingerprint(secret(row)));
         vo.setJwtUpdatedTime(row.getGmtModified());
     }
 
@@ -557,7 +543,7 @@ public class OpenApiMerchantKeyMaterialService {
     }
 
     /**
-     * 一次性加载商户及三类当前密钥记录，供同一管理操作保持一致视图。
+     * 加载商户及三类当前密钥。正文交付由外层主库只读事务保证同一快照，避免轮换中混用新旧版本。
      *
      * @param merchantId 商户号
      * @return 当前密钥材料快照
@@ -572,6 +558,18 @@ public class OpenApiMerchantKeyMaterialService {
         );
     }
 
+    /** 同一商户所有密钥写操作按商户主记录串行，两个门户共用同一把行锁。 */
+    private BaseMerchantInfoDO lockMerchantForKeys(String merchantId) {
+        BaseMerchantInfoDO merchant = merchantInfoMapper.selectOne(Wrappers.<BaseMerchantInfoDO>lambdaQuery()
+                .eq(BaseMerchantInfoDO::getMerchantId, merchantId)
+                .eq(BaseMerchantInfoDO::getDeleted, NOT_DELETED)
+                .last("LIMIT 1 FOR UPDATE"));
+        if (merchant == null || !merchant.getMerchantId().equals(merchantId)) {
+            throw new ServiceException(ApiResultEnum.NOT_FOUND);
+        }
+        return merchant;
+    }
+
     /**
      * 查询未删除商户并在不存在时返回明确业务错误。
      *
@@ -584,7 +582,7 @@ public class OpenApiMerchantKeyMaterialService {
                 .eq(BaseMerchantInfoDO::getMerchantId, normalized)
                 .eq(BaseMerchantInfoDO::getDeleted, NOT_DELETED)
                 .last("LIMIT 1"));
-        if (row == null) {
+        if (row == null || !normalized.equals(row.getMerchantId())) {
             throw new ServiceException(ApiResultEnum.NOT_FOUND.getCode(), "商户不存在");
         }
         return row;
@@ -699,7 +697,8 @@ public class OpenApiMerchantKeyMaterialService {
      * @return 密钥正文或 null
      */
     private String secret(BaseMerchantJwtKeyDO row) {
-        return row == null ? null : row.getMerchantKey();
+        return row == null ? null : keyCipher.open(Purpose.JWT, row.getMerchantId(),
+                row.getKeyVersion(), row.getMerchantKey());
     }
 
     /**
@@ -713,23 +712,19 @@ public class OpenApiMerchantKeyMaterialService {
     }
 
     /**
-     * 从可空平台载荷密钥记录读取 PKCS#8 私钥正文。
-     *
-     * @param row 平台载荷密钥记录
-     * @return 私钥正文或 null
-     */
-    private String platformPrivateKey(BasePlatformPayloadKeyDO row) {
-        return row == null ? null : row.getPrivateKeyPkcs8Base64();
-    }
-
-    /**
      * 从可空商户响应密钥记录读取 PKCS#8 私钥正文。
      *
      * @param row 商户响应密钥记录
      * @return 私钥正文或 null
      */
     private String privateKey(BaseMerchantResponseKeyDO row) {
-        return row == null ? null : row.getPrivateKeyPkcs8Base64();
+        if (row == null || !StringUtils.hasText(row.getPrivateKeyPkcs8Base64())) {
+            return null;
+        }
+        String value = keyCipher.open(Purpose.MERCHANT_RESPONSE, row.getMerchantId(),
+                row.getPublicKeyX509Base64(), row.getPrivateKeyPkcs8Base64());
+        MerchantResponseKeyPair.validate(row.getPublicKeyX509Base64(), value);
+        return value;
     }
 
     /**

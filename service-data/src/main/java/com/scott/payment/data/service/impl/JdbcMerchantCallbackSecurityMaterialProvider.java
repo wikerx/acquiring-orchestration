@@ -10,6 +10,8 @@ import com.scott.payment.component.db.auth.mapper.BaseMerchantJwtKeyMapper;
 import com.scott.payment.component.db.auth.mapper.BaseMerchantResponseKeyMapper;
 import com.scott.payment.component.db.auth.model.MerchantKeyMetadata;
 import com.scott.payment.component.db.auth.service.MerchantKeyMetadataCacheService;
+import com.scott.payment.component.db.auth.support.MerchantKeyCipher.Purpose;
+import com.scott.payment.component.db.auth.support.MerchantKeyCipher;
 import com.scott.payment.component.db.constant.DataSourceName;
 import com.scott.payment.data.config.DataMerchantNotificationProperties;
 import com.scott.payment.data.model.MerchantCallbackSecurityMaterial;
@@ -33,6 +35,8 @@ import java.util.function.LongSupplier;
  */
 @Service
 public class JdbcMerchantCallbackSecurityMaterialProvider implements MerchantCallbackSecurityMaterialProvider {
+
+    private final MerchantKeyCipher keyCipher;
 
     /**
      * 数据库启用标识。
@@ -79,33 +83,38 @@ public class JdbcMerchantCallbackSecurityMaterialProvider implements MerchantCal
     /**
      * 创建生产环境商户回调安全材料提供器。
      *
+     * @param keyCipher 商户密钥字段加解密组件
      * @param metadataCacheService 非敏感密钥版本缓存
      * @param jwtKeyMapper 商户 JWT 密钥数据访问器
      * @param responseKeyMapper 商户响应公钥数据访问器
      * @param properties 商户通知和缓存边界配置
      */
     @Autowired
-    public JdbcMerchantCallbackSecurityMaterialProvider(MerchantKeyMetadataCacheService metadataCacheService,
+    public JdbcMerchantCallbackSecurityMaterialProvider(MerchantKeyCipher keyCipher,
+                                                        MerchantKeyMetadataCacheService metadataCacheService,
                                                          BaseMerchantJwtKeyMapper jwtKeyMapper,
                                                          BaseMerchantResponseKeyMapper responseKeyMapper,
                                                          DataMerchantNotificationProperties properties) {
-        this(metadataCacheService, jwtKeyMapper, responseKeyMapper, properties, System::nanoTime);
+        this(keyCipher, metadataCacheService, jwtKeyMapper, responseKeyMapper, properties, System::nanoTime);
     }
 
     /**
      * 创建可控制单调时钟的实例，供 TTL 边界测试使用。
      *
+     * @param keyCipher 商户密钥字段加解密组件
      * @param metadataCacheService 非敏感密钥版本缓存
      * @param jwtKeyMapper 商户 JWT 密钥数据访问器
      * @param responseKeyMapper 商户响应公钥数据访问器
      * @param properties 商户通知和缓存边界配置
      * @param nanoTime 单调时钟提供器
      */
-    JdbcMerchantCallbackSecurityMaterialProvider(MerchantKeyMetadataCacheService metadataCacheService,
+    JdbcMerchantCallbackSecurityMaterialProvider(MerchantKeyCipher keyCipher,
+                                                 MerchantKeyMetadataCacheService metadataCacheService,
                                                   BaseMerchantJwtKeyMapper jwtKeyMapper,
                                                   BaseMerchantResponseKeyMapper responseKeyMapper,
                                                   DataMerchantNotificationProperties properties,
                                                   LongSupplier nanoTime) {
+        this.keyCipher = keyCipher;
         this.metadataCacheService = Objects.requireNonNull(metadataCacheService, "metadataCacheService");
         this.jwtKeyMapper = Objects.requireNonNull(jwtKeyMapper, "jwtKeyMapper");
         this.responseKeyMapper = Objects.requireNonNull(responseKeyMapper, "responseKeyMapper");
@@ -156,7 +165,7 @@ public class JdbcMerchantCallbackSecurityMaterialProvider implements MerchantCal
     private MerchantCallbackSecurityMaterial loadFromMaster(String merchantId, MerchantKeyMetadata metadata) {
         LocalDateTime now = LocalDateTime.now();
         BaseMerchantJwtKeyDO jwtKey = jwtKeyMapper.selectOne(Wrappers.<BaseMerchantJwtKeyDO>query()
-                .select("merchant_key")
+                .select("merchant_key", "key_version")
                 .eq("id", metadata.getJwtKeyId())
                 .eq("merchant_id", merchantId)
                 .eq("enabled", ENABLED)
@@ -178,7 +187,8 @@ public class JdbcMerchantCallbackSecurityMaterialProvider implements MerchantCal
             throw materialNotConfigured();
         }
         return new MerchantCallbackSecurityMaterial(
-                jwtKey.getMerchantKey(), responseKey.getPublicKeyX509Base64());
+                keyCipher.open(Purpose.JWT, merchantId, jwtKey.getKeyVersion(), jwtKey.getMerchantKey()),
+                responseKey.getPublicKeyX509Base64());
     }
 
     /**

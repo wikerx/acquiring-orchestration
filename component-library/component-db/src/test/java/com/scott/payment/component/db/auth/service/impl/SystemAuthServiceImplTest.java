@@ -3,7 +3,10 @@ package com.scott.payment.component.db.auth.service.impl;
 import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
 import com.baomidou.mybatisplus.extension.spring.MybatisSqlSessionFactoryBean;
+import com.scott.payment.component.core.auth.InternalAuthAccount;
 import com.scott.payment.component.core.auth.LoginTokenUtils;
+import com.scott.payment.component.core.auth.OperationMfaVerifier.Result;
+import com.scott.payment.component.core.auth.OperationMfaVerifier;
 import com.scott.payment.component.core.auth.PasswordHashUtils;
 import com.scott.payment.component.core.enums.ApiResultEnum;
 import com.scott.payment.component.core.exception.ServiceException;
@@ -24,16 +27,16 @@ import com.scott.payment.component.db.auth.entity.SysAccountRoleDO;
 import com.scott.payment.component.db.auth.entity.SysAppDO;
 import com.scott.payment.component.db.auth.entity.SysLoginSessionDO;
 import com.scott.payment.component.db.auth.entity.SysMenuDO;
+import com.scott.payment.component.db.auth.entity.SysMerchantUserDO;
 import com.scott.payment.component.db.auth.entity.SysMerchantUserRoleDO;
 import com.scott.payment.component.db.auth.entity.SysPermissionDO;
+import com.scott.payment.component.db.auth.entity.SysRoleDO;
 import com.scott.payment.component.db.auth.entity.SysRoleMenuDO;
 import com.scott.payment.component.db.auth.entity.SysRolePermissionDO;
-import com.scott.payment.component.db.auth.entity.SysMerchantUserDO;
-import com.scott.payment.component.db.auth.entity.SysRoleDO;
 import com.scott.payment.component.db.auth.entity.SysUserDO;
 import com.scott.payment.component.db.auth.entity.SysVerifyCodeDO;
-import com.scott.payment.component.db.auth.event.LoginAuditEvent;
 import com.scott.payment.component.db.auth.event.AccountEmailChangedEvent;
+import com.scott.payment.component.db.auth.event.LoginAuditEvent;
 import com.scott.payment.component.db.auth.mapper.BaseMerchantInfoMapper;
 import com.scott.payment.component.db.auth.mapper.SysAccountMapper;
 import com.scott.payment.component.db.auth.mapper.SysAccountMfaLogMapper;
@@ -44,8 +47,8 @@ import com.scott.payment.component.db.auth.mapper.SysAppMapper;
 import com.scott.payment.component.db.auth.mapper.SysLoginLogMapper;
 import com.scott.payment.component.db.auth.mapper.SysLoginSessionMapper;
 import com.scott.payment.component.db.auth.mapper.SysMenuMapper;
-import com.scott.payment.component.db.auth.mapper.SysMerchantGrantStateMapper;
 import com.scott.payment.component.db.auth.mapper.SysMerchantGrantStateMapper.GrantEntry;
+import com.scott.payment.component.db.auth.mapper.SysMerchantGrantStateMapper;
 import com.scott.payment.component.db.auth.mapper.SysMerchantUserMapper;
 import com.scott.payment.component.db.auth.mapper.SysMerchantUserRoleMapper;
 import com.scott.payment.component.db.auth.mapper.SysPermissionMapper;
@@ -55,8 +58,8 @@ import com.scott.payment.component.db.auth.mapper.SysRolePermissionMapper;
 import com.scott.payment.component.db.auth.mapper.SysUserMapper;
 import com.scott.payment.component.db.auth.mapper.SysVerifyCodeMapper;
 import com.scott.payment.component.db.auth.model.MerchantRuntimeProfile;
-import com.scott.payment.component.db.auth.service.MerchantRuntimeProfileCacheService;
 import com.scott.payment.component.db.auth.service.AccountPasswordHistoryService;
+import com.scott.payment.component.db.auth.service.MerchantRuntimeProfileCacheService;
 import com.scott.payment.component.db.auth.service.SystemAuthService;
 import com.scott.payment.component.db.auth.support.MfaSecretCrypto;
 import org.apache.ibatis.builder.MapperBuilderAssistant;
@@ -76,8 +79,6 @@ import org.springframework.transaction.annotation.AnnotationTransactionAttribute
 import org.springframework.transaction.interceptor.TransactionInterceptor;
 import org.springframework.transaction.support.TransactionTemplate;
 
-import javax.crypto.Mac;
-import javax.crypto.spec.SecretKeySpec;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
@@ -88,18 +89,19 @@ import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
-
 
 /**
  * 系统auth服务实现，位于 公共组件库，执行该业务的规则校验和数据读写，并保持现有事务与异常边界。
@@ -1246,5 +1248,112 @@ class SystemAuthServiceImplTest {
         request.setOldPassword(oldPassword);
         request.setNewPassword(newPassword);
         return request;
+    }
+
+    /** 使用与登录相同的真实 Mapper 和事务管理器，不沿用业务事务的回滚状态。 */
+    private OperationMfaVerifier operationVerifier(LoginDatabase db) {
+        var advice = new TransactionInterceptor();
+        advice.setTransactionManager(db.transaction().getTransactionManager());
+        advice.setTransactionAttributeSource(new AnnotationTransactionAttributeSource());
+        var proxy = new ProxyFactory(new OperationMfaService(sysAccountMfaMapper, sysAccountMfaTokenMapper,
+                sysAccountMfaLogMapper, 120));
+        proxy.addAdvice(advice);
+        return (OperationMfaVerifier) proxy.getProxy();
+    }
+
+    private InternalAuthAccount operator(boolean merchant) {
+        var mfa = mfaFixture(merchant);
+        sysAccountMfaMapper.insert(mfa);
+        var actor = new InternalAuthAccount();
+        actor.setAccountId(mfa.getAccountId());
+        actor.setUserId(mfa.getUserId());
+        actor.setAppId(mfa.getAppId());
+        actor.setMerchantId(mfa.getMerchantId());
+        return actor;
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void operationIsBoundToActionSessionAndTimeStep(boolean merchant) throws Exception {
+        try (var db = loginDatabase(merchant)) {
+            var api = operationVerifier(db);
+            var actor = operator(merchant);
+            String ticket = api.issue(actor, "KEY_COPY", "session-and-request");
+            String code = fixtureTotp();
+            assertThat(api.consume(actor, "KEY_COPY", "other", ticket, code)).isEqualTo(Result.EXPIRED);
+            assertThat(api.consume(actor, "KEY_VIEW", "session-and-request", ticket, code)).isEqualTo(Result.EXPIRED);
+            assertThat(api.consume(actor, "KEY_COPY", "session-and-request", ticket, code)).isEqualTo(Result.VERIFIED);
+            assertThat(api.consume(actor, "KEY_COPY", "session-and-request", ticket, code)).isEqualTo(Result.EXPIRED);
+            String second = api.issue(actor, "KEY_VIEW", "other");
+            assertThat(api.consume(actor, "KEY_VIEW", "other", second, code)).isEqualTo(Result.INVALID);
+            String expired = api.issue(actor, "KEY_VIEW", "other");
+            // datetime(3) 会四舍五入当前时间，固定使用过去的时刻，避免亚毫秒边界误判。
+            db.jdbc().update("UPDATE sys_account_mfa_token SET expire_at = TIMESTAMP '2020-01-01 00:00:00'");
+            assertThat(api.consume(actor, "KEY_VIEW", "other", expired, code)).isEqualTo(Result.EXPIRED);
+            assertThat(db.jdbc().queryForObject("SELECT COUNT(*) FROM sys_account_mfa_log", Integer.class)).isEqualTo(2);
+        }
+    }
+
+    @Test
+    void invalidOperationsCommitFailureAndLockEvenIfBusinessRollsBack() throws Exception {
+        try (var db = loginDatabase(false)) {
+            var api = operationVerifier(db);
+            var actor = operator(false);
+            db.transaction().executeWithoutResult(tx -> {
+                for (int i = 1; i <= 5; i++) {
+                    String ticket = api.issue(actor, "MFA_RESET", "target");
+                    assertThat(api.consume(actor, "MFA_RESET", "target", ticket, "bad"))
+                            .isEqualTo(i == 5 ? Result.LOCKED : Result.INVALID);
+                }
+                tx.setRollbackOnly();
+            });
+            assertThat(db.jdbc().queryForObject("SELECT failed_verify_count FROM sys_account_mfa", Integer.class)).isEqualTo(5);
+            assertThat(db.jdbc().queryForObject("SELECT mfa_status FROM sys_account_mfa", String.class)).isEqualTo("LOCKED");
+            assertThat(api.consume(actor, "MFA_RESET", "target", api.issue(actor, "MFA_RESET", "target"), fixtureTotp()))
+                    .isEqualTo(Result.LOCKED);
+        }
+    }
+
+    @Test
+    void expiredLockRestoresOnlyAnActiveBinding() throws Exception {
+        try (var db = loginDatabase(false)) {
+            var api = operationVerifier(db);
+            var actor = operator(false);
+            db.jdbc().update("UPDATE sys_account_mfa SET mfa_status='LOCKED', failed_verify_count=5, "
+                    + "locked_until=TIMESTAMP '2020-01-01 00:00:00'");
+            String ticket = api.issue(actor, "KEY_COPY", "target");
+            assertThat(api.consume(actor, "KEY_COPY", "target", ticket, fixtureTotp())).isEqualTo(Result.VERIFIED);
+            assertThat(db.jdbc().queryForObject("SELECT COUNT(*) FROM sys_account_mfa WHERE mfa_status='ENABLED' "
+                    + "AND failed_verify_count=0 AND locked_until IS NULL", Integer.class)).isEqualTo(1);
+            db.jdbc().update("UPDATE sys_account_mfa SET mfa_status='LOCKED', pending_secret_cipher='pending', "
+                    + "locked_until=TIMESTAMP '2020-01-01 00:00:00', reset_time=CURRENT_TIMESTAMP, bind_time=NULL");
+            String reset = api.issue(actor, "KEY_COPY", "target");
+            assertThat(api.consume(actor, "KEY_COPY", "target", reset, fixtureTotp())).isEqualTo(Result.LOCKED);
+        }
+    }
+
+    @Test
+    void concurrentOperationTicketExecutesOnce() throws Exception {
+        try (var db = loginDatabase(true)) {
+            var api = operationVerifier(db);
+            var actor = operator(true);
+            String ticket = api.issue(actor, "KEY_DOWNLOAD", "one");
+            String code = fixtureTotp();
+            var pool = Executors.newFixedThreadPool(2);
+            var signal = new CountDownLatch(1);
+            try {
+                java.util.concurrent.Callable<Result> attempt = () -> {
+                    signal.await();
+                    return api.consume(actor, "KEY_DOWNLOAD", "one", ticket, code);
+                };
+                var left = pool.submit(attempt);
+                var right = pool.submit(attempt);
+                signal.countDown();
+                assertThat(List.of(left.get(10, TimeUnit.SECONDS), right.get(10, TimeUnit.SECONDS)))
+                        .containsExactlyInAnyOrder(Result.VERIFIED, Result.EXPIRED);
+            } finally {
+                pool.shutdownNow();
+            }
+        }
     }
 }

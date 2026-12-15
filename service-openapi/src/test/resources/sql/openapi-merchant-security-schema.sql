@@ -206,7 +206,8 @@ DEALLOCATE PREPARE add_platform_payload_merchant_id_stmt;
 CREATE TABLE IF NOT EXISTS base_merchant_response_key (
     id BIGINT NOT NULL AUTO_INCREMENT COMMENT '主键ID',
     merchant_id VARCHAR(32) NOT NULL COMMENT '支付框架颁发的商户号',
-    public_key_x509_base64 TEXT NOT NULL COMMENT '商户X.509 DER Base64响应公钥，平台只保存公钥',
+    public_key_x509_base64 TEXT NOT NULL COMMENT '商户X.509 DER Base64响应公钥',
+    private_key_pkcs8_base64 TEXT NULL COMMENT '受托管的商户响应私钥密文，自持模式为空',
     algorithm VARCHAR(64) NOT NULL COMMENT '响应data加密算法',
     key_size INT NOT NULL COMMENT 'RSA密钥位数',
     enabled TINYINT NOT NULL DEFAULT 1 COMMENT '启用标识：1启用，0停用',
