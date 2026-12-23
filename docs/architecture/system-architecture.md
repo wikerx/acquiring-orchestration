@@ -11,7 +11,7 @@
 5. 系统当前已经具备什么能力，哪些仍是生产完整性缺口。
 6. 下一版本为什么需要演进，以及演进时必须保持哪些资金安全约束。
 
-本文最近一次按代码校准日期为 `2026-10-11`。事实来源按可信度从高到低排序：
+全篇架构基线日期为 `2026-10-11`。2026-12-23 按根 POM、三个服务的依赖和实际启动路径复核了第 4、9 节的支付共享库。事实来源按可信度从高到低排序：
 
 | 级别 | 来源 | 使用方式 |
 | --- | --- | --- |
@@ -102,6 +102,9 @@ flowchart TB
         Component[component-library]
         ChannelLib[channel-library]
         Finance[finance-library]
+        PaymentCapability[payment-capability-library]
+        PaymentLink[payment-link-library]
+        PaymentLink --> PaymentCapability
     end
 
     subgraph Infra[基础设施]
@@ -149,6 +152,12 @@ flowchart TB
     Clearing --> Finance
     Settlement --> Finance
     Admin --> Finance
+    Admin --> PaymentCapability
+    Admin --> PaymentLink
+    Merchant --> PaymentCapability
+    Merchant --> PaymentLink
+    Payment --> PaymentCapability
+    Payment --> PaymentLink
 
     Core --> Master
     Core --> Slave
@@ -170,7 +179,7 @@ flowchart TB
 | 业务入口层 | `service-admin`、`service-merchant` | 后台/商户身份、权限、查询和受控命令 | 绕过核心服务直接推进支付、清分或结算状态 |
 | 核心领域层 | Payment、Payout、Risk、Clearing、Settlement | 交易、风控、清分、结算的权威状态与规则 | 将权威事实交给前端或接入层维护 |
 | 异步与治理层 | Data、Job | 审计、通知、卡资料、补偿、任务和分表治理 | 创造支付或结算权威终态 |
-| 进程内能力层 | 三类 Library | 技术能力、渠道适配、纯财务计算 | 承担跨服务工作流和数据库事实所有权 |
+| 进程内能力层 | 组件、渠道、财务、支付四类共享库 | 技术能力、渠道适配、纯财务计算、支付方式准入和链接管理 | 独立部署、跨服务编排或接管交易终态 |
 
 ## 5. 仓库、技术栈与构建单元
 
@@ -432,6 +441,17 @@ acquiring-frontend/
 | `core-settlement` | 批次汇率归一、换汇和跨币种费用上下限求值 |
 
 配置版本选择、事务、落库、Outbox 和重试均由调用服务负责，Finance 不访问数据库、不发消息、不拥有流程状态。
+
+### 9.4 `payment-library`
+
+[`payment-library/pom.xml`](../../payment-library/pom.xml) 聚合两个 JAR。图中的依赖箭头代表进程内调用。两个库随 Admin、Merchant 和 Payment 一起构建和发布，没有独立端口、服务注册或启动配置。
+
+| 子模块 | 对外职责 | 调用边界 |
+| --- | --- | --- |
+| [payment-capability-library](merchant-payment-capability-design.md#当前工程结构) | 商户支付方式治理、配置就绪检查、实时准入 | Admin、Merchant 在各自进程装配治理服务。交易准入读取主库授权，Payment 保留交易编排。 |
+| [payment-link-library](payment-link-design.md#金额预检与交易执行) | 链接管理、查询契约、金额预检和方式范围 | 单向依赖准入库。创建时冻结方式范围，付款时结合当前准入再核对，渠道执行由 Payment 负责。 |
+
+两个库不依赖任何 `service-*` 模块。调用服务负责身份、商户数据范围与功能权限校验。目录迁移保留 Maven 坐标、Java 包名和 Mapper 路径，见[构建、验收与回退](../deployment/payment-link-rollout.md#支付领域库构建与升级)。
 
 ## 10. 同步服务调用架构
 

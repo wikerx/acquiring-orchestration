@@ -101,6 +101,13 @@
 - 不要把孤儿 `sys_permission` 记录混入角色授权树。
 - `sys_menu.permission_code`、后端 `@RequiresPermission`、前端 `v-hasPermi` 必须一致。
 
+#### 商户菜单授权与数据范围
+
+- 商户授权页按[授权查询接口](../../service-admin/src/main/java/com/scott/payment/admin/api/merchant/AdminMerchantMenuGrantController.java)返回的授权集合回显。可见菜单和可选权限的计数与数据库关联总数含义不同。加载时不自动联动父子项，保留未在树中显示的有效关联。
+- 对于找不到所属菜单的历史权限，页面列出权限名称、编号与菜单编号。操作者须主动勾选移除，再核对商户号并确认。全选、清空不能代替确认。切换商户时清除之前的确认和草稿，取消确认不发送保存请求。
+- 查询和保存分别要求 `merchant:menu-grant:list`、`merchant:menu-grant:save`。对已由 Admin 管理的商户，按保存的明确授权鉴权。保存空集合表示明确撤空，不能再回退到系统默认授权。存量差异可用[只读复核脚本](../sql/20261222_01_merchant_grant_review.sql)核对。
+- Admin 查询交易主单、操作单和商户通知时，商户号可留空。留空时只返回当前账号授权范围内且符合其余条件的记录。全量账号可查全部商户，限定账号只查授权集合，空范围返回空页。指定范围外商户同样返回空页。查询总数、分页和对应汇总必须使用相同范围。
+
 ### 4.2 后台账号模型
 
 - `sys_user` 表示自然人主体。

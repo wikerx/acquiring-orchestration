@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>com.scott.payment</groupId>
+        <artifactId>payment-library</artifactId>
+        <version>1.0.0-SNAPSHOT</version>
+    </parent>
+
+    <artifactId>payment-link-library</artifactId>
+    <packaging>jar</packaging>
+    <name>payment-link-library</name>
+    <description>支付链接管理事务、冻结范围、凭据及三端查询契约。</description>
+
+    <dependencies>
+        <!--复用商户准入规则，链接冻结范围不能扩大商户的授权。-->
+        <dependency>
+            <groupId>com.scott.payment</groupId>
+            <artifactId>payment-capability-library</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <!--链接、访问摘要及事件在同一管理事务中持久化。-->
+        <dependency>
+            <groupId>com.scott.payment</groupId>
+            <artifactId>component-db</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <!--复用创建及查询模型的参数约束。-->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-validation</artifactId>
+        </dependency>
+        <!--编译期生成模型访问方法。-->
+        <dependency>
+            <groupId>org.projectlombok</groupId>
+            <artifactId>lombok</artifactId>
+            <optional>true</optional>
+        </dependency>
+        <!--验证链接管理、幂等与并发处理。-->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <!--集成测试使用隔离数据库验证事务与持久化映射。-->
+        <dependency>
+            <groupId>com.h2database</groupId>
+            <artifactId>h2</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+</project>

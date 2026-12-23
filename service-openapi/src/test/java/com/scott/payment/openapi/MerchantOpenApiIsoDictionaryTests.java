@@ -3,6 +3,8 @@ package com.scott.payment.openapi;
 import com.alibaba.fastjson2.TypeReference;
 import com.scott.payment.component.core.json.JsonUtils;
 import com.scott.payment.component.core.model.CommonResult;
+import com.scott.payment.component.mq.constant.MqTopic;
+import com.scott.payment.component.mq.publisher.ReliableMqOutboxRelayService;
 import com.scott.payment.component.security.crypto.OpenApiPayloadCrypto;
 import com.scott.payment.component.security.key.OpenApiKeyMaterialFactory;
 import com.scott.payment.openapi.dto.security.MerchantSecurityMaterialDTO;
@@ -19,6 +21,7 @@ import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.TestConstructor;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.context.jdbc.Sql;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
@@ -48,7 +51,9 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
         }
 )
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
-@Sql(scripts = "/sql/openapi-merchant-security-schema.sql", executionPhase = Sql.ExecutionPhase.BEFORE_TEST_METHOD)
+@Sql(scripts = {"/sql/openapi-merchant-security-schema.sql", "/sql/openapi-security-audit-outbox.sql"},
+        executionPhase = Sql.ExecutionPhase.BEFORE_TEST_METHOD)
+@MockitoBean(types = ReliableMqOutboxRelayService.class)
 @TestConstructor(autowireMode = TestConstructor.AutowireMode.ALL)
 class MerchantOpenApiIsoDictionaryTests extends OpenApiIsolatedMysqlIntegrationTest {
 
@@ -137,6 +142,47 @@ class MerchantOpenApiIsoDictionaryTests extends OpenApiIsolatedMysqlIntegrationT
 
         log.info("商户解密国家地区响应成功，响应数量：{}，第一条：{}", countryList.size(), countryList.isEmpty() ? null : countryList.get(0));
         assertThat(countryList).extracting(IsoCountryVO::getAlpha3).contains("USA");
+    }
+
+    /** 用同一个测试商户验证停用、撤销审批、删除及恢复，期间不依赖任何缓存驱逐。 */
+    @Test
+    void encryptedQueryUsesCurrentWhitelistBeforeConsumingJwtId() throws Exception {
+        var material = provisionMerchantMaterial();
+        String query = JsonUtils.toJsonString(Map.of("alpha3", "USA"));
+        performEncryptedQuery(COUNTRY_PATH, query, material, MerchantOpenApiTestSupport.uniqueJwtId("before"));
+        // 审计使用真实的独立事务写入隔离库，只替换投递端，避免向外部 MQ 发送消息。
+        String auditCount = """
+                SELECT COUNT(*) FROM sys_mq_outbox WHERE topic = ?
+                  AND JSON_UNQUOTE(JSON_EXTRACT(payload_json, '$.merchantId')) = ?
+                  AND JSON_UNQUOTE(JSON_EXTRACT(payload_json, '$.eventType')) = 'OPENAPI_IP_DENIED'
+                """;
+        int before = jdbcTemplate.queryForObject(auditCount, Integer.class, MqTopic.SECURITY_INTERCEPT_AUDIT, MERCHANT_ID);
+        String pendingId = MerchantOpenApiTestSupport.uniqueJwtId("after");
+        Long id = jdbcTemplate.queryForObject(
+                "SELECT id FROM merchant_ip_whitelist WHERE merchant_id = ? AND deleted = 0",
+                Long.class, MERCHANT_ID);
+        String update = """
+                UPDATE merchant_ip_whitelist SET status = ?, approval_status = ?, deleted = ?
+                WHERE merchant_id = ? AND id = ?
+                """;
+        try {
+            jdbcTemplate.update(update, 0, 1, 0, MERCHANT_ID, id);
+            performEncryptedQueryExpectError(COUNTRY_PATH, query, material, pendingId,
+                    OpenApiResultCode.SOURCE_NOT_ALLOWED);
+            jdbcTemplate.update(update, 1, 0, 0, MERCHANT_ID, id);
+            performEncryptedQueryExpectError(COUNTRY_PATH, query, material, pendingId,
+                    OpenApiResultCode.SOURCE_NOT_ALLOWED);
+            jdbcTemplate.update(update, 1, 1, id, MERCHANT_ID, id);
+            performEncryptedQueryExpectError(COUNTRY_PATH, query, material, pendingId,
+                    OpenApiResultCode.SOURCE_NOT_ALLOWED);
+        } finally {
+            jdbcTemplate.update(update, 1, 1, 0, MERCHANT_ID, id);
+        }
+        assertThat(jdbcTemplate.queryForObject(auditCount, Integer.class, MqTopic.SECURITY_INTERCEPT_AUDIT, MERCHANT_ID))
+                .isEqualTo(before + 3);
+        performEncryptedQuery(COUNTRY_PATH, query, material, pendingId);
+        performEncryptedQueryExpectError(COUNTRY_PATH, query, material, pendingId,
+                OpenApiResultCode.SECURITY_REPLAY_REJECTED);
     }
 
     /**

@@ -277,6 +277,9 @@ authorization: <jwt-token>
 ```text
 OpenApiHeaderInterceptor
   -> MerchantJwtVerifier
+  -> MerchantIpWhitelistAccessService
+  -> OpenApiMerchantRateLimitService
+  -> OpenApiJwtReplayProtectionService
   -> OpenApiRequestBodyAdvice
   -> OpenApiPayloadDecoder
   -> OpenApiValidator
@@ -294,6 +297,12 @@ OpenApiHeaderInterceptor
 3. 请求体缺失、密文格式错误、RSA 解密失败、AES-GCM tag 校验失败，统一返回稳定错误码。
 4. DTO 字段不合法，由统一异常处理返回 `CommonResult` JSON。
 5. OpenAPI 正常响应会被 `OpenApiResponseBodyAdvice` 加密 `data`。
+
+### 9.1 商户 IP 白名单生效边界
+
+JWT 验签通过后，按已验证的商户号从主库读取已审批、已启用、未删除的 IP，与可信来源 IP 精确匹配。名单为空、来源缺失、格式无效或未命中时返回 `A3003`，不占用本次 `jti`。主库读取失败时终止请求，沿用系统异常出口。该判断不读写 Redis 白名单，其他鉴权环节仍使用各自的 Redis 机制。
+
+撤销提交前已读取快照的在途请求可能按旧快照完成，后续查询不会复用它。切换时先摘流并排空旧 OpenAPI 节点，再由新版本接流。保留 Admin 的提交后驱逐和重试。旧节点全部退出后按环境及商户精确清理旧策略键，保留门禁和其他缓存。每次进入白名单校验都会查询一次主库，上线前按峰值评估主库连接池、查询延迟与拒绝率。异常时限流或摘流，保留主库直读，不能直接回滚到允许旧缓存参与授权的版本。
 
 ## 10. cardInfo 是否二次加密
 

@@ -4,6 +4,14 @@
 
 当前状态：**首批银行卡支付链接已实现；本地主路径、后续缺陷修正及展示验收的逐项证据与未验收边界见 [部署与验收记录](../deployment/payment-link-rollout.md)。** 本文保留 2026-11-17 的设计基线（前端 `3c797be`、后端 `961a1e0d`）及后续修订；早期接口草案以当前 Controller、DTO 和可执行测试为准，不能把历史设计阶段的描述当作当前实施状态。其他支付方式实付、外部渠道与完整 3DS 挑战、外部邮件收信及目标环境发布仍需各自联调验收。
 
+### 金额预检与交易执行
+
+链接规则、管理用例与查询契约位于 [payment-library/payment-link-library](../../payment-library/payment-link-library/pom.xml)。Admin、Merchant 在各自进程内完成管理查询和命令。Payment 负责付款入口处理、实时准入与交易执行。三个服务使用同一份链接库和准入库，见[重启验收记录](../deployment/payment-link-rollout.md#payment-library-runtime)。
+
+`PaymentLinkManagementPolicy` 核对操作主体、目标商户、金额精度和可用方式。`ChannelSingleAmountLimits.load` 在独立主库只读事务中通过 `ChannelSingleAmountLimitRepository` 读取同币种规则。单笔上下限均含边界，返回的规则集合只用于本次判断。
+
+`PaymentLinkAmountPolicy` 使用同一份能力快照逐个核对候选。只有全部匹配候选都明确超限时，才在创建页将该方式列为金额不可用。仍需换汇或实际选路时，留给付款链路判断。开发钱包上限只用于指定开发环境和渠道，其他渠道仍按原有单笔规则检查。
+
 ## 1. 名称与目标
 
 - 产品中文名称：**支付链接**。
@@ -611,7 +619,7 @@ HMAC 使用不可变链接事实和服务专用随机密钥，服务端常量时
 
 ### 第二阶段的兼容与并发边界
 
-- `payment-link-library` 是独立业务库，不将链接业务放进技术组件库，也不通过 Maven 依赖 Payment 服务实现。共享内容仅包括链接输入校验、金额/有效期规则、只读展示能力计算、凭据协议及链接管理事务。三端公开 DTO 名称、接口路径与权限注解保持原契约。
+- `payment-library/payment-link-library` 是由宿主装配的业务库，不将链接业务放进技术组件库，也不通过 Maven 依赖 Payment 服务实现。共享内容仅包括链接输入校验、金额/有效期规则、只读展示能力计算、凭据协议及链接管理事务。三端公开 DTO 名称、接口路径与权限注解保持原契约。
 - 管理能力从主库读取既有商户绑定、MID、渠道能力、币种和品牌配置，一次快照计算多币种选项；不读取 MID 凭据，不执行渠道选择或卡号识别。Payment 沿用原有路由缓存及 BIN 读取边界，共用展示能力计算规则。
 - 新建仍以 `(merchant_id, create_request_id)` 和 `(merchant_id, merchant_order_no)` 唯一约束兜底，访问摘要与 CREATED 事件和链接同事务提交。原有交易订单幂等及 Checkout 会话冲突校验保留，只读核心表，不写核心交易。
 - 停用继续先锁 `payment_link` 的同一条记录，与 `PaymentLinkCheckoutGuard` 的提交锁互斥；使用原版本/ACTIVE 条件更新，保留操作者、原因和停用请求号。已成功、到期、越权或旧版本请求不能停用；已受理的在途付款仍由原支付链路收敛。
@@ -692,7 +700,7 @@ HMAC 使用不可变链接事实和服务专用随机密钥，服务端常量时
 
 在上述结构评估后，按已批准范围完成代码收敛；物理表、字段、金额精度、根交易关联和历史数据仍保持原状。
 
-- `payment-link-library/mapper/PaymentLinkQuerySql.xml` 是查询语义的唯一来源。14 个共享片段包含原有查询、状态推导、商户范围、定位事实门禁和时间线；三端的 29 个本地 select 只保留原 statement ID、返回类型和静态 include。无动态 SQL 标识符或调用方可选片段。
+- `payment-library/payment-link-library/src/main/resources/mapper/PaymentLinkQuerySql.xml` 是查询语义的唯一来源。14 个共享片段包含原有查询、状态推导、商户范围、定位事实门禁和时间线；三端的 29 个本地 select 只保留原 statement ID、返回类型和静态 include。无动态 SQL 标识符或调用方可选片段。
 - Admin/Merchant 保留本地只读 Mapper、可信身份解析、数据范围、详情归属校验、受众脱敏、金额字符串投影和导出入口；Payment 保留原 Mapper 写接口及内部兼容查询。共享的是编译期资源，没有增加对 Payment 在线进程的依赖。
 - 双端的 Query、View、Summary、Collection、Attempt、Event、Delivery 继承 `PaymentLinkQueryModels` 的同一份字段定义。原 `PaymentLinkDTOs` 嵌套类名、JSON 字段、默认值、校验、金额字符串和回调地址日志排除不变；本服务 Command、公开请求 records、PublicView 与 Started 不并入内部查询模型。匿名收银台对象仍独立。
 - MyBatis 资源随业务库进入三个服务制品，由现有 `classpath*:/mapper/**/*.xml` 扫描加载；隔离 Mapper 测试也显式加载共享资源，避免仅解析本地 XML 时漏测跨 namespace 引用。

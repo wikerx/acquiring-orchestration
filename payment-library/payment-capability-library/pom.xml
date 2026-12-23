@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>com.scott.payment</groupId>
+        <artifactId>payment-library</artifactId>
+        <version>1.0.0-SNAPSHOT</version>
+    </parent>
+
+    <artifactId>payment-capability-library</artifactId>
+    <packaging>jar</packaging>
+    <name>payment-capability-library</name>
+    <description>商户支付方式申请与审批、授权事实读取及交易准入规则。</description>
+
+    <dependencies>
+        <!--管理端和商户端显式装配治理事件发布器，准入规则的调用方无需引入消息组件。-->
+        <dependency>
+            <groupId>com.scott.payment</groupId>
+            <artifactId>component-mq</artifactId>
+            <version>${project.version}</version>
+            <optional>true</optional>
+        </dependency>
+        <!--从本地数据库读取商户授权、目录及配置事实。-->
+        <dependency>
+            <groupId>com.scott.payment</groupId>
+            <artifactId>component-db</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+        <!--验证授权生命周期与目录状态。-->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+</project>

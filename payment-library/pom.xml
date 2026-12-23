@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>com.scott.payment</groupId>
+        <artifactId>acquiring-orchestration</artifactId>
+        <version>1.0.0-SNAPSHOT</version>
+    </parent>
+
+    <artifactId>payment-library</artifactId>
+    <packaging>pom</packaging>
+    <name>payment-library</name>
+    <description>管理端、商户端和交易服务共用的支付方式准入与支付链接领域库。</description>
+
+    <!--
+        链接创建和付款均须复核支付方式准入。依赖方向为链接库指向准入库。
+        宿主负责装配和权限校验，交易受理及渠道执行仍由 service-payment 编排。
+    -->
+    <modules>
+        <!--支付方式授权、配置就绪判断和实时准入规则。-->
+        <module>payment-capability-library</module>
+        <!--链接创建、停用、访问凭据与查询契约。-->
+        <module>payment-link-library</module>
+    </modules>
+</project>

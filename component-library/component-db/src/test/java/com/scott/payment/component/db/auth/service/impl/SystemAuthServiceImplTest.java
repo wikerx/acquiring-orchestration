@@ -47,7 +47,6 @@ import com.scott.payment.component.db.auth.mapper.SysAppMapper;
 import com.scott.payment.component.db.auth.mapper.SysLoginLogMapper;
 import com.scott.payment.component.db.auth.mapper.SysLoginSessionMapper;
 import com.scott.payment.component.db.auth.mapper.SysMenuMapper;
-import com.scott.payment.component.db.auth.mapper.SysMerchantGrantStateMapper.GrantEntry;
 import com.scott.payment.component.db.auth.mapper.SysMerchantGrantStateMapper;
 import com.scott.payment.component.db.auth.mapper.SysMerchantUserMapper;
 import com.scott.payment.component.db.auth.mapper.SysMerchantUserRoleMapper;
@@ -455,7 +454,8 @@ class SystemAuthServiceImplTest {
         var configuration = new MybatisConfiguration();
         configuration.setMapUnderscoreToCamelCase(true);
         for (Class<?> mapper : List.of(SysAccountMapper.class, SysVerifyCodeMapper.class, SysAccountMfaMapper.class,
-                SysAccountMfaTokenMapper.class, SysAccountMfaLogMapper.class, SysLoginSessionMapper.class)) {
+                SysAccountMfaTokenMapper.class, SysAccountMfaLogMapper.class, SysLoginSessionMapper.class,
+                SysMerchantGrantStateMapper.class)) {
             configuration.addMapper(mapper);
         }
         factory.setConfiguration(configuration);
@@ -466,6 +466,10 @@ class SystemAuthServiceImplTest {
         sysAccountMfaTokenMapper = session.getMapper(SysAccountMfaTokenMapper.class);
         sysAccountMfaLogMapper = session.getMapper(SysAccountMfaLogMapper.class);
         sysLoginSessionMapper = session.getMapper(SysLoginSessionMapper.class);
+        if (merchant) {
+            new ResourceDatabasePopulator(new ClassPathResource("auth/merchant-grant-schema.sql")).execute(source);
+            merchantGrantStateMapper = session.getMapper(SysMerchantGrantStateMapper.class);
+        }
 
         var account = merchant ? merchantAccountWithPassword(TEST_LOGIN_PASSWORD) : adminAccountWithPassword(TEST_LOGIN_PASSWORD);
         account.setEmail("fixture@example.invalid");
@@ -931,57 +935,74 @@ class SystemAuthServiceImplTest {
         verifyNoInteractions(sysUserMapper);
     }
 
+    /** 同一个 MFA 会话依次经历历史授权、撤权回滚、全撤、仅恢复菜单和恢复接口。 */
     @ParameterizedTest
     @ValueSource(strings = {"MERCHANT_ADMIN_200045", "MERCHANT_OPERATOR"})
-    void currentSessionHonorsEmptyPlatformGrantsAndRestoredAccess(String roleCode) {
+    void currentSessionHonorsEmptyPlatformGrantsAndRestoredAccess(String roleCode) throws Exception {
         String permission = "merchant:transaction:order:list";
-        stubMerchantGrantSession(roleCode, permission);
-        var managed = new GrantEntry("MANAGED", null);
-        var menuGrant = new GrantEntry("MENU", 11L);
-        var apiGrant = new GrantEntry("PERMISSION", 21L);
-        String token = "Bearer " + RAW_TOKEN;
+        stubMerchantRoleDirectory(roleCode, permission);
+        try (LoginDatabase database = loginDatabase(true)) {
+            var service = database.service();
+            String app = database.appCode();
+            var jdbc = database.jdbc();
+            sysAccountMfaMapper.insert(mfaFixture(true));
+            var login = service.login(app, loginRequest(true), "127.0.0.1", "fixture");
+            var verify = new AuthMfaVerifyRequest();
+            verify.setLoginTicket(login.getLoginTicket());
+            verify.setTotpCode(fixtureTotp());
+            var response = service.mfaVerify(app, verify, "127.0.0.1", "fixture");
+            String token = "Bearer " + response.getAccessToken();
+            assertThat(response.getPermissions()).containsExactly(permission);
+            assertThat(service.check(app, token, "GET", "/merchant/orders", permission)).isNotNull();
 
-        when(merchantGrantStateMapper.selectEffectiveGrants(2L, "200045")).thenReturn(List.of());
-        assertThat(systemAuthService.check(AuthConstants.APP_MERCHANT, token, "GET", "/merchant/orders", permission))
-                .isNotNull();
+            // 旧系统授权仍在表中。状态切换只能在提交后生效，其他商户的人工授权不能补回权限。
+            jdbc.update("""
+                    INSERT INTO sys_merchant_menu_grant (app_id, merchant_id, menu_id, grant_source)
+                    VALUES (2, '200045', 11, 'SYSTEM'), (2, '200046', 11, 'ADMIN')
+                    """);
+            jdbc.update("""
+                    INSERT INTO sys_merchant_permission_grant (app_id, merchant_id, permission_id, grant_source)
+                    VALUES (2, '200045', 21, 'SYSTEM'), (2, '200046', 21, 'ADMIN')
+                    """);
+            database.transaction().executeWithoutResult(status -> {
+                merchantGrantStateMapper.markAdminManaged(2L, "200045");
+                status.setRollbackOnly();
+            });
+            assertThat(service.check(app, token, "GET", "/merchant/orders", permission)).isNotNull();
+            merchantGrantStateMapper.markAdminManaged(2L, "200045");
+            assertThatThrownBy(() -> service.check(app, token, "GET", "/merchant/orders", permission))
+                    .isInstanceOf(ServiceException.class).extracting("code").isEqualTo(ApiResultEnum.FORBIDDEN.getCode());
+            AuthLoginResponse revoked = service.currentUser(app, token);
+            assertThat(revoked.getMenus()).isEmpty();
+            assertThat(revoked.getPermissions()).isEmpty();
 
-        when(merchantGrantStateMapper.selectEffectiveGrants(2L, "200045")).thenReturn(List.of(managed));
-        assertThatThrownBy(() -> systemAuthService.check(
-                AuthConstants.APP_MERCHANT, token, "GET", "/merchant/orders", permission))
-                .isInstanceOf(ServiceException.class).extracting("code").isEqualTo(ApiResultEnum.FORBIDDEN.getCode());
-        AuthLoginResponse revoked = systemAuthService.currentUser(AuthConstants.APP_MERCHANT, token);
-        assertThat(revoked.getMenus()).isEmpty();
-        assertThat(revoked.getPermissions()).isEmpty();
+            jdbc.update("UPDATE sys_merchant_menu_grant SET grant_source = 'ADMIN' WHERE merchant_id = '200045'");
+            assertThat(service.currentUser(app, token).getMenus()).hasSize(1);
+            assertThatThrownBy(() -> service.check(app, token, "GET", "/merchant/orders", permission))
+                    .isInstanceOf(ServiceException.class).extracting("code").isEqualTo(ApiResultEnum.FORBIDDEN.getCode());
 
-        when(merchantGrantStateMapper.selectEffectiveGrants(2L, "200045")).thenReturn(List.of(managed, menuGrant));
-        assertThat(systemAuthService.currentUser(AuthConstants.APP_MERCHANT, token).getMenus()).hasSize(1);
-        assertThatThrownBy(() -> systemAuthService.check(
-                AuthConstants.APP_MERCHANT, token, "GET", "/merchant/orders", permission))
-                .isInstanceOf(ServiceException.class).extracting("code").isEqualTo(ApiResultEnum.FORBIDDEN.getCode());
+            jdbc.update("UPDATE sys_merchant_permission_grant SET grant_source = 'ADMIN' WHERE merchant_id = '200045'");
+            assertThat(service.currentUser(app, token).getPermissions()).containsExactly(permission);
+            assertThat(service.check(app, token, "GET", "/merchant/orders", permission)).isNotNull();
 
-        when(merchantGrantStateMapper.selectEffectiveGrants(2L, "200045"))
-                .thenReturn(List.of(managed, menuGrant, apiGrant));
-        assertThat(systemAuthService.currentUser(AuthConstants.APP_MERCHANT, token).getPermissions())
-                .containsExactly(permission);
-        assertThat(systemAuthService.check(AuthConstants.APP_MERCHANT, token, "GET", "/merchant/orders", permission))
-                .isNotNull();
+            // 与 Admin 覆盖保存空集合相同，软删除最后两条人工关系，并保留人工管理标记。
+            database.transaction().executeWithoutResult(status -> {
+                merchantGrantStateMapper.markAdminManaged(2L, "200045");
+                jdbc.update("UPDATE sys_merchant_menu_grant SET status = 0, deleted = id WHERE merchant_id = '200045'");
+                jdbc.update("UPDATE sys_merchant_permission_grant SET status = 0, deleted = id WHERE merchant_id = '200045'");
+            });
+            assertThat(service.currentUser(app, token).getMenus()).isEmpty();
+            assertThatThrownBy(() -> service.check(app, token, "GET", "/merchant/orders", permission))
+                    .isInstanceOf(ServiceException.class).extracting("code").isEqualTo(ApiResultEnum.FORBIDDEN.getCode());
+            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM sys_login_session", Integer.class)).isOne();
+        }
     }
 
-    private void stubMerchantGrantSession(String roleCode, String permissionCode) {
+    /** 角色目录固定，登录、授权状态和授权关系使用实际 Mapper。 */
+    private void stubMerchantRoleDirectory(String roleCode, String permissionCode) {
         var assistant = new MapperBuilderAssistant(new MybatisConfiguration(), "");
         assistant.setCurrentNamespace(getClass().getName());
         TableInfoHelper.initTableInfo(assistant, SysPermissionDO.class);
-        SysLoginSessionDO session = activeSession(LocalDateTime.now().minusMinutes(5));
-        session.setAppId(2L);
-        session.setAccountId(60L);
-        session.setUserId(70L);
-        when(sysAppMapper.selectOne(any())).thenReturn(merchantApp());
-        when(sysLoginSessionMapper.selectOne(any())).thenReturn(session);
-        when(sysAccountMapper.selectById(60L)).thenReturn(merchantAccountWithPassword("test-password"));
-        when(sysUserMapper.selectById(70L)).thenReturn(merchantUser());
-        when(sysMerchantUserMapper.selectOne(any())).thenReturn(merchantAccountUser());
-        when(merchantRuntimeProfileCacheService.findRuntimeProfile("200045")).thenReturn(activeMerchantInfo());
-
         SysMerchantUserRoleDO userRole = new SysMerchantUserRoleDO();
         userRole.setRoleId(5L);
         when(sysMerchantUserRoleMapper.selectList(any())).thenReturn(List.of(userRole));

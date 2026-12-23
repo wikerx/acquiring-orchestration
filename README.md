@@ -8,25 +8,30 @@
 - 生产分支：`prod`
 - 发布标签：`prod-yyyy-mm-dd`
 - 远程仓库：`https://github.com/wikerx/acquiring-orchestration.git`
-- 当前阶段：空仓库初始化与工程治理规范建设
+- 工程由 Spring Boot 服务和进程内共享库组成，模块清单以[根 POM](pom.xml)及各聚合 POM 为准。
 
 ## 文档导航
 
-- [分支与发布管理规范](docs/git-branching.md)
-- [代码编写规范](docs/coding-standard.md)
-- [代码评审规范](docs/code-review.md)
-- [跨境支付系统工程约束](docs/payment-engineering.md)
-- [Spring Cloud 支付系统架构设计](docs/architecture/architecture-design.md)
-- [OpenAPI 授权认证规范](docs/api/openapi-authentication.md)
-- [OpenAPI 鉴权与加密流程](docs/api/openapi-security-flow.md)
+- [分支与发布管理规范](docs/standards/git-workflow.md)
+- [代码编写规范](docs/standards/coding-standard.md)
+- [代码评审规范](docs/standards/code-review.md)
+- [支付收单系统工程约束](docs/architecture/payment-engineering.md)
+- [系统架构与服务边界](docs/architecture/system-architecture.md)
+- [商户支付方式准入](docs/architecture/merchant-payment-capability-design.md)
+- [支付链接设计](docs/architecture/payment-link-design.md)及[共享库构建与验收](docs/deployment/payment-link-rollout.md)
+- [商户 OpenAPI 接入指南](docs/api/openapi/openapi-integration-guide.md)
+- [OpenAPI 鉴权与加密流程](docs/api/openapi/openapi-security-flow.md)
 
 ## 工程结构
 
 ```text
 component-library
 ├── component-core
+├── component-nacos-encryption
+├── component-excel
 ├── component-web
 ├── component-security
+├── component-http
 ├── component-db
 ├── component-redis
 ├── component-mq
@@ -37,8 +42,23 @@ channel-library
 ├── payment-channel-core
 ├── payment-channel-mpgs
 ├── payment-channel-worldpay
+├── payment-channel-scott-channel-a
 ├── payout-channel-api
-└── payout-channel-core
+├── payout-channel-core
+└── payout-channel-scott-channel-a
+
+finance-library
+├── model-money
+├── model-fee
+├── model-reserve
+├── model-settlement
+├── core-fee
+├── core-reserve
+└── core-settlement
+
+payment-library
+├── payment-capability-library   # 商户支付方式治理与准入
+└── payment-link-library         # 支付链接管理与查询
 
 service-gateway
 service-admin
@@ -46,9 +66,15 @@ service-merchant
 service-checkout        # Hosted Checkout 收银台服务
 service-openapi
 service-payment
+service-clearing
+service-settlement
+service-risk
+service-data
 service-payout
 service-job
 ```
+
+[`payment-library`](payment-library/pom.xml) 是 Maven 聚合父工程。两个子库各生成一个 JAR，由 Admin、Merchant 和 Payment 在进程内使用，无需单独启动。修改共享库后，从根工程构建三个服务并重新加载对应进程。具体步骤见[构建与升级](docs/deployment/payment-link-rollout.md#支付领域库构建与升级)。
 
 ## 技术基线
 

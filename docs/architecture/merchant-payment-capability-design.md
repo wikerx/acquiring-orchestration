@@ -4,7 +4,19 @@
 
 本方案以用户整理的《商户支付方式开通与收银台联动完整需求 V1.4》、本会话后续明确确认，以及当前两个仓库的代码为依据。后续确认优先于 V1.4 中尚未定稿的表述，尤其是高权限开通仍须另一人复核、收银台展示真实方式而前端钱包组件可以尚未适配、缺费率或候选冲突不展示。
 
-本轮用户明确授权在现有稿中补齐评审结果并逐项确认业务规则，仅修订文档，不开发、不执行 SQL、不启动服务。尚未指定正式私有台账，本地修订不生成正式 REQ 或阶段批准。风险 R0；拟实施内容涉及授权、交易受理、费用快照、内部接口、数据库和收银台，整体按 **R3** 管理。P0 为权限、资金事实、幂等、状态和隐私不变量；P1 为本期完整业务交付；P2 为后续优化。本文所有新类、表、接口、状态和权限都是拟议契约，不代表当前代码已经提供。
+2026-11-20 的候选稿记录了设计评审时的拟议契约。原评审按 R0 处理，涉及授权、交易受理、费用快照、内部接口、数据库和收银台的实施按 **R3** 管理。下列工程结构与事务边界已于 2026-12-23 按代码复核。其余历史方案的实施范围以实际代码、迁移记录和验收结果为准。
+
+### 当前工程结构
+
+[`payment-library`](../../payment-library/pom.xml) 负责 Maven 聚合。其下的 `payment-capability-library` 由三端共用，`MerchantAdmissionPolicy` 负责纯规则，`MerchantAdmissionReader` 从主库读取授权。Admin 和 Merchant 显式导入 `MerchantPaymentGovernanceConfiguration` 装配治理服务、仓储和事件发布。Payment 保留交易受理职责。
+
+`payment-link-library` 依赖准入库，按创建时冻结的范围与实时授权共同判定。两个子库仍使用原 artifactId 和 Java 包名，均随引用方部署。见[系统架构图](system-architecture.md#41-逻辑全景图)与[共享库验收记录](../deployment/payment-link-rollout.md#payment-library-runtime)。
+
+### 治理用例与事务边界
+
+`MerchantPaymentGovernanceService` 保留原有的公开方法和事务注解。查询由 `MerchantPaymentQueries` 组装。申请与审批、授权变更、历史基线分别由 `MerchantPaymentApplications`、`MerchantPaymentGrants`、`MerchantPaymentBaselines` 处理。它们只在包内使用，沿用调用方事务。商户端保留副本校验和主库回退，写入入口仍走主库。
+
+`MerchantPaymentCommandLog` 统一处理商户锁、请求指纹、回执重放和事件发布。写入时先锁定商户并核对原回执，再依据当前状态处理新命令。重试不再次推进授权版本。目录、授权状态和配置就绪规则分别在 `MerchantPaymentDirectory`、`MerchantPaymentRules` 和 `MerchantPaymentReadinessRules` 核对。目录多语言项必须全部启用，卡品牌还受银行卡总开关约束。
 
 ## 一、结论与范围
 
@@ -35,7 +47,7 @@
 | `service-payment/.../DefaultMerchantTransactionSnapshotService.java` | 当前在记录商户快照时调用费用冻结，写入 `transaction_merchant_snapshot` | 首次交易可接收准备阶段已冻结的可信快照；后续动作保持自身现有冻结策略 |
 | `service-payment/.../DefaultPaymentTransactionPreparationService.java` | 事务外规划风控/路由/换汇，再短事务落库，返回后才允许调用渠道；先处理已有动作幂等记录 | 新准入判断接入规划与最终准备边界；不在 Controller 拼接资金规则 |
 | `service-payment/.../DefaultPaymentChannelRouteService.java` | 原币候选优先，再按既有能力优先级选唯一目标；必要时使用渠道默认交易币种 | 提取并复用相同的候选规划规则，不新增动态路由算法 |
-| `payment-link-library/.../PaymentLinkCapabilityResolver.java` | 当前指定币种时直接检查支持币种，且保留请求方式/品牌交集 | 对齐 EDC；保留链接级限制；由统一结果生成展示投影 |
+| `payment-library/payment-link-library/src/main/java/com/scott/payment/link/service/PaymentLinkCapabilityResolver.java` | 当前指定币种时直接检查支持币种，且保留请求方式/品牌交集 | 对齐 EDC；保留链接级限制；由统一结果生成展示投影 |
 | `service-payment/.../PaymentCheckoutCardCapabilityService.java` | 银行卡品牌识别与展示能力入口；展示部分已委托上述 resolver | 保留 BIN/IIN 识别职责；展示能力委托新聚合服务 |
 | `service-payment/.../DefaultPaymentCheckoutService.java` | 当前真实提交明确只允许 BANK_CARD；已有会话允许方式与品牌校验 | 保留银行卡真实提交；新增真实方式展示结果；钱包执行不通过放宽银行卡校验冒充实现 |
 | `PaymentCheckoutPaymentSubmitCommandDTO` | 当前卡数据密文信封必填 | 本期不删除必填约束；未来钱包提交使用单独的已批准协议扩展 |
@@ -108,6 +120,12 @@ ALL/NONE/UNKNOWN 等匹配或未知标记不是商户申请项；BANK_CARD 协�
 
 ## 五、职责与依赖
 
+**当前实现**中，Merchant 在本服务内校验登录商户、查询支付方式并提交申请，Admin 负责审核和授权维护。两端分别调用共享治理服务，Merchant 无需通过 Admin 转发申请。Payment 直接从主库读取准入事实。当前调用关系见[进程内支付领域库](system-architecture.md#94-payment-library)。
+
+### 2026-11-20 候选方案留档
+
+下图中的 Merchant 调用 Admin、Admin 批量查询 Payment 和纯规则库均为早期设想。部署和故障排查请采用上面的当前实现。
+
 ```mermaid
 flowchart LR
   MUI[商户系统] --> MS[service-merchant 商户边界]
@@ -125,7 +143,7 @@ flowchart LR
   PS -.纯规则模型.-> LIB
 ```
 
-### 模块分工
+#### 候选方案中的模块分工
 
 | 模块 | 本期职责 | 不拥有的职责 |
 |---|---|---|
@@ -1062,7 +1080,7 @@ T-02 和 T-03 设计可据此评审。开发准入按 Acquiring Delivery V2 固�
 
 ### 后端
 
-- 新增：`payment-capability-library/` 纯模型、候选与决策规则及测试。
+- 新增：`payment-library/payment-capability-library/` 纯模型、候选与决策规则及测试。
 - 新增：`service-admin/.../application/merchantpayment/`、领域服务、Mapper/DTO/Controller；仅申请明细与正式授权两张业务表的迁移。
 - 复用扩展：`merchant_review_record` 两套既有 DO/Mapper 与旧查询范围、`base_merchant_info` 准入字段、统一运营待办来源 CHECK/白名单及适配；不新增专用申请主表、历史表、命令表或政策表。
 - 新增：`service-merchant/.../application/merchantpayment/`、受控 Admin client 与公开 DTO/Controller。
@@ -1073,7 +1091,7 @@ T-02 和 T-03 设计可据此评审。开发准入按 Acquiring Delivery V2 固�
 - 复用扩展：`transaction_idempotency` 的内部准备范围、`risk_merchant_limit_reservation` 的可空恢复引用、原渠道请求的发送权及既有勾兑恢复。涉及本期主库锁的 Admin 费用、渠道/能力、字典、路由和商户绑定写入口统一复核。
 - 复用扩展：`service-job` 负责本期各定时触发；Admin、Payment、Risk 和消息所属服务提供受控业务命令；沿用 Job 定义、租约、记录及内部签名客户端，按需增量保存检查点。
 - 调整：同目录 `DefaultPaymentChannelRouteService.java`、`PaymentCheckoutCardCapabilityService.java`、`DefaultPaymentCheckoutService.java`。
-- 调整：`payment-link-library/src/main/java/com/scott/payment/link/service/PaymentLinkCapabilityResolver.java` 与链接范围模型/持久化；`PaymentLinkCreationFingerprint.java` 同步新范围的指纹版本与兼容校验。
+- 调整：`payment-library/payment-link-library/src/main/java/com/scott/payment/link/service/PaymentLinkCapabilityResolver.java` 与链接范围模型/持久化；`PaymentLinkCreationFingerprint.java` 同步新范围的指纹版本与兼容校验。
 - 复用扩展：原 `PaymentCheckoutAttemptDO`、`PaymentCheckoutEventDO`、`TransactionMerchantApiInteractionLogDO` 及记录调用，覆盖核心建单前拒绝与跨入口去重。
 - 复用：`ReliableMqPublisher`/`sys_mq_outbox`、现有邮件任务/模板及投递链；按需兼容增加业务事件唯一关联，不新增专用通知表。
 - 增量 DTO：`service-payment/.../api/internal/dto/PaymentCheckoutSessionQueryResultDTO.java`，以及 service-openapi 对应 client/公开响应契约。
