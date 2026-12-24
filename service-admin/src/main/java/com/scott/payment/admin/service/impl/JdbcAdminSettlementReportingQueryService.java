@@ -261,6 +261,9 @@ public class JdbcAdminSettlementReportingQueryService implements AdminSettlement
         return readExecutor.read(() -> reservePage(query, scope, true, null));
     }
 
+    /**
+     * 在任务允许的商户范围内按保证金动作游标续读，避免同一时间的多条动作在分页边界丢失。
+     */
     @Override
     public PageResult<ReserveItemSummary> readReserveExportPage(ReserveItemSearchRequest request,
                                                                AdminMerchantDataScope dataScope,

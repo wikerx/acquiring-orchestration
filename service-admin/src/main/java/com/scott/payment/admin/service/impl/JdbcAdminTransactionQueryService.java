@@ -653,6 +653,7 @@ public class JdbcAdminTransactionQueryService implements AdminTransactionQuerySe
         return executeRead(false, () -> searchOrdersNormalized(safeQuery, scope));
     }
 
+    /** 汇总全部匹配订单，未指定商户时仍受当前账号的数据范围约束。 */
     @Override
     public TransactionOrderSummaryResponse summarizeOrders(TransactionPageQuery query, AdminMerchantDataScope dataScope) {
         TransactionPageQuery safeQuery = normalize(query);
@@ -743,6 +744,7 @@ public class JdbcAdminTransactionQueryService implements AdminTransactionQuerySe
         });
     }
 
+    /** 按操作流水口径汇总匹配结果，筛选条件与可见商户无交集时返回空汇总。 */
     @Override
     public TransactionOperationSummaryResponse summarizeOperations(TransactionPageQuery query, AdminMerchantDataScope dataScope) {
         TransactionPageQuery safeQuery = normalize(query);
@@ -770,6 +772,7 @@ public class JdbcAdminTransactionQueryService implements AdminTransactionQuerySe
         return detail(transactionId, transactionDateTime, rootTransactionDateTime, AdminMerchantDataScope.all());
     }
 
+    /** 校验交易定位时间和商户范围后读取完整详情，保留根交易时间用于定位关联流水。 */
     @Override
     public TransactionDetailResponse detail(String transactionId,
                                             LocalDateTime transactionDateTime,
@@ -781,6 +784,7 @@ public class JdbcAdminTransactionQueryService implements AdminTransactionQuerySe
                 () -> detailNormalized(transactionId, transactionDateTime, rootTransactionDateTime, true, scope));
     }
 
+    /** 资金动作准备阶段沿用完整详情的定位及商户范围校验，避免仅凭交易号加载原交易。 */
     @Override
     public TransactionDetailResponse detailForAction(String transactionId,
                                                      LocalDateTime transactionDateTime,

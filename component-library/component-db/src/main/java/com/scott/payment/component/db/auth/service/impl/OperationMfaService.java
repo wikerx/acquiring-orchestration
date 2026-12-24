@@ -46,6 +46,7 @@ public class OperationMfaService implements OperationMfaVerifier {
         this.ttlSeconds = Math.max(30, Math.min(300, ttlSeconds));
     }
 
+    /** 为操作者和指定动作签发短时票据，数据库只保存绑定上下文与票据共同生成的摘要。 */
     @Override
     @DS(DataSourceName.MASTER)
     @Transactional(propagation = Propagation.REQUIRES_NEW, rollbackFor = Exception.class)

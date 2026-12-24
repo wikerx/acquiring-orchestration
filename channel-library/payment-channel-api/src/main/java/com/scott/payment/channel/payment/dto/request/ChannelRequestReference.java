@@ -9,6 +9,7 @@ public final class ChannelRequestReference {
     private ChannelRequestReference() {
     }
 
+    /** 识别由平台预先分配的渠道请求编号格式，编号对应的持久化记录仍需另行核对。 */
     public static boolean isPrepared(String value) {
         return value != null && PREPARED_REQUEST_ID.matcher(value).matches();
     }

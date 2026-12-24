@@ -1,13 +1,11 @@
 package com.scott.payment.payment.service.impl;
 
-import com.scott.payment.payment.service.capability.PaymentAdmissionExecutionGuard;
-import com.scott.payment.payment.service.capability.PaymentAdmissionRejectedException;
-
 import com.scott.payment.component.core.enums.ApiResultEnum;
 import com.scott.payment.component.core.exception.ServiceException;
 import com.scott.payment.component.core.iso.IsoCurrencyInfo;
 import com.scott.payment.component.core.json.JsonUtils;
 import com.scott.payment.component.db.iso.service.IsoDictionaryService;
+import com.scott.payment.link.service.ChannelSingleAmountLimits;
 import com.scott.payment.payment.api.internal.dto.PaymentCreateCommandDTO;
 import com.scott.payment.payment.api.internal.dto.PaymentCreateResultDTO;
 import com.scott.payment.payment.entity.TransactionChannelRequestDO;
@@ -20,10 +18,12 @@ import com.scott.payment.payment.service.PaymentRiskInvokeService;
 import com.scott.payment.payment.service.TransactionEventOutboxService;
 import com.scott.payment.payment.service.TransactionIdempotencyService;
 import com.scott.payment.payment.service.TransactionRecordService;
-import com.scott.payment.payment.service.capability.PaymentPreparationOwnershipService;
+import com.scott.payment.payment.service.capability.PaymentAdmissionExecutionGuard;
+import com.scott.payment.payment.service.capability.PaymentAdmissionRejectedException;
 import com.scott.payment.payment.service.capability.PaymentPreparationOwnershipService.Acquisition;
 import com.scott.payment.payment.service.capability.PaymentPreparationOwnershipService.CancellationDecision;
 import com.scott.payment.payment.service.capability.PaymentPreparationOwnershipService.Lease;
+import com.scott.payment.payment.service.capability.PaymentPreparationOwnershipService;
 import com.scott.payment.payment.service.dto.PaymentChannelInvokeResultDTO;
 import com.scott.payment.payment.service.dto.PaymentExchangeRateDTO;
 import com.scott.payment.payment.service.dto.PaymentInitialPreparationResultDTO;
@@ -109,15 +109,14 @@ class DefaultPaymentTransactionPreparationServiceTests {
 
     @Test
     void shouldPersistHostedCardAmountRejectionBeforePreparingAnyChannelRequest() {
-        PreparationFixture fixture = new PreparationFixture();
+        var limits = mock(ChannelSingleAmountLimits.class);
+        PreparationFixture fixture = new PreparationFixture(limits);
         fixture.allowFreshRequest();
-        var limits = mock(com.scott.payment.link.service.ChannelSingleAmountLimits.class);
-        var rules = mock(com.scott.payment.link.service.ChannelSingleAmountLimits.Rules.class);
+        var rules = mock(ChannelSingleAmountLimits.Rules.class);
         when(limits.load(java.util.List.of(101L), "USD")).thenReturn(rules);
         when(rules.rejects(eq(101L), eq("BANK_CARD"), eq("VISA"),
                 org.mockito.ArgumentMatchers.<BigDecimal>argThat(amount -> amount != null
                         && amount.compareTo(new BigDecimal("11.00")) == 0))).thenReturn(true);
-        org.springframework.test.util.ReflectionTestUtils.setField(fixture.service, "singleAmountLimits", limits);
         var command = fixture.command();
         command.setRequestSource("HOSTED_CHECKOUT");
         var card = new PaymentCreateCommandDTO.TransactionInfoDTO();
@@ -445,6 +444,10 @@ class DefaultPaymentTransactionPreparationServiceTests {
         private final DefaultPaymentTransactionPreparationService service;
 
         private PreparationFixture() {
+            this(null);
+        }
+
+        private PreparationFixture(ChannelSingleAmountLimits limits) {
             when(idempotencyService.buildTransactionOperationKey("200045", "ORDER-ID-001", "PAYMENT"))
                     .thenReturn(IDEMPOTENCY_KEY);
             when(idempotencyService.buildMerchantOrderFlowKey("200045", "ORDER-001"))
@@ -523,7 +526,8 @@ class DefaultPaymentTransactionPreparationServiceTests {
                     outboxService,
                     recordService,
                     cardCapabilityService,
-                    transactionManager);
+                    transactionManager,
+                    limits);
         }
 
         private void enableProtectedPreparation(PaymentPreparationOwnershipService ownership) {

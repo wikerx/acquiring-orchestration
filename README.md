@@ -15,6 +15,7 @@
 - [分支与发布管理规范](docs/standards/git-workflow.md)
 - [代码编写规范](docs/standards/coding-standard.md)
 - [代码评审规范](docs/standards/code-review.md)
+- [已整改功能回归检查](docs/standards/security-regression.md)
 - [支付收单系统工程约束](docs/architecture/payment-engineering.md)
 - [系统架构与服务边界](docs/architecture/system-architecture.md)
 - [商户支付方式准入](docs/architecture/merchant-payment-capability-design.md)

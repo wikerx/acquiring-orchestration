@@ -27,6 +27,9 @@ public class CallbackDeliveryAuditInterceptor implements HandlerInterceptor {
         this.paymentClient = paymentClient;
     }
 
+    /**
+     * 在进入控制器前为本次 HTTP 投递分配独立编号，同时记录接收时间及用于计算耗时的单调时钟。
+     */
     @Override
     public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler) {
         request.setAttribute(ATTRIBUTE, new Delivery(UUID.randomUUID().toString().replace("-", ""),
@@ -43,6 +46,9 @@ public class CallbackDeliveryAuditInterceptor implements HandlerInterceptor {
         return delivery;
     }
 
+    /**
+     * 仅为已提交且正常结束的投递回写最终响应，HTTP 状态改变时丢弃预存正文，审计失败不改变渠道应答。
+     */
     @Override
     public void afterCompletion(HttpServletRequest request, HttpServletResponse response, Object handler,
                                 Exception exception) {
@@ -56,11 +62,11 @@ public class CallbackDeliveryAuditInterceptor implements HandlerInterceptor {
         try {
             if (!paymentClient.completeCallbackDelivery(
                     new CallbackDeliveryResponseRequest(delivery.id, status, body, durationMillis))) {
-                log.warn("渠道回调应答审计未命中投递记录, traceId: {}, deliveryId: {}, httpStatus: {}",
+                log.warn("渠道回调应答审计未命中投递记录, event: OPENAPI_CALLBACK_DELIVERY_NOT_FOUND, traceId: {}, deliveryId: {}, httpStatus: {}",
                         TraceContext.getTraceId(), delivery.id, status);
             }
         } catch (RuntimeException failure) {
-            log.warn("渠道回调应答审计回写失败, traceId: {}, deliveryId: {}, httpStatus: {}, errorType: {}",
+            log.warn("渠道回调应答审计回写失败, event: OPENAPI_CALLBACK_DELIVERY_WRITE_FAILED, traceId: {}, deliveryId: {}, httpStatus: {}, errorType: {}",
                     TraceContext.getTraceId(), delivery.id, status, failure.getClass().getSimpleName());
         }
     }
@@ -80,14 +86,17 @@ public class CallbackDeliveryAuditInterceptor implements HandlerInterceptor {
             this.startNanos = startNanos;
         }
 
+        /** 标识本次 HTTP 投递，同一渠道事件重试时会获得新的投递编号。 */
         public String id() {
             return id;
         }
 
+        /** 提供入口接收时间，避免把后续异步处理时间当作渠道到达时间。 */
         public LocalDateTime receivedTime() {
             return receivedTime;
         }
 
+        /** 仅暂存允许留档的固定应答及其状态，结束回调会复核最终 HTTP 状态。 */
         public void recordSafeBody(int status, String body) {
             this.ackStatus = status;
             this.safeBody = body;

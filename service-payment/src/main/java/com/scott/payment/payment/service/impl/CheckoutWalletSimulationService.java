@@ -59,7 +59,6 @@ import java.util.regex.Pattern;
 /** dev 专用钱包渠道适配，使用渠道路由接入挡板并隔离资金交易。 */
 @Service
 @Profile(PaymentLinkMethodScope.DEVELOPMENT_PROFILE)
-@DS(DataSourceName.TRANSACTION)
 public class CheckoutWalletSimulationService {
     private static final String CHANNEL = "SCOTT_CHANNEL_A";
     private static final String ATTEMPT_PREFIX = "DEV-INTERACTIVE-";
@@ -89,8 +88,7 @@ public class CheckoutWalletSimulationService {
     private final CheckoutWalletTransactionLedger ledger;
     private final PaymentLinkCheckoutGuard linkGuard;
 
-    @org.springframework.beans.factory.annotation.Autowired
-    private ChannelSingleAmountLimits singleAmountLimits;
+    private final ChannelSingleAmountLimits singleAmountLimits;
 
     public CheckoutWalletSimulationService(PaymentChannelRouteService routes, PaymentExchangeRateService exchangeRates,
             IsoDictionaryService isoDictionary, Optional<HostedWalletSimulator> channel,
@@ -99,7 +97,7 @@ public class CheckoutWalletSimulationService {
             TransactionOperations transactions,
             TransactionMerchantNotificationMapper notifications, MerchantNotificationInitialDeliveryService delivery,
             MerchantNotificationProperties notificationProperties, CheckoutWalletTransactionLedger ledger,
-            PaymentLinkCheckoutGuard linkGuard) {
+            PaymentLinkCheckoutGuard linkGuard, ChannelSingleAmountLimits singleAmountLimits) {
         this.routes = routes;
         this.exchangeRates = exchangeRates;
         this.isoDictionary = isoDictionary;
@@ -115,8 +113,13 @@ public class CheckoutWalletSimulationService {
         this.notificationProperties = notificationProperties;
         this.ledger = ledger;
         this.linkGuard = linkGuard;
+        this.singleAmountLimits = singleAmountLimits;
     }
 
+    /**
+     * 同时检查模拟渠道、收银台类型、开发域名、支付方式和订单金额，拒绝不符合条件的会话。
+     */
+    @DS(DataSourceName.TRANSACTION)
     public boolean supports(PaymentCheckoutSessionDO session, String method) {
         if (channel == null || session == null || !StringUtils.hasText(session.getMerchantId())
                 || !"PAYMENT".equals(session.getPaymentAction()) || !"HOSTED_CHECKOUT".equals(session.getIntegrationType())
@@ -129,6 +132,8 @@ public class CheckoutWalletSimulationService {
         return validOrderAmount(amount, session.getLabelCurrency());
     }
 
+    /** 用链接的商户、金额和域名构造只读的候选会话，复用收银台的开发钱包准入规则。 */
+    @DS(DataSourceName.TRANSACTION)
     public boolean supportsLink(String merchantId, String currency, BigDecimal amount, String checkoutDomain, String method) {
         var session = new PaymentCheckoutSessionDO();
         session.setMerchantId(merchantId);
@@ -141,6 +146,7 @@ public class CheckoutWalletSimulationService {
     }
 
     /** 试单身份命名空间与银行卡、旧模拟模式和正式渠道相互隔离。 */
+    @DS(DataSourceName.TRANSACTION)
     public boolean isSimulationAttempt(PaymentCheckoutAttemptDO attempt) {
         return attempt != null && StringUtils.hasText(attempt.getMerchantId())
                 && StringUtils.hasText(attempt.getCheckoutAttemptId())
@@ -162,15 +168,23 @@ public class CheckoutWalletSimulationService {
                 && channelOrderNo.startsWith(CHANNEL_ORDER_PREFIX);
     }
 
+    /** 为普通收银台发起钱包动作，未关联支付链接且不附加账单资料。 */
+    @DS(DataSourceName.TRANSACTION)
     public Map<String, String> execute(PaymentCheckoutSessionDO session, String method, String action) {
         return execute(session, method, action, false, null);
     }
 
+    /** 兼容未传尝试请求号的调用，保留支付链接标记与账单资料。 */
+    @DS(DataSourceName.TRANSACTION)
     public Map<String, String> execute(PaymentCheckoutSessionDO session, String method, String action, boolean linked,
                                        PaymentCreateCommandDTO.BillingCardHolderInfoDTO billing) {
         return execute(session, method, action, linked, billing, null);
     }
 
+    /**
+     * 按动作准备或打开钱包尝试。请求号用于识别重复准备，渠道交易号须与持久化的尝试一致。
+     */
+    @DS(DataSourceName.TRANSACTION)
     public Map<String, String> execute(PaymentCheckoutSessionDO session, String method, String action, boolean linked,
                                        PaymentCreateCommandDTO.BillingCardHolderInfoDTO billing, String requestId) {
         if (!supports(session, method)) {
@@ -233,6 +247,7 @@ public class CheckoutWalletSimulationService {
     }
 
     /** 回跳令牌只能访问已经启动的专用尝试。浏览器提供的交易号仅用于一致性核对。 */
+    @DS(DataSourceName.TRANSACTION)
     public String returned(String token, String channelTransactionId) {
         if (token == null || !token.matches("[0-9]{16,32}\\.[a-f0-9]{64}")) {
             throw unauthorized();
@@ -253,6 +268,7 @@ public class CheckoutWalletSimulationService {
     }
 
     /** 使用已验签且可靠入箱的渠道事件；回调、提交及查单共享同一终态写入。 */
+    @DS(DataSourceName.TRANSACTION)
     public boolean acceptCallback(TransactionChannelCallbackCommandDTO command) {
         var extension = command.getExtension();
         if (!CHANNEL.equals(command.getChannelCode()) || extension == null) {
@@ -295,6 +311,7 @@ public class CheckoutWalletSimulationService {
         return true;
     }
 
+    /** 锁定收银台会话后查找可复用的尝试，再为新请求确定渠道金额并检查单笔限额。 */
     private PaymentCheckoutAttemptDO reserveAttempt(PaymentCheckoutSessionDO source, String method,
                                                      PaymentRouteResultDTO route, String callbackGateway, boolean linked,
                                                      PaymentCreateCommandDTO.BillingCardHolderInfoDTO billing,
@@ -380,6 +397,7 @@ public class CheckoutWalletSimulationService {
                         .rejects(route.getChannelId(), method, null, plan.amount()));
     }
 
+    /** 将超限的交易和操作编号关联到失败尝试，避免为已拒绝的金额发起渠道请求。 */
     private void recordAmountRejection(PaymentCheckoutSessionDO session, PaymentCheckoutAttemptDO attempt,
                                        PaymentRouteResultDTO route, CheckoutWalletTransactionLedger.Quote quote,
                                        boolean linked, PaymentCreateCommandDTO.BillingCardHolderInfoDTO billing,
@@ -476,6 +494,8 @@ public class CheckoutWalletSimulationService {
         return browserState(session, current, persistedState(current), null);
     }
 
+    /** 仅同步当前会话中仍处于活动状态的模拟钱包尝试，避免历史尝试覆盖后续选择。 */
+    @DS(DataSourceName.TRANSACTION)
     public void recover(PaymentCheckoutSessionDO session, PaymentCheckoutAttemptDO attempt) {
         if (isSimulationAttempt(attempt) && supports(session, attempt.getPaymentMethod())
                 && belongsTo(session, attempt) && isActive(session, attempt)) {
@@ -483,6 +503,9 @@ public class CheckoutWalletSimulationService {
         }
     }
 
+    /**
+     * 在交易库短事务内锁定会话并重读尝试，通过版本条件写入结果，重复到达的终态不再推进。
+     */
     private void complete(PaymentCheckoutAttemptDO original, PaymentRouteResultDTO route, State terminal) {
         transactions.executeWithoutResult(tx -> {
             PaymentCheckoutSessionDO session = sessions.selectByCheckoutSessionIdForUpdate(original.getCheckoutSessionId());
@@ -709,6 +732,7 @@ public class CheckoutWalletSimulationService {
     private record ChannelAmountPlan(String currency, BigDecimal amount, CheckoutWalletTransactionLedger.Quote quote) {
     }
 
+    /** 只将已知终态映射为确定结果，缺失或未知渠道状态继续按处理中对待。 */
     private State persistedState(PaymentCheckoutAttemptDO attempt) {
         return switch (Objects.toString(attempt.getChannelStatus(), "")) {
             case "SUCCESS" -> State.SUCCESS;

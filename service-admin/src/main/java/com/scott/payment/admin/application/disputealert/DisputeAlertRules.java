@@ -17,6 +17,7 @@ import java.util.Set;
 /** 约束拒付预警配置的状态、产品资料及关联范围。 */
 final class DisputeAlertRules {
 
+    /** 共用公私钥模板使用的存量平台编码，须与已登记的平台记录一致。 */
     static final String SHIELD = "VERXA_SHIELD";
     private static final Set<String> NON_BRANDS = Set.of("ALL", "NONE", "UNKNOWN");
     private static final Set<String> TEST_MID_PROFILES = Set.of("dev", "test", "uat", "sample");

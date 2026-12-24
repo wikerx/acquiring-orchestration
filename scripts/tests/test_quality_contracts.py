@@ -11,6 +11,26 @@ COMMENTS = runpy.run_path(str(SCRIPTS / 'verify-java-comments.py'))
 LOGGING = runpy.run_path(str(SCRIPTS / 'verify-logging-rules.py'))
 
 
+class JavaStructureContractTests(unittest.TestCase):
+    def test_qualified_injection_flags_fields_but_allows_constructors(self):
+        checker = runpy.run_path(str(SCRIPTS / 'verify-java-structural-rules.py'))
+        for annotation in ('Autowired', 'org.springframework.beans.factory.annotation.Autowired',
+                           'jakarta.annotation.Resource', 'javax.inject.Inject'):
+            with self.subTest(annotation=annotation), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / 'Example.java'
+                path.write_text(f"""class Example {{
+    @{annotation}
+    private Dependency dependency;
+    @org.springframework.beans.factory.annotation.Autowired
+    public Example(Dependency dependency) {{
+        this.dependency = dependency;
+    }}
+}}
+""", encoding='utf-8')
+                self.assertEqual(checker['scan_file'](path),
+                                 [f"field-injection:{annotation.split('.')[-1]}:2"])
+
+
 class JavaCommentContractTests(unittest.TestCase):
     def scan(self, source, relative='sample/src/main/java/example/internal/Lookup.java'):
         with tempfile.TemporaryDirectory() as directory:

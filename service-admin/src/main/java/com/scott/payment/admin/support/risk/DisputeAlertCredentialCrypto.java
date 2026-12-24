@@ -17,6 +17,9 @@ public class DisputeAlertCredentialCrypto {
         this.environment = environment;
     }
 
+    /**
+     * 加密单个预警凭据字段，并绑定账号、凭据引用和字段名，防止不同用途的密文被互换。
+     */
     public String encrypt(long accountId, String reference, String field, String value) {
         try {
             String masterKey = RiskSensitiveValueKeyPolicy.resolve(

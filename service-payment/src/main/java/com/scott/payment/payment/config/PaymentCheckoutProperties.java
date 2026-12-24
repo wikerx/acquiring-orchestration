@@ -65,6 +65,7 @@ public class PaymentCheckoutProperties {
     /** 开发环境钱包模拟的网关地址配置。 */
     private WalletSimulation walletSimulation = new WalletSimulation();
 
+    /** 开发钱包的浏览器回跳地址配置，独立于渠道异步通知地址。 */
     @Data
     public static class WalletSimulation {
         /** 付款浏览器可以访问的 Vexra 网关基础地址，留空时沿用收银台开发主机。 */

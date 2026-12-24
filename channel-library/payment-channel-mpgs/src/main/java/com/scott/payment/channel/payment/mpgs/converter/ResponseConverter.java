@@ -80,6 +80,9 @@ public class ResponseConverter {
         return target;
     }
 
+    /**
+     * 仅对退款查询核对返回的订单、退款流水类型及目标交易，避免其他流水的应答被当作本次退款结果。
+     */
     private void validateRefundQueryIdentity(
             com.scott.payment.channel.payment.dto.request.ChannelPaymentRequest request, ResponsePayload response) {
         if (!"QUERY".equalsIgnoreCase(request.getTransactionType())

@@ -177,8 +177,8 @@ public class DefaultPaymentTransactionPreparationService implements PaymentTrans
     private PaymentAdmissionExecutionGuard admissionGuard;
     private PaymentPreparationOwnershipService preparationOwnership;
 
-    @Autowired
-    private ChannelSingleAmountLimits singleAmountLimits;
+    /** 以渠道实际扣款币种复核单笔限额。 */
+    private final ChannelSingleAmountLimits singleAmountLimits;
 
     @Autowired
     void setAdmissionGuard(PaymentAdmissionExecutionGuard admissionGuard) {
@@ -216,6 +216,7 @@ public class DefaultPaymentTransactionPreparationService implements PaymentTrans
                 transactionEventOutboxService,
                 transactionRecordService,
                 null,
+                null,
                 null);
     }
 
@@ -238,11 +239,12 @@ public class DefaultPaymentTransactionPreparationService implements PaymentTrans
                 transactionEventOutboxService,
                 transactionRecordService,
                 cardCapabilityService,
+                null,
                 null);
     }
 
     /**
-     * Spring 生产构造器，注入统一卡品牌解析能力和交易数据源事务管理器。
+     * Spring 生产构造器同时注入卡品牌解析、渠道单笔限额与短事务所需的事务管理器。
      */
     @Autowired
     public DefaultPaymentTransactionPreparationService(IsoDictionaryService isoDictionaryService,
@@ -253,7 +255,9 @@ public class DefaultPaymentTransactionPreparationService implements PaymentTrans
                                                        TransactionEventOutboxService transactionEventOutboxService,
                                                        TransactionRecordService transactionRecordService,
                                                        PaymentCheckoutCardCapabilityService cardCapabilityService,
-                                                       PlatformTransactionManager transactionManager) {
+                                                       PlatformTransactionManager transactionManager,
+                                                       ChannelSingleAmountLimits singleAmountLimits) {
+        this.singleAmountLimits = singleAmountLimits;
         this.isoDictionaryService = isoDictionaryService;
         this.paymentRiskInvokeService = paymentRiskInvokeService;
         this.paymentChannelRouteService = paymentChannelRouteService;

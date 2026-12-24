@@ -1,11 +1,16 @@
 package com.scott.payment.payment.service.impl;
 
+import com.baomidou.dynamic.datasource.annotation.DS;
+import com.baomidou.dynamic.datasource.aop.DynamicDataSourceAnnotationInterceptor;
+import com.baomidou.dynamic.datasource.toolkit.DynamicDataSourceContextHolder;
 import com.scott.payment.channel.payment.api.HostedWalletSimulator;
 import com.scott.payment.component.core.exception.ServiceException;
 import com.scott.payment.component.core.id.GlobalIdGenerator;
 import com.scott.payment.component.core.iso.IsoCurrencyInfo;
+import com.scott.payment.component.db.constant.DataSourceName;
 import com.scott.payment.component.db.iso.service.IsoDictionaryService;
 import com.scott.payment.component.db.systemconfig.service.SystemConfigReadService;
+import com.scott.payment.link.service.ChannelSingleAmountLimits;
 import com.scott.payment.payment.api.internal.dto.PaymentCreateCommandDTO;
 import com.scott.payment.payment.api.internal.dto.PaymentCreateResultDTO;
 import com.scott.payment.payment.api.internal.dto.TransactionChannelCallbackCommandDTO;
@@ -13,8 +18,8 @@ import com.scott.payment.payment.config.MerchantNotificationProperties;
 import com.scott.payment.payment.config.PaymentCheckoutProperties;
 import com.scott.payment.payment.entity.PaymentCheckoutAttemptDO;
 import com.scott.payment.payment.entity.PaymentCheckoutSessionDO;
-import com.scott.payment.payment.entity.TransactionMerchantNotificationDO;
 import com.scott.payment.payment.entity.TransactionIdempotencyDO;
+import com.scott.payment.payment.entity.TransactionMerchantNotificationDO;
 import com.scott.payment.payment.mapper.PaymentCheckoutAttemptMapper;
 import com.scott.payment.payment.mapper.PaymentCheckoutSessionMapper;
 import com.scott.payment.payment.mapper.TransactionChannelInteractionLogMapper;
@@ -32,11 +37,14 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.ArgumentCaptor;
+import org.springframework.aop.framework.ProxyFactory;
 import org.springframework.transaction.support.TransactionOperations;
 
+import java.lang.reflect.Modifier;
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.util.Arrays;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicReference;
@@ -47,8 +55,8 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
-import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -87,7 +95,7 @@ class CheckoutWalletSimulationServiceTests {
             properties, configs,
             TransactionOperations.withoutTransaction(), notifications, delivery,
             new MerchantNotificationProperties(), new CheckoutWalletTransactionLedger(ids, records, idempotency,
-                    interactionLogs, lifecycleEvents), linkGuard);
+                    interactionLogs, lifecycleEvents), linkGuard, mock(ChannelSingleAmountLimits.class));
 
     @BeforeEach
     void setUpCurrencyDictionary() {
@@ -911,5 +919,35 @@ class CheckoutWalletSimulationServiceTests {
         session.setExpireTime(LocalDateTime.now(ZoneId.of("Asia/Shanghai")).plusHours(1));
         session.setVersion(0);
         return session;
+    }
+
+    /** 所有公开入口都要独立选库，调用结束或抛出异常时需恢复上游路由。 */
+    @Test
+    void routesPublicEntriesAndRestoresCallerAfterSuccessAndFailure() {
+        assertThat(Arrays.stream(CheckoutWalletSimulationService.class.getDeclaredMethods())
+                .filter(method -> Modifier.isPublic(method.getModifiers()) && !Modifier.isStatic(method.getModifiers())))
+                .isNotEmpty()
+                .allSatisfy(method -> assertThat(method.getAnnotation(DS.class))
+                        .as(method.getName()).isNotNull().extracting(DS::value).isEqualTo(DataSourceName.TRANSACTION));
+        var factory = new ProxyFactory(service);
+        factory.setProxyTargetClass(true);
+        factory.addAdvice(new DynamicDataSourceAnnotationInterceptor(true, null));
+        var proxy = (CheckoutWalletSimulationService) factory.getProxy();
+        String attemptId = "1234567890123456";
+        when(attempts.selectByCheckoutAttemptId(attemptId)).thenAnswer(call -> {
+            assertThat(DynamicDataSourceContextHolder.peek()).isEqualTo(DataSourceName.TRANSACTION);
+            return null;
+        });
+        DynamicDataSourceContextHolder.push(DataSourceName.MASTER);
+        try {
+            assertThat(proxy.isSimulationAttempt(null)).isFalse();
+            assertThat(DynamicDataSourceContextHolder.peek()).isEqualTo(DataSourceName.MASTER);
+            assertThatThrownBy(() -> proxy.returned(attemptId + "." + "0".repeat(64), "unknown"))
+                    .isInstanceOf(ServiceException.class);
+            verify(attempts).selectByCheckoutAttemptId(attemptId);
+            assertThat(DynamicDataSourceContextHolder.peek()).isEqualTo(DataSourceName.MASTER);
+        } finally {
+            DynamicDataSourceContextHolder.poll();
+        }
     }
 }

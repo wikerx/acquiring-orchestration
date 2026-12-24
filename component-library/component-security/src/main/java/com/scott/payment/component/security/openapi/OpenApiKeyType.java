@@ -57,6 +57,7 @@ public enum OpenApiKeyType implements OperationMaterial {
      */
     SDK_KIT;
 
+    /** 单项材料操作以当前枚举值标识审计对象。 */
     @Override
     public OpenApiKeyType auditMaterialType() {
         return this;

@@ -206,12 +206,16 @@ public class HostedCheckoutServiceImpl implements HostedCheckoutService {
         return toSessionVO(response);
     }
 
+    /**
+     * 由 Payment 核对回跳身份并生成继续访问收银台的地址，浏览器无法指定目标地址。
+     */
     @Override
     public String handleWalletReturn(
             HostedCheckoutBrowserRequestDTOs.WalletSimulationReturnRequest request) {
         return paymentInternalClient.handleCheckoutWalletReturn(request).getCheckoutUrl();
     }
 
+    /** 转发钱包动作及尝试编号，浏览器持有的收银台令牌只以摘要传给 Payment。 */
     @Override
     public java.util.Map<String, String> simulateWallet(HostedCheckoutBrowserRequestDTOs.WalletSimulationRequest request) {
         return paymentInternalClient.simulateCheckoutWallet(new PaymentCheckoutClientDTOs.WalletSimulationRequest(

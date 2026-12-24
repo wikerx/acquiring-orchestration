@@ -24,6 +24,7 @@ public final class HostedWalletSimulationClient implements HostedWalletSimulator
             .followRedirects(HttpClient.Redirect.NEVER)
             .build();
 
+    /** 只接受 Scott 渠道、有效的 MID 及能解析为模拟服务的请求地址。 */
     @Override
     public boolean supportsRoute(String channelCode, String requestUrl, String midNo) {
         return "SCOTT_CHANNEL_A".equals(channelCode)
@@ -31,6 +32,7 @@ public final class HostedWalletSimulationClient implements HostedWalletSimulator
                 && simulatorBase(requestUrl) != null;
     }
 
+    /** 将订单号、金额、币种和支付方式发送至模拟渠道，同时登记回跳与通知地址。 */
     @Override
     public Result prepare(Order order, String returnUrl, String notifyUrl) {
         JSONObject data = checked(post(order, "", Map.of(
@@ -43,11 +45,13 @@ public final class HostedWalletSimulationClient implements HostedWalletSimulator
         return snapshot(data, order);
     }
 
+    /** 按原订单取得渠道快照，读取状态本身不触发支付提交。 */
     @Override
     public Result query(Order order) {
         return snapshot(queryData(order), order);
     }
 
+    /** 提交前重新查询授权状态，已离开待提交状态时直接返回最新快照。 */
     @Override
     public Result submitApproved(Order order) {
         JSONObject current = queryData(order);

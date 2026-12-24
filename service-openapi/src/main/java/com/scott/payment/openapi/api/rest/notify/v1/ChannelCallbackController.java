@@ -93,6 +93,9 @@ public class ChannelCallbackController {
         return receiveStandard(channelCode, null, request, rawBody);
     }
 
+    /**
+     * 从 Scott 回调路径提取交易定位信息，原始报文仍进入统一渠道校验和投递流程。
+     */
     @RequestMapping({"/SCOTT_CHANNEL_A/{transactionId:[A-Za-z0-9_-]{16,64}}",
             "/SCOTT_CHANNEL_A/{transactionId:[A-Za-z0-9_-]{16,64}}/"})
     public ResponseEntity<?> receiveScottTransaction(@PathVariable("transactionId") String transactionId,

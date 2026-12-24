@@ -27,6 +27,7 @@ public interface HostedCheckoutService {
      */
     HostedCheckoutPaymentResultVO submitPayment(HostedCheckoutBrowserRequestDTOs.PaymentSubmitRequest requestDTO);
 
+    /** 根据钱包回跳令牌及渠道交易号恢复收银台会话，不以浏览器返回作为支付成功凭据。 */
     String handleWalletReturn(
             HostedCheckoutBrowserRequestDTOs.WalletSimulationReturnRequest request);
 

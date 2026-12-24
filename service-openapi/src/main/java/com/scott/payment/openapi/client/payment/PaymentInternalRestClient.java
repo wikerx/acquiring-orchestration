@@ -539,6 +539,7 @@ public class PaymentInternalRestClient implements PaymentInternalClient, Payment
         );
     }
 
+    /** 调用支付核心的钱包回跳入口，由支付核心核对尝试归属并恢复会话。 */
     @Override
     public PaymentCheckoutClientDTOs.SessionCreateResponse handleCheckoutWalletReturn(
             com.scott.payment.openapi.dto.body.HostedCheckoutBrowserRequestDTOs.WalletSimulationReturnRequest request) {
@@ -548,6 +549,7 @@ public class PaymentInternalRestClient implements PaymentInternalClient, Payment
                 });
     }
 
+    /** 将模拟钱包授权动作提交给支付核心，保留其返回的下一步操作信息。 */
     @Override
     public java.util.Map<String, String> simulateCheckoutWallet(PaymentCheckoutClientDTOs.WalletSimulationRequest request) {
         return postCheckout("CHECKOUT_WALLET_AUTHORIZATION", servicePaymentUrl("/internal/payment/checkout/wallet/authorization"),

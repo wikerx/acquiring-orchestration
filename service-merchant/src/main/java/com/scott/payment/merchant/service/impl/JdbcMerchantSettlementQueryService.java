@@ -417,6 +417,7 @@ public class JdbcMerchantSettlementQueryService implements MerchantSettlementQue
         return readExecutor.read(() -> reservePage(scopedMerchantId, query, true, null));
     }
 
+    /** 校验任务所属商户后按保证金动作游标续读，保持导出批次之间的商户边界。 */
     @Override
     public PageResult<ReserveItem> readReserveExportPage(String merchantId, ReserveItemQuery request,
                                                         ReserveActionCursor afterAction) {

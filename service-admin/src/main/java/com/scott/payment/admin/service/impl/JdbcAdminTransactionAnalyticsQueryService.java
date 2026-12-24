@@ -262,6 +262,7 @@ public class JdbcAdminTransactionAnalyticsQueryService implements AdminTransacti
         return transactionLogicalReadExecutor.read(() -> channelPerformanceNormalized(filters));
     }
 
+    /** 按渠道汇总当前账号可见的交易，商户范围为空时直接返回空分组。 */
     @Override
     public ChannelBreakdown channelBreakdown(AnalyticsQuery query, AdminMerchantDataScope scope) {
         var filters = scopedChannelQuery(query, scope);
@@ -279,6 +280,7 @@ public class JdbcAdminTransactionAnalyticsQueryService implements AdminTransacti
         });
     }
 
+    /** 用同一组渠道筛选及商户范围生成诊断维度，避免各分组统计口径不同。 */
     @Override
     public ChannelDiagnosis channelDiagnosis(ChannelDiagnosisQuery query, AdminMerchantDataScope scope) {
         var filters = diagnosticQuery(query, scope);
@@ -297,6 +299,7 @@ public class JdbcAdminTransactionAnalyticsQueryService implements AdminTransacti
         });
     }
 
+    /** 分页读取渠道诊断对应的失败交易，沿用诊断的时间条件和商户权限。 */
     @Override
     public PageResult<ChannelFailedTransaction> channelFailedTransactions(ChannelDiagnosisQuery query, AdminMerchantDataScope scope) {
         var filters = diagnosticQuery(query, scope);

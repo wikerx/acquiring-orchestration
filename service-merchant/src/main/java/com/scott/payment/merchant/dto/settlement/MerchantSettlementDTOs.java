@@ -828,9 +828,6 @@ public final class MerchantSettlementDTOs {
     }
 
     /**
-     * 保证金不可变动作及动作后的当前责任快照；保证金币种始终为原标签币种。
-     */
-    /**
      * 保证金明细列表的可见字段，累计变动仅从独立详情接口返回。
      */
     public record ReserveItemListRow(String reserveActionNo, String reserveNo, String settlementBatchNo,
@@ -852,6 +849,9 @@ public final class MerchantSettlementDTOs {
         }
     }
 
+    /**
+     * 保证金不可变动作及动作后的当前责任快照，保证金币种始终为原标签币种。
+     */
     @Data
     public static class ReserveItem {
         /** 保证金动作主键，用于在相同动作时间内续读。 */

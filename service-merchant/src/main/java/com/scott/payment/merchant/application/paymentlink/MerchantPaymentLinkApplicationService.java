@@ -20,11 +20,18 @@ public class MerchantPaymentLinkApplicationService {
     private final PaymentLinkManagementPolicy policy;
     private final MerchantPaymentLinkQueryService queries;
     private final MerchantPaymentLinkOperatorProjection operators;
-    @org.springframework.beans.factory.annotation.Autowired
-    private ChannelSingleAmountLimits singleAmountLimits;
+    private final ChannelSingleAmountLimits singleAmountLimits;
 
-    public MerchantPaymentLinkApplicationService(PaymentLinkManagementService management, PaymentLinkManagementPolicy policy, MerchantPaymentLinkOperatorProjection operators, MerchantPaymentLinkQueryService queries) {
-        this.queries = queries; this.management = management; this.policy = policy; this.operators = operators;
+    public MerchantPaymentLinkApplicationService(PaymentLinkManagementService management,
+                                                 PaymentLinkManagementPolicy policy,
+                                                 MerchantPaymentLinkOperatorProjection operators,
+                                                 MerchantPaymentLinkQueryService queries,
+                                                 ChannelSingleAmountLimits singleAmountLimits) {
+        this.management = management;
+        this.policy = policy;
+        this.operators = operators;
+        this.queries = queries;
+        this.singleAmountLimits = singleAmountLimits;
     }
 
     /** 筛选读取基础币种字典，不授予创建权限或泄露内部渠道配置。 */
@@ -43,6 +50,8 @@ public class MerchantPaymentLinkApplicationService {
     public Options options(String merchantId) {
         Actor actor = actor(); return policy.options(actor, target(merchantId), Options::new);
     }
+
+    /** 按登录商户及输入金额检查支付方式的渠道限额，仅返回不可用的方式标识。 */
     public List<String> amountUnavailableMethods(AmountCheck input) {
         return policy.amountUnavailableMethods(actor(), target(null), input, singleAmountLimits);
     }

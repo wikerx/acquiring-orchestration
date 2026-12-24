@@ -95,6 +95,7 @@ class CheckoutWalletTransactionLedger {
         return identity;
     }
 
+    /** 占用商户订单流程幂等键，已存在的流程只有在失败且条件更新成功时才可重启。 */
     private void reserveMerchantOrderFlow(PaymentCreateCommandDTO command, String attemptId, String flowKey) {
         // 与银行卡等首次交易共用商户订单流，避免两个收银台会话分别成功。
         var flow = idempotency.newProcessingRecord(ORDER_FLOW_SCOPE, flowKey, command.getMerchantId(),

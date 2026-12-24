@@ -39,6 +39,8 @@ public class OperationMfaAspect {
 
     /** 日志切面只消费本切面生成的非敏感、限定格式字段。 */
     public static final String AUDIT_MERCHANT = OperationMfaAspect.class.getName() + ".merchant";
+
+    /** 在当前请求中传递已核对的接入材料类型，供操作审计记录类别而不读取材料正文。 */
     public static final String AUDIT_MATERIAL = OperationMfaAspect.class.getName() + ".material";
 
     private final ObjectProvider<OperationMfaVerifier> verifiers;

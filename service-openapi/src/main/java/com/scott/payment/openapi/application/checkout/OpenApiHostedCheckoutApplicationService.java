@@ -94,6 +94,7 @@ public class OpenApiHostedCheckoutApplicationService {
         return hostedCheckoutService.resolveCardBin(requestDTO);
     }
 
+    /** 将钱包回跳交给收银台服务，返回服务端确定的跳转地址。 */
     public String handleWalletReturn(
             HostedCheckoutBrowserRequestDTOs.WalletSimulationReturnRequest request) {
         return hostedCheckoutService.handleWalletReturn(request);

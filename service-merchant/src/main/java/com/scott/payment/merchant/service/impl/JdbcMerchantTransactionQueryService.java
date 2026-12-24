@@ -209,6 +209,7 @@ public class JdbcMerchantTransactionQueryService implements MerchantTransactionQ
         });
     }
 
+    /** 分页读取商户交易操作，规范化后的时间区间为空时直接返回空页。 */
     @Override
     public PageResult<TransactionOperationResponse> pageOperations(TransactionPageQuery query) {
         TransactionPageQuery safeQuery = normalize(query);
@@ -218,6 +219,7 @@ public class JdbcMerchantTransactionQueryService implements MerchantTransactionQ
         return executeRead(false, () -> pageOperationsNormalized(safeQuery));
     }
 
+    /** 按操作列表的筛选条件汇总全部匹配流水，空时间区间不发起分片查询。 */
     @Override
     public TransactionOperationSummaryResponse summarizeOperations(TransactionPageQuery query) {
         TransactionPageQuery safeQuery = normalize(query);

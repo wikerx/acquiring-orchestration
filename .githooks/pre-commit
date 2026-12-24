@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+git diff --cached --check
+if ! git diff --cached --quiet -- 'service-*/**' '*-library/**' docs/sql pom.xml .mvn scripts .githooks .github/workflows; then
+    python3 -B scripts/verify-security-regression.py --staged
+fi

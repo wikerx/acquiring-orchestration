@@ -2,10 +2,6 @@ package com.scott.payment.merchant.application.paymentlink;
 
 import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.core.MybatisSqlSessionFactoryBuilder;
-import com.scott.payment.merchant.client.payment.PaymentLinkInternalClient;
-import com.scott.payment.merchant.dto.paymentlink.PaymentLinkDTOs.*;
-import com.scott.payment.merchant.mapper.PaymentLinkQueryMapper;
-import com.scott.payment.merchant.mapper.PaymentLinkOperatorMapper;
 import com.scott.payment.component.core.auth.InternalAuthAccount;
 import com.scott.payment.component.core.auth.InternalAuthContextHolder;
 import com.scott.payment.component.core.enums.ApiResultEnum;
@@ -13,6 +9,11 @@ import com.scott.payment.component.core.exception.ServiceException;
 import com.scott.payment.component.core.iso.IsoCurrencyInfo;
 import com.scott.payment.component.core.json.JsonUtils;
 import com.scott.payment.component.db.iso.service.IsoDictionaryService;
+import com.scott.payment.link.service.ChannelSingleAmountLimits;
+import com.scott.payment.merchant.client.payment.PaymentLinkInternalClient;
+import com.scott.payment.merchant.dto.paymentlink.PaymentLinkDTOs.*;
+import com.scott.payment.merchant.mapper.PaymentLinkOperatorMapper;
+import com.scott.payment.merchant.mapper.PaymentLinkQueryMapper;
 import com.zaxxer.hikari.HikariDataSource;
 import org.apache.ibatis.builder.xml.XMLMapperBuilder;
 import org.apache.ibatis.mapping.Environment;
@@ -33,8 +34,8 @@ import java.util.UUID;
 import java.util.regex.Pattern;
 
 import static org.assertj.core.api.Assertions.*;
-import static org.mockito.Mockito.*;
 import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.*;
 
 /** 隔离 H2 运行真实查询 SQL；Payment 客户端一旦被调用即失败，不连接现有业务库。 */
 class MerchantPaymentLinkQueryIntegrationTest {
@@ -92,7 +93,8 @@ class MerchantPaymentLinkQueryIntegrationTest {
         InternalAuthContextHolder.set(account);
         var management = mock(com.scott.payment.link.service.PaymentLinkManagementService.class);
         var policy = mock(com.scott.payment.link.service.PaymentLinkManagementPolicy.class);
-        application = new MerchantPaymentLinkApplicationService(management, policy, operators, queries);
+        application = new MerchantPaymentLinkApplicationService(management, policy, operators, queries,
+                new ChannelSingleAmountLimits(db));
         insertLink(LINK, "m1", "ORDER-1", "USD", "10.00", 2);
         insertLink(OTHER, "m2", "ORDER-2", "USD", "99.00", 2);
         bind(LINK, "s1", "m1", "ORDER-1", "USD", "10.00", 2);

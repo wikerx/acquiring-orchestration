@@ -11,6 +11,7 @@ import com.scott.payment.payment.service.TransactionCallbackService;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.lang.Nullable;
 import org.springframework.stereotype.Service;
 
 import java.time.LocalDateTime;
@@ -31,8 +32,8 @@ public class DefaultTransactionCallbackInboxWorker implements TransactionCallbac
     private final TransactionCallbackInboxService inboxService;
     private final TransactionCallbackService callbackService;
 
-    @Autowired(required = false)
-    private CheckoutWalletSimulationService walletSimulation;
+    /** 仅开发环境注册模拟钱包处理器，其他环境直接进入常规渠道回调。 */
+    private final CheckoutWalletSimulationService walletSimulation;
     private final long processingTimeoutSeconds;
 
     /**
@@ -43,9 +44,11 @@ public class DefaultTransactionCallbackInboxWorker implements TransactionCallbac
             TransactionCallbackInboxService inboxService,
             TransactionCallbackService callbackService,
             @Value("${payment.transaction.callback-inbox.processing-timeout-seconds:120}")
-            long processingTimeoutSeconds) {
+            long processingTimeoutSeconds,
+            @Nullable CheckoutWalletSimulationService walletSimulation) {
         this.inboxService = inboxService;
         this.callbackService = callbackService;
+        this.walletSimulation = walletSimulation;
         this.processingTimeoutSeconds = Math.max(processingTimeoutSeconds, 1L);
     }
 
@@ -54,7 +57,7 @@ public class DefaultTransactionCallbackInboxWorker implements TransactionCallbac
      */
     DefaultTransactionCallbackInboxWorker(TransactionCallbackInboxService inboxService,
                                            TransactionCallbackService callbackService) {
-        this(inboxService, callbackService, 120L);
+        this(inboxService, callbackService, 120L, null);
     }
 
     /**

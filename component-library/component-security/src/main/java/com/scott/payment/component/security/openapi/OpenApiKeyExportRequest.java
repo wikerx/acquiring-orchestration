@@ -19,6 +19,7 @@ public class OpenApiKeyExportRequest implements OperationMaterial {
      */
     private OpenApiKeyExportFormat exportFormat;
 
+    /** 从导出请求中提取所选密钥类型，避免把完整请求作为审计材料。 */
     @Override
     public OpenApiKeyType auditMaterialType() {
         return keyType;

@@ -8,7 +8,10 @@ import re
 from pathlib import Path
 
 
-INJECTION_ANNOTATION_RE = re.compile(r"^\s*@(Autowired|Resource|Inject)\b")
+INJECTION_ANNOTATION_RE = re.compile(
+    r"^\s*@(?:org\.springframework\.beans\.factory\.annotation\.|(?:javax|jakarta)\.(?:annotation|inject)\.)?"
+    r"(Autowired|Resource|Inject)\b"
+)
 ASSERT_STATEMENT_RE = re.compile(r"^\s*assert\s+", re.MULTILINE)
 FORBIDDEN_OUTPUT_RE = re.compile(r"System\.(?:out|err)\.")
 PRINT_STACK_TRACE_RE = re.compile(r"\.printStackTrace\s*\(")

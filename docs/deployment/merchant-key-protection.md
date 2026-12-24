@@ -72,6 +72,8 @@ migration_main=com.scott.payment.component.db.auth.support.MerchantKeyMigration
 java -cp "$migration_cp" "$migration_main" check
 ```
 
+迁移工具通过 JDK 日志记录完成事件 `MERCHANT_KEY_MIGRATION_COMPLETED`。默认控制台日志写入标准错误流，采集脚本需同时检查进程退出码和本次运行的日志。`mode` 标明操作，`materialCount` 在 `check` 时为待迁移条数，在 `apply` 时为实际迁移条数，在 `verify` 成功时应为 0。缺少完成事件时应核对日志配置，不能按零条处理。禁止采集环境变量或原始密钥。
+
 4. 预检通过后安排维护窗口，停止相关写入、暂停回调消费，确认所有旧版读写进程已退出，统一部署四服务及双端前端。仅在已授权的目标库执行下列两步。迁移覆盖已停用及逻辑删除记录，每 100 条分批提交。中断仅回滚当前批，使用相同密钥重新预检后可安全重跑。保留原始版本和业务修改时间。
 
 ```sh

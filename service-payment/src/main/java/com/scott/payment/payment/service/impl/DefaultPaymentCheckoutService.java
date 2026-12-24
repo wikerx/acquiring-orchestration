@@ -587,6 +587,7 @@ public class DefaultPaymentCheckoutService implements PaymentCheckoutService {
         return sessionResult(sessionDO, now);
     }
 
+    /** 校验收银台令牌和会话后执行开发钱包动作，未注册模拟服务时拒绝该交易类型。 */
     @Override
     @DS(DataSourceName.TRANSACTION)
     public Map<String, String> simulateWallet(CheckoutWalletSimulationCommand command) {
@@ -645,6 +646,7 @@ public class DefaultPaymentCheckoutService implements PaymentCheckoutService {
                 toCoreBillingInfo(billing), command.attemptRequestId());
     }
 
+    /** 由模拟服务校验回跳并定位原会话，再用服务端配置生成收银台访问地址。 */
     @Override
     @DS(DataSourceName.TRANSACTION)
     public PaymentCheckoutSessionCreateResultDTO handleWalletReturn(WalletSimulationReturnCommand command) {

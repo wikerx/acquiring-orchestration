@@ -59,6 +59,7 @@ public final class HostedCheckoutBrowserRequestDTOs {
             this(token, checkoutSessionId, paymentMethod, action, billing, payerCountry, null);
         }
 
+        /** 诊断信息只标明请求类型，省略收银台令牌及付款人资料。 */
         @Override
         public String toString() {
             return "WalletSimulationRequest";
@@ -69,6 +70,7 @@ public final class HostedCheckoutBrowserRequestDTOs {
     public record WalletSimulationReturnRequest(
             @NotBlank @Pattern(regexp = "[0-9]{16,32}\\.[a-f0-9]{64}") String returnToken,
             @NotBlank @Pattern(regexp = "[A-Za-z0-9_-]{8,40}") String transactionId) {
+        /** 浏览器回跳令牌和渠道交易号不进入对象的字符串表示。 */
         @Override
         public String toString() {
             return "WalletSimulationReturnRequest";

@@ -1140,6 +1140,9 @@ public class DefaultTransactionRecordService implements TransactionRecordService
         }
     }
 
+    /**
+     * 在主库按已持久化的 Scott 请求编号定位原支付，再结合渠道身份核对支付或退款操作。
+     */
     @Override
     @DS(DataSourceName.TRANSACTION)
     public TransactionOperationDO findOperationByScottPayinReference(
@@ -1188,6 +1191,9 @@ public class DefaultTransactionRecordService implements TransactionRecordService
                 ? payment : null;
     }
 
+    /**
+     * 结合回调路径、渠道商户身份和原请求引用定位操作，身份冲突时不向交易状态机提供候选记录。
+     */
     @Override
     @DS(DataSourceName.TRANSACTION)
     public TransactionOperationDO findScottCallbackOperation(TransactionChannelCallbackCommandDTO command) {
@@ -1271,6 +1277,9 @@ public class DefaultTransactionRecordService implements TransactionRecordService
         }
     }
 
+    /**
+     * 区分直接支付与授权链路，授权编号优先取根订单的独立字段，兼容旧记录的渠道订单号。
+     */
     private boolean scottAuthorizationMatches(TransactionOperationDO candidate, String authorizationId) {
         if ("PAYMENT".equals(candidate.getTransactionType())) {
             return !StringUtils.hasText(authorizationId);
@@ -1319,6 +1328,7 @@ public class DefaultTransactionRecordService implements TransactionRecordService
                 && (known == null || !known.startsWith(prefix) || known.equals(providerId));
     }
 
+    /** 将渠道动作别名归一后核对原操作类型，未提供动作仅兼容直接支付。 */
     private boolean scottCallbackTypeMatches(TransactionOperationDO operation, String callbackOperation) {
         if (!StringUtils.hasText(callbackOperation)) {
             return "PAYMENT".equals(operation.getTransactionType());

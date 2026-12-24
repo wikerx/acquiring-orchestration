@@ -15,6 +15,7 @@ public final class ChannelPresentationDTOs {
         ALERT_RULE("channel:alert-rule"), ALERT_EVENT("channel:alert-event"),
         /** 交易订单及操作页面使用各自权限前缀，不复用渠道编辑权限。 */
         ORDER("transaction:order"), OPERATION("transaction:operation"),
+        /** 渠道回调页只按该页面的列表或详情权限解析渠道展示信息。 */
         CHANNEL_CALLBACK("transaction:channel-callback");
 
         private final String permission;

@@ -18,6 +18,9 @@ public class ScottChannelRequestIdentityStore {
         this.requestMapper = requestMapper;
     }
 
+    /**
+     * 仅在已有渠道引用且未冻结通知地址时写入，随后从主库重读并采用并发竞争后的实际值。
+     */
     @DS(DataSourceName.TRANSACTION)
     public TransactionChannelRequestDO freezeNotifyUrl(String requestId, LocalDateTime time, String notifyUrl) {
         try (TransactionPrimaryRouteScope ignored = TransactionPrimaryRouteScope.open()) {

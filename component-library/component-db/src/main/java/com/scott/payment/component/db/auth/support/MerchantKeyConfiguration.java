@@ -19,6 +19,7 @@ import java.util.Set;
 @Configuration(proxyBeanMethods = false)
 public class MerchantKeyConfiguration {
 
+    /** 仅在独立开发环境允许本地密钥来源，旧格式读取仍须显式开启迁移兼容配置。 */
     @Bean
     @Lazy
     public MerchantKeyCipher merchantKeyCipher(Environment environment) throws IOException {

@@ -5,7 +5,10 @@ package com.scott.payment.finance.fee.model;
  */
 public final class DisputeEventFee {
 
+    /** RDR 预警事件的独立费用类别，不参与普通交易费匹配。 */
     public static final String RDR = "RDR_FEE";
+
+    /** Ethoca 预警事件的独立费用类别，与 RDR 分开配置。 */
     public static final String ETHOCA = "ETHOCA_ALERT_FEE";
 
     private DisputeEventFee() {

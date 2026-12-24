@@ -496,6 +496,7 @@ public class DefaultTransactionChannelMatchService implements TransactionChannel
         return prepared;
     }
 
+    /** 按退款引用查找原操作，仅在原交易不存在时返回空值，其他业务异常继续向上传递。 */
     private TransactionOperationDO refundQuerySource(TransactionOperationDO refund) {
         try {
             return transactionRecordService.findSourceOperationByTransactionId(refund.getSourceTransactionId());

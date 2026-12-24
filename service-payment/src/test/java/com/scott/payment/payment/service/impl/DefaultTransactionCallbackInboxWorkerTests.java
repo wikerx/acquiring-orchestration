@@ -28,6 +28,25 @@ class DefaultTransactionCallbackInboxWorkerTests {
 
     private static final LocalDateTime NOW = LocalDateTime.of(2026, 10, 17, 12, 0);
 
+    /** 模拟钱包接管的入箱记录只完成一次，不能再走常规回调处理。 */
+    @Test
+    void walletConsumesClaimedEventWithoutRepeatingTheChannelCallback() {
+        var inboxService = mock(TransactionCallbackInboxService.class);
+        var callbacks = mock(TransactionCallbackService.class);
+        var wallet = mock(CheckoutWalletSimulationService.class);
+        var record = inbox();
+        when(inboxService.listDue(NOW, 100)).thenReturn(List.of(record));
+        when(inboxService.claim(record, NOW)).thenReturn(true);
+        when(wallet.acceptCallback(any())).thenReturn(true);
+        when(inboxService.markProcessed(eq(record), eq(record.getInboxId()), any())).thenReturn(true);
+
+        var worker = new DefaultTransactionCallbackInboxWorker(inboxService, callbacks, 120L, wallet);
+        assertThat(worker.processDue(NOW, 100)).isEqualTo(1);
+        verify(wallet).acceptCallback(any());
+        verify(callbacks, never()).recordChannelCallback(any());
+        assertThat(TraceContext.getTraceId()).isNull();
+    }
+
     @AfterEach
     void clearTraceContext() {
         TraceContext.clear();

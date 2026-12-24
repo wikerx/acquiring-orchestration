@@ -35,6 +35,7 @@
 
 * [代码编写规范](standards/coding-standard.md)
 * [代码评审规范](standards/code-review.md)
+* [已整改功能回归检查](standards/security-regression.md)
 * [分支与发布管理规范](standards/git-workflow.md)
 * [管理后台开发规范](standards/admin-development-standard.md)
 * [公共组件使用说明](standards/component-usage.md)

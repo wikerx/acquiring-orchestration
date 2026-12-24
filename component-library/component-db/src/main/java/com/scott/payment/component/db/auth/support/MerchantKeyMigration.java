@@ -14,6 +14,9 @@ import java.util.Base64;
  */
 public final class MerchantKeyMigration {
 
+    /** 独立迁移进程仅依赖 JDK 日志，避免引入服务端日志配置和运行时依赖。 */
+    private static final System.Logger LOGGER = System.getLogger(MerchantKeyMigration.class.getName());
+
     private static final int BATCH_SIZE = 100;
 
     private MerchantKeyMigration() {
@@ -32,7 +35,9 @@ public final class MerchantKeyMigration {
             connection.setAutoCommit(false);
             MerchantKeyCipher cipher = new MerchantKeyCipher(master, !"verify".equals(args[0]));
             long count = run(connection, cipher, apply);
-            System.out.println("待迁移或本次迁移的材料条数 " + count);
+            LOGGER.log(System.Logger.Level.INFO,
+                    "商户密钥材料处理完成, event: MERCHANT_KEY_MIGRATION_COMPLETED, mode: {0}, materialCount: {1}",
+                    args[0], Long.toString(count));
         } catch (Exception ignored) {
             throw new IllegalStateException("密钥迁移或校验失败。请核对目标、主密钥、列容量及存量密钥配对");
         } finally {
@@ -74,6 +79,7 @@ public final class MerchantKeyMigration {
         return changes;
     }
 
+    /** 按密钥用途选择固定表和字段，分批核验材料，仅在写入模式下更新需要迁移的记录。 */
     private static long migrate(Connection connection, MerchantKeyCipher cipher, boolean apply, Purpose purpose)
             throws SQLException {
         String table = switch (purpose) {

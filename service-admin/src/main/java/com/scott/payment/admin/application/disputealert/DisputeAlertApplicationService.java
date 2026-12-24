@@ -47,7 +47,6 @@ import static com.scott.payment.admin.application.disputealert.DisputeAlertRules
 
 /** 管理端拒付预警配置编排。配置读取使用主库，避免保存后仍返回旧状态。 */
 @Service
-@DS(DataSourceName.MASTER)
 public class DisputeAlertApplicationService {
 
     private final DisputeAlertRepository repository;
@@ -71,6 +70,7 @@ public class DisputeAlertApplicationService {
     }
 
     /** 返回预警平台使用的真实卡品牌字典项及标准图标配置。 */
+    @DS(DataSourceName.MASTER)
     public List<CardBrandOption> cardBrandOptions(String locale) {
         actor();
         return activeCardBrands(locale);
@@ -87,18 +87,23 @@ public class DisputeAlertApplicationService {
                 .toList();
     }
 
+    /** 校验全商户管理范围后按平台分页，再批量组装本页的产品及卡品牌。 */
+    @DS(DataSourceName.MASTER)
     public PageResult<PlatformView> platforms(PageRequest page, String keyword, PlatformType type, Product product) {
         actor();
         PageResult<Platform> rows = repository.platforms(page, trim(keyword), type, product);
         return result(rows, platformViews(rows.getRecords()));
     }
 
+    /** 读取指定平台时沿用列表的产品和品牌组装规则，缺失记录按业务错误处理。 */
+    @DS(DataSourceName.MASTER)
     public PlatformView platform(long id) {
         actor();
         return platformViews(List.of(required(repository.platform(id, false)))).get(0);
     }
 
     /** 新增平台并保存可选 Logo，图片引用随平台配置提交。 */
+    @DS(DataSourceName.MASTER)
     @Transactional(isolation = Isolation.READ_COMMITTED, rollbackFor = Exception.class)
     public PlatformView createPlatform(PlatformInput input, MultipartFile logo) {
         long actor = actor();
@@ -120,6 +125,7 @@ public class DisputeAlertApplicationService {
     }
 
     /** 同事务维护平台资料与 Logo，提交后清理旧图片。 */
+    @DS(DataSourceName.MASTER)
     @Transactional(isolation = Isolation.READ_COMMITTED, rollbackFor = Exception.class)
     public PlatformView updatePlatform(long id, PlatformInput input, MultipartFile logo, boolean removeLogo) {
         long actor = actor();
@@ -143,6 +149,7 @@ public class DisputeAlertApplicationService {
     }
 
     /** 在运营数据范围内读取当前平台自己的受管 Logo。 */
+    @DS(DataSourceName.MASTER)
     public byte[] platformLogo(long id) {
         actor();
         Platform platform = repository.platform(id, false).orElseThrow(ManagedImageStore::missing);
@@ -153,17 +160,25 @@ public class DisputeAlertApplicationService {
         return "dispute-alert-platform/" + id;
     }
 
+    /** 在当前部署环境按账号分页，产品明细和凭据摘要随本页账号批量加载。 */
+    @DS(DataSourceName.MASTER)
     public PageResult<AccountView> accounts(PageRequest page, Long platformId, Product product, String keyword) {
         actor();
         PageResult<Account> accounts = repository.accounts(page, platformId, deploymentEnvironment, product, trim(keyword));
         return result(accounts, accountViews(accounts.getRecords()));
     }
 
+    /** 返回已登记账号的维护视图，凭据只展示登记信息。 */
+    @DS(DataSourceName.MASTER)
     public AccountView account(long id) {
         actor();
         return accountViews(List.of(required(repository.account(id)))).get(0);
     }
 
+    /**
+     * 以当前部署环境登记通用账号，锁定平台后校验产品能力，专用平台走各自的接入流程。
+     */
+    @DS(DataSourceName.MASTER)
     @Transactional(isolation = Isolation.READ_COMMITTED, rollbackFor = Exception.class)
     public AccountView createAccount(AccountCreate input) {
         long actor = actor();
@@ -185,6 +200,10 @@ public class DisputeAlertApplicationService {
         }
     }
 
+    /**
+     * 锁定关联平台并复核版本，避免并发修改覆盖账号状态或使已有凭据关联到错误的商户编号。
+     */
+    @DS(DataSourceName.MASTER)
     @Transactional(isolation = Isolation.READ_COMMITTED, rollbackFor = Exception.class)
     public AccountView updateAccount(long id, AccountUpdate input) {
         long actor = actor();
@@ -203,6 +222,8 @@ public class DisputeAlertApplicationService {
         }
     }
 
+    /** 仅修改指定产品，未提供新投递配置时沿用现值，并推进所属账号的版本。 */
+    @DS(DataSourceName.MASTER)
     @Transactional(isolation = Isolation.READ_COMMITTED, rollbackFor = Exception.class)
     public AccountView updateAccountProduct(long id, Product product, AccountProductUpdate input) {
         long actor = actor();
@@ -221,6 +242,8 @@ public class DisputeAlertApplicationService {
         return account(id);
     }
 
+    /** 首次登记提供方账号时同时校验专用配置及产品能力，账号与凭据在同一事务内保存。 */
+    @DS(DataSourceName.MASTER)
     @Transactional(isolation = Isolation.READ_COMMITTED, rollbackFor = Exception.class)
     public AccountView createProviderAccount(ProviderAccountWrite input) {
         long actor = actor();
@@ -244,6 +267,10 @@ public class DisputeAlertApplicationService {
         }
     }
 
+    /**
+     * 根据已登记的凭据与本次输入合并专用配置，拒绝跨平台修改或把已投用的账号改回草稿。
+     */
+    @DS(DataSourceName.MASTER)
     @Transactional(isolation = Isolation.READ_COMMITTED, rollbackFor = Exception.class)
     public AccountView updateProviderAccount(long id, ProviderAccountWrite input) {
         long actor = actor();
@@ -352,6 +379,10 @@ public class DisputeAlertApplicationService {
         }
     }
 
+    /**
+     * 锁定账号并校验版本，首次登记需同时提供公私钥，轮换时保留未更换一侧的密文和引用。
+     */
+    @DS(DataSourceName.MASTER)
     @Transactional(isolation = Isolation.READ_COMMITTED, rollbackFor = Exception.class)
     public AccountView replaceCredentials(long id, CredentialUpdate input) {
         long actor = actor();
@@ -380,16 +411,24 @@ public class DisputeAlertApplicationService {
         return account(id);
     }
 
+    /** 确认操作者具备全商户范围后，读取可用于筛选 MID 的渠道。 */
+    @DS(DataSourceName.MASTER)
     public List<String> midChannels() {
         actor();
         return repository.midChannels();
     }
 
+    /** 在渠道查询结果中继续检查 MID 的收单资格，仅输出选择器需要的字段。 */
+    @DS(DataSourceName.MASTER)
     public List<MidOption> mids(String channelCode, String keyword) {
         actor();
         return repository.mids(trim(channelCode), trim(keyword)).stream().filter(DisputeAlertRules::eligibleMid).map(Mid::option).toList();
     }
 
+    /**
+     * 按部署环境、来源可用性及 MID 支持的卡品牌筛选候选，环境未确定时不返回来源。
+     */
+    @DS(DataSourceName.MASTER)
     public List<SourceOption> sources(long midId, Product product, String keyword) {
         actor();
         requireMidProduct(product);
@@ -403,6 +442,8 @@ public class DisputeAlertApplicationService {
                 .limit(100).map(Source::option).toList();
     }
 
+    /** 批量读取本页来源的品牌配置，用当前 MID 和来源状态组装每条绑定摘要。 */
+    @DS(DataSourceName.MASTER)
     public PageResult<BindingSummary> bindings(PageRequest page, Long midId, Product product, Status status, String keyword) {
         actor();
         PageResult<BindingContext> rows = repository.bindings(page, midId, product, status, trim(keyword));
@@ -411,6 +452,8 @@ public class DisputeAlertApplicationService {
                 .map(row -> bindingSummary(row, brands.getOrDefault(row.source().platformProductId(), List.of()))).toList());
     }
 
+    /** 在绑定摘要外加载识别映射和重叠 MID，供操作者核对开通范围。 */
+    @DS(DataSourceName.MASTER)
     public BindingDetail binding(long id) {
         actor();
         BindingContext row = required(repository.binding(id));
@@ -418,6 +461,10 @@ public class DisputeAlertApplicationService {
                 repository.descriptors(id), repository.overlappingMids(id));
     }
 
+    /**
+     * 锁定接入来源并复核 MID 资格，将开通记录与识别映射作为一个事务登记，重复登记时提示冲突。
+     */
+    @DS(DataSourceName.MASTER)
     @Transactional(isolation = Isolation.READ_COMMITTED, rollbackFor = Exception.class)
     public BindingDetail createBinding(BindingInput input) {
         long actor = actor();
@@ -436,6 +483,8 @@ public class DisputeAlertApplicationService {
         }
     }
 
+    /** 按版本更新绑定，启用期间禁止撤销开通确认或移除最后一条有效映射。 */
+    @DS(DataSourceName.MASTER)
     @Transactional(isolation = Isolation.READ_COMMITTED, rollbackFor = Exception.class)
     public BindingDetail updateBinding(long id, BindingInput input) {
         long actor = actor();
@@ -458,6 +507,8 @@ public class DisputeAlertApplicationService {
         return binding(id);
     }
 
+    /** 启用前复核来源、上游确认及有效映射，重复提交相同状态时保留原版本。 */
+    @DS(DataSourceName.MASTER)
     @Transactional(isolation = Isolation.READ_COMMITTED, rollbackFor = Exception.class)
     public BindingDetail setBindingStatus(long id, BindingStatusUpdate input) {
         long actor = actor();

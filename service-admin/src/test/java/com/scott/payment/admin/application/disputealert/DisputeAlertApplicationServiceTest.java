@@ -1,10 +1,13 @@
 package com.scott.payment.admin.application.disputealert;
 
+import com.baomidou.dynamic.datasource.annotation.DS;
+import com.baomidou.dynamic.datasource.aop.DynamicDataSourceAnnotationInterceptor;
+import com.baomidou.dynamic.datasource.toolkit.DynamicDataSourceContextHolder;
 import com.scott.payment.admin.dto.SysDictDataDTO;
 import com.scott.payment.admin.dto.SysDictDataQueryRequest;
 import com.scott.payment.admin.dto.risk.DisputeAlertDtos.*;
-import com.scott.payment.admin.infrastructure.disputealert.DisputeAlertRepository;
 import com.scott.payment.admin.infrastructure.disputealert.DisputeAlertRepository.*;
+import com.scott.payment.admin.infrastructure.disputealert.DisputeAlertRepository;
 import com.scott.payment.admin.service.AdminDictService;
 import com.scott.payment.admin.service.AdminMerchantDataScope;
 import com.scott.payment.admin.service.AdminMerchantDataScopeResolver;
@@ -12,6 +15,7 @@ import com.scott.payment.admin.support.risk.DisputeAlertCredentialCrypto;
 import com.scott.payment.component.core.auth.InternalAuthAccount;
 import com.scott.payment.component.core.auth.InternalAuthContextHolder;
 import com.scott.payment.component.core.exception.ServiceException;
+import com.scott.payment.component.db.constant.DataSourceName;
 import com.scott.payment.component.web.upload.ManagedImageStore;
 import com.scott.payment.component.web.upload.SafeImageProcessor;
 import org.junit.jupiter.api.AfterEach;
@@ -21,9 +25,12 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
+import org.springframework.aop.framework.ProxyFactory;
 import org.springframework.mock.env.MockEnvironment;
 import org.springframework.web.multipart.MultipartFile;
 
+import java.lang.reflect.Modifier;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -481,5 +488,34 @@ class DisputeAlertApplicationServiceTest {
 
     private static Platform platform(String key, long version) {
         return new Platform(PLATFORM, SHIELD, "Verxa Shield", PlatformType.AGGREGATOR, true, null, key, version, null);
+    }
+
+    /** 所有公开入口都要独立选库，调用结束或抛出异常时需恢复上游路由。 */
+    @Test
+    void routesPublicEntriesAndRestoresCallerAfterSuccessAndFailure() {
+        assertThat(Arrays.stream(DisputeAlertApplicationService.class.getDeclaredMethods())
+                .filter(method -> Modifier.isPublic(method.getModifiers()) && !Modifier.isStatic(method.getModifiers())))
+                .isNotEmpty()
+                .allSatisfy(method -> assertThat(method.getAnnotation(DS.class))
+                        .as(method.getName()).isNotNull().extracting(DS::value).isEqualTo(DataSourceName.MASTER));
+        var factory = new ProxyFactory(service);
+        factory.setProxyTargetClass(true);
+        factory.addAdvice(new DynamicDataSourceAnnotationInterceptor(true, null));
+        var proxy = (DisputeAlertApplicationService) factory.getProxy();
+        when(repository.midChannels()).thenAnswer(call -> {
+            assertThat(DynamicDataSourceContextHolder.peek()).isEqualTo(DataSourceName.MASTER);
+            return List.of("TEST_CHANNEL");
+        });
+        var failure = new IllegalStateException("read failed");
+        when(repository.platform(1L, false)).thenThrow(failure);
+        DynamicDataSourceContextHolder.push(DataSourceName.TRANSACTION);
+        try {
+            assertThat(proxy.midChannels()).containsExactly("TEST_CHANNEL");
+            assertThat(DynamicDataSourceContextHolder.peek()).isEqualTo(DataSourceName.TRANSACTION);
+            assertThatThrownBy(() -> proxy.platform(1L)).isSameAs(failure);
+            assertThat(DynamicDataSourceContextHolder.peek()).isEqualTo(DataSourceName.TRANSACTION);
+        } finally {
+            DynamicDataSourceContextHolder.poll();
+        }
     }
 }

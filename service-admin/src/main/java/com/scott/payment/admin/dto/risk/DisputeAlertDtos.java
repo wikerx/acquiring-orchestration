@@ -78,6 +78,7 @@ public final class DisputeAlertDtos {
 
     public record CredentialUpdate(@NotNull @Positive Long version, @Size(max = 16384) String publicKey,
                                    @Size(max = 16384) String privateKey) {
+        /** 仅保留并发校验版本，避免诊断输出包含本次提交的公私钥。 */
         @Override
         public String toString() {
             return "CredentialUpdate[version=" + version + "]";
