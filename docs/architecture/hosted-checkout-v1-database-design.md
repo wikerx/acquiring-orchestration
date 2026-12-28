@@ -166,7 +166,7 @@ https://domain.com/checkout/{opaqueToken}/{cover}
 1. `{opaqueToken}` 必须是高熵随机值，建议至少 128 bit 熵，前端不可解析。
 2. `{cover}` 是随机遮盖字符串，只用于隐藏真实 token 位置感，不参与查询、验签或幂等。
 3. 数据库保存 `HMAC_SHA256(opaqueToken, platformPepper)` 的十六进制摘要，不保存 token 明文。
-4. token 过期时间不得晚于 session 过期时间。
+4. 付款截止时间与查看权限独立。仍有效的 token 可在付款截止后查看完整订单。已成功、已失败的订单分别展示原成功页、失败页，未提交即超时的订单展示过期页。到期后不展示重新支付，不签发新的付款加密参数，不允许新建付款尝试。已在途交易仍按权威结果收敛。
 5. 商户重复创建命中幂等时，不返回旧 token 明文，而是签发新 token 并组装新的 `checkoutUrl`。
 6. token 被过期、吊销或命中风控后，只展示异常请求拦截页，不返回订单细节。
 

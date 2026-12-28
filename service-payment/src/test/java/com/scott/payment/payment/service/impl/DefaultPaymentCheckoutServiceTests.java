@@ -1088,6 +1088,56 @@ class DefaultPaymentCheckoutServiceTests {
     }
 
     @Test
+    void shouldKeepSuccessfulOrderReadOnlyAfterPaymentDeadline() {
+        var result = queryCompletedOrderAfterDeadline(PaymentCheckoutSessionStatusEnum.SUCCESS);
+
+        assertThat(result.getPageState()).isEqualTo("SUCCEEDED");
+        assertThat(result.getPaymentResult().getPageState()).isEqualTo("SUCCEEDED");
+        assertThat(result.getPaymentResult().getResult().getMerchantOrderNo()).isEqualTo("M202607270001");
+    }
+
+    @Test
+    void shouldKeepFailedOrderReadOnlyAfterPaymentDeadline() {
+        var result = queryCompletedOrderAfterDeadline(PaymentCheckoutSessionStatusEnum.FAILED);
+
+        assertThat(result.getPageState()).isEqualTo("FAILED_FINAL");
+        assertThat(result.getPaymentResult().getPageState()).isEqualTo("FAILED_FINAL");
+        assertThat(result.getPaymentResult().getFailure().getRetryAllowed()).isFalse();
+    }
+
+    /** 付款期限与链接查看权限独立。已提交的终态订单保留完整订单和原结果，不能再发起尝试。 */
+    private PaymentCheckoutSessionQueryResultDTO queryCompletedOrderAfterDeadline(PaymentCheckoutSessionStatusEnum status) {
+        var session = sessionWithStatus(status);
+        session.setExpireTime(LocalDateTime.now().minusSeconds(1));
+        var token = activeToken(session);
+        token.setExpireTime(null);
+        boolean success = status == PaymentCheckoutSessionStatusEnum.SUCCESS;
+        var attempt = attemptWithStatus(session, success ? PaymentCheckoutAttemptStatusEnum.SUCCEEDED
+                : PaymentCheckoutAttemptStatusEnum.FAILED, PaymentCheckoutProcessStageEnum.RESULT_RENDERED);
+        attempt.setChannelStatus(status.getCode());
+        if (!success) {
+            attempt.setFailureReasonCode("CHANNEL_DECLINED");
+        }
+        when(tokenMapper.selectByTokenHash("token-hash")).thenReturn(token);
+        when(sessionMapper.selectByCheckoutSessionId(session.getCheckoutSessionId())).thenReturn(session);
+        when(attemptMapper.selectByCheckoutAttemptId(session.getLastAttemptId())).thenReturn(attempt);
+        var command = new PaymentCheckoutSessionQueryCommandDTO();
+        command.setTokenHash("token-hash");
+
+        var result = service.querySession(command);
+
+        assertThat(result.getMerchant().getDisplayName()).isEqualTo(session.getMerchantDisplayName());
+        assertThat(result.getOrder().getOrderNo()).isEqualTo(session.getMerchantOrderNo());
+        assertThat(result.getOrder().getSubject()).isEqualTo(session.getOrderSubject());
+        assertThat(result.getOrder().getAmount()).isEqualByComparingTo(session.getLabelAmount());
+        assertThat(result.getOrder().getCurrency()).isEqualTo(session.getLabelCurrency());
+        assertThat(result.getCheckout().getRetryAllowed()).isFalse();
+        assertThat(result.getPaymentOptions()).noneMatch(PaymentCheckoutSessionQueryResultDTO.PaymentMethodDTO::isServerSubmitAllowed);
+        assertThat(result.getCardEncryption()).isNull();
+        return result;
+    }
+
+    @Test
     void shouldExpireDuePayableSessionsWithCas() {
         log.info("用例开始：校验任务仅对 CAS 成功的未提交订单写入超时事件和商户通知");
         LocalDateTime now = LocalDateTime.now();
