@@ -236,4 +236,20 @@ public interface EmailSendRecordMapper extends BaseMapper<EmailSendRecordDO> {
                                        @Param("nextRetryTime") LocalDateTime nextRetryTime,
                                        @Param("now") LocalDateTime now,
                                        @Param("limit") int limit);
+
+    /**
+     * 无法确认投递配置时保留原始记录和密文，关闭自动重试。仅持有本轮发送状态的消费者可更新。
+     */
+    @Update("""
+            UPDATE msg_email_send_record
+            SET send_status = 3, send_end_time = #{now}, next_retry_time = NULL,
+                error_code = 'SMTP_CONFIG_REVIEW',
+                error_message = 'SMTP configuration requires review. Recreate from the original workflow.',
+                update_time = #{now}
+            WHERE id = #{id} AND email_no = #{emailNo} AND app_code = #{appCode}
+              AND send_status = 1 AND send_start_time = #{started} AND deleted = 0
+            """)
+    int closeForConfigurationReview(@Param("id") Long id, @Param("emailNo") String emailNo,
+                                    @Param("appCode") String appCode, @Param("started") LocalDateTime started,
+                                    @Param("now") LocalDateTime now);
 }

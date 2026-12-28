@@ -65,7 +65,9 @@ public class SysJobRunLogDO {
      */
     private String executorNode;
 
-    /** 执行的租约世代，普通任务不使用。 */
+    /**
+     * 本次抢占获得的租约代次。历史无代次记录不能据此释放当前节点的新锁。
+     */
     private Long leaseEpoch;
 
     /**

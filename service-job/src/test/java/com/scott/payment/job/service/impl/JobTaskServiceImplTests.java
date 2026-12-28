@@ -350,4 +350,25 @@ class JobTaskServiceImplTests {
         request.setHandlerCode("dataExportTaskDispatch");
         return request;
     }
+
+    /**
+     * 普通任务与支付能力任务一样按抢占代次续租，同节点的新执行不能被过期代次释放。
+     */
+    @Test
+    void ordinaryJobMustAdvanceLeaseEpoch() {
+        var mapper = mock(SysJobTaskMapper.class);
+        var service = new JobTaskServiceImpl(mapper, mock(JobTaskTimingService.class), mock(JobHandlerRegistry.class));
+        SysJobTaskDO job = task(14L);
+        job.setHandlerCode("merchantNotificationRetry");
+        job.setLeaseEpoch(6L);
+        job.setTimeoutSeconds(30);
+        job.setVersion(7);
+        when(mapper.acquireFencedLock(eq(14L), eq("node"), any(), eq(7))).thenReturn(1, 0);
+        assertThat(service.tryAcquireLock(job, "node", LocalDateTime.now())).isTrue();
+        assertThat(job.getLeaseEpoch()).isEqualTo(7L);
+        assertThat(service.tryAcquireLock(job, "node", LocalDateTime.now())).isFalse();
+        assertThat(job.getLeaseEpoch()).isEqualTo(7L);
+        assertThat(service.finishFencedRun(14L, "node", 6L, JobRunStatusEnum.FAILED)).isFalse();
+        verify(mapper).finishFencedRun(14L, "node", 6L, "FAILED");
+    }
 }

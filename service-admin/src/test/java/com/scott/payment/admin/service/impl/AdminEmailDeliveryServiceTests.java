@@ -133,12 +133,16 @@ class AdminEmailDeliveryServiceTests {
         EmailSendRecordDO record = record(EmailDeliveryStatus.PENDING);
         EmailAccountDO account = new EmailAccountDO();
         account.setId(20L);
+        account.setDeleted(0L);
+        account.setVerifyStatus(1);
+        account.setStatus(1);
+        when(payloadCrypto.decrypt("cipher-content"))
+                .thenReturn("smtp1:" + account.deliveryBinding().fingerprint() + ":rendered-content");
         account.setConnectTimeoutMs(10_000);
         account.setReadTimeoutMs(30_000);
         when(recordMapper.selectByDeliveryKey(10L, "EMAIL-10", "ADMIN")).thenReturn(record);
         when(recordMapper.claimForDelivery(eq(10L), eq("EMAIL-10"), eq("ADMIN"), any(LocalDateTime.class))).thenReturn(1);
         when(accountMapper.selectById(20L)).thenReturn(account);
-        when(payloadCrypto.decrypt("cipher-content")).thenReturn("rendered-content");
         when(recordMapper.markDeliverySuccess(eq(10L), eq("EMAIL-10"), eq("ADMIN"),
                 any(LocalDateTime.class), any(Long.class))).thenReturn(1);
 
@@ -158,12 +162,16 @@ class AdminEmailDeliveryServiceTests {
         EmailSendRecordDO record = record(EmailDeliveryStatus.PENDING);
         EmailAccountDO account = new EmailAccountDO();
         account.setId(20L);
+        account.setDeleted(0L);
+        account.setVerifyStatus(1);
+        account.setStatus(1);
+        when(payloadCrypto.decrypt("cipher-content"))
+                .thenReturn("smtp1:" + account.deliveryBinding().fingerprint() + ":rendered-content");
         account.setConnectTimeoutMs(10_000);
         account.setReadTimeoutMs(30_000);
         when(recordMapper.selectByDeliveryKey(10L, "EMAIL-10", "ADMIN")).thenReturn(record);
         when(recordMapper.claimForDelivery(eq(10L), eq("EMAIL-10"), eq("ADMIN"), any(LocalDateTime.class))).thenReturn(1);
         when(accountMapper.selectById(20L)).thenReturn(account);
-        when(payloadCrypto.decrypt("cipher-content")).thenReturn("rendered-content");
         when(recordMapper.markDeliverySuccess(eq(10L), eq("EMAIL-10"), eq("ADMIN"),
                 any(LocalDateTime.class), any(Long.class))).thenThrow(new IllegalStateException("database unavailable"));
 
@@ -182,12 +190,16 @@ class AdminEmailDeliveryServiceTests {
         EmailSendRecordDO record = record(EmailDeliveryStatus.PENDING);
         EmailAccountDO account = new EmailAccountDO();
         account.setId(20L);
+        account.setDeleted(0L);
+        account.setVerifyStatus(1);
+        account.setStatus(1);
+        when(payloadCrypto.decrypt("cipher-content"))
+                .thenReturn("smtp1:" + account.deliveryBinding().fingerprint() + ":rendered-content");
         account.setConnectTimeoutMs(10_000);
         account.setReadTimeoutMs(30_000);
         when(recordMapper.selectByDeliveryKey(10L, "EMAIL-10", "ADMIN")).thenReturn(record);
         when(recordMapper.claimForDelivery(eq(10L), eq("EMAIL-10"), eq("ADMIN"), any(LocalDateTime.class))).thenReturn(1);
         when(accountMapper.selectById(20L)).thenReturn(account);
-        when(payloadCrypto.decrypt("cipher-content")).thenReturn("rendered-content");
         doThrow(new IllegalStateException("smtp unavailable"))
                 .when(smtpEmailSender).send(account, record, "rendered-content", true);
         when(recordMapper.markDeliveryFailure(eq(10L), eq("EMAIL-10"), eq("ADMIN"),
@@ -210,6 +222,11 @@ class AdminEmailDeliveryServiceTests {
         EmailSendRecordDO record = record(EmailDeliveryStatus.PENDING);
         EmailAccountDO account = new EmailAccountDO();
         account.setId(20L);
+        account.setDeleted(0L);
+        account.setVerifyStatus(1);
+        account.setStatus(1);
+        when(payloadCrypto.decrypt("cipher-content"))
+                .thenReturn("smtp1:" + account.deliveryBinding().fingerprint() + ":rendered-content");
         account.setConnectTimeoutMs(100_000);
         account.setReadTimeoutMs(100_000);
         when(recordMapper.selectByDeliveryKey(10L, "EMAIL-10", "ADMIN")).thenReturn(record);
@@ -276,8 +293,30 @@ class AdminEmailDeliveryServiceTests {
         record.setSendStatus(status.getCode());
         record.setRetryCount(0);
         record.setMaxRetryCount(3);
-        record.setDeliveryContentCipher("cipher-content");
+        record.setDeliveryContentCipher("smtp1:cipher-content");
         record.setContentType("HTML");
         return record;
+    }
+    /**
+     * 存量队列没有可信投递版本时只保留记录，不调用 SMTP 或触发自动重试。
+     */
+    @Test
+    void unboundRecordRequiresConfigurationReview() throws Exception {
+        EmailSendRecordDO record = record(EmailDeliveryStatus.PENDING);
+        record.setDeliveryContentCipher("legacy");
+        EmailAccountDO account = new EmailAccountDO();
+        account.setId(20L);
+        account.setDeleted(0L);
+        account.setVerifyStatus(1);
+        account.setStatus(1);
+        when(recordMapper.selectByDeliveryKey(10L, "EMAIL-10", "ADMIN")).thenReturn(record);
+        when(recordMapper.claimForDelivery(eq(10L), eq("EMAIL-10"), eq("ADMIN"), any())).thenReturn(1);
+        when(accountMapper.selectById(20L)).thenReturn(account);
+        when(recordMapper.closeForConfigurationReview(eq(10L), eq("EMAIL-10"), eq("ADMIN"), any(), any()))
+                .thenReturn(1);
+        assertThat(deliveryService.deliver(message())).isTrue();
+        verify(recordMapper).closeForConfigurationReview(eq(10L), eq("EMAIL-10"), eq("ADMIN"), any(), any());
+        verify(smtpEmailSender, never()).send(any(), any(), any(), any(Boolean.class));
+        verify(payloadCrypto, never()).decrypt(any());
     }
 }

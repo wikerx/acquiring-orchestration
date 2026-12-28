@@ -48,7 +48,7 @@ class MerchantTemplateEmailServiceAsyncTests {
         when(enabledTemplateCacheReader.findEnabled("MFA_CODE", "zh-CN"))
                 .thenReturn(templateSnapshot());
         when(accountMapper.selectOne(any())).thenReturn(account());
-        when(payloadCrypto.encrypt("Code 123456")).thenReturn("cipher-content");
+        when(payloadCrypto.encrypt("smtp1:" + account().deliveryBinding().fingerprint() + ":Code 123456")).thenReturn("cipher-content");
         doAnswer(invocation -> {
             MerchantEmailSendRecordDO record = invocation.getArgument(0);
             record.setId(10L);
@@ -64,7 +64,7 @@ class MerchantTemplateEmailServiceAsyncTests {
         MerchantEmailSendRecordDO record = recordCaptor.getValue();
         assertThat(record.getSendStatus()).isEqualTo(EmailDeliveryStatus.PENDING.getCode());
         assertThat(record.getMaxRetryCount()).isEqualTo(3);
-        assertThat(record.getDeliveryContentCipher()).isEqualTo("cipher-content");
+        assertThat(record.getDeliveryContentCipher()).isEqualTo("smtp1:cipher-content");
         assertThat(record.getContentSnapshot()).isEqualTo("Code ******");
         assertThat(record.getVariablesSnapshot()).doesNotContain("123456");
         verify(deliveryService).enqueue(record);
@@ -119,7 +119,7 @@ class MerchantTemplateEmailServiceAsyncTests {
                 deliveryService, new EmailDeliveryProperties(), templateReader);
         when(templateReader.findEnabled("MFA_CODE", "zh-CN")).thenReturn(templateSnapshot());
         when(accountMapper.selectOne(any())).thenReturn(account());
-        when(payloadCrypto.encrypt("Code 123456")).thenReturn("cipher-content");
+        when(payloadCrypto.encrypt("smtp1:" + account().deliveryBinding().fingerprint() + ":Code 123456")).thenReturn("cipher-content");
 
         service.prepareSuppressedByTemplate(new MerchantEmailSendCommand(
                 "MERCHANT", "M100", "M100", "Merchant", "MFA_CODE", "MERCHANT_MFA", "zh-CN",
@@ -131,7 +131,7 @@ class MerchantTemplateEmailServiceAsyncTests {
         assertThat(record.getSendStatus()).isEqualTo(EmailDeliveryStatus.CANCELLED.getCode());
         assertThat(record.getToEmails()).isEqualTo("[]");
         assertThat(record.getMaxRetryCount()).isZero();
-        assertThat(record.getDeliveryContentCipher()).isEqualTo("cipher-content");
+        assertThat(record.getDeliveryContentCipher()).isEqualTo("smtp1:cipher-content");
         verify(deliveryService).enqueue(record);
     }
 
@@ -200,6 +200,9 @@ class MerchantTemplateEmailServiceAsyncTests {
     private MerchantEmailAccountDO account() {
         MerchantEmailAccountDO account = new MerchantEmailAccountDO();
         account.setId(20L);
+        account.setDeleted(0L);
+        account.setVerifyStatus(1);
+        account.setStatus(1);
         account.setAccountCode("MERCHANT_DEFAULT");
         account.setProviderType("SMTP");
         account.setFromName("System");

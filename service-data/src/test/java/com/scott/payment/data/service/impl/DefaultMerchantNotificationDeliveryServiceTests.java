@@ -552,6 +552,24 @@ class DefaultMerchantNotificationDeliveryServiceTests {
     }
 
     /**
+     * 超限成功响应不能被识别为有效确认，永久拒绝和瞬时失败保留各自的重试语义。
+     */
+    @Test
+    void oversizedResponsePreservesStatusPolicyWithoutBody() {
+        for (int status : new int[]{200, 400, 429, 500}) {
+            Fixture fixture = fixture(new MerchantCallbackResponseLimit.OversizedResponse(status));
+            String expected = status == 400 ? "CLOSED" : "FAILED";
+            when(fixture.notificationMapper().markFailed(
+                    eq(1L), eq(fixture.task().getTransactionDateTime()), eq(1),
+                    eq(expected), any(), anyString(), any())).thenReturn(1);
+            assertThat(fixture.service().notifyDue(fixture.task().getTransactionDateTime(), 10)).isZero();
+            ArgumentCaptor<DataMerchantNotificationLogDO> audit = ArgumentCaptor.forClass(DataMerchantNotificationLogDO.class);
+            verify(fixture.logMapper()).insert(audit.capture());
+            assertThat(audit.getValue().getResponseBodyJsonMasked()).isEqualTo("length>65536");
+        }
+    }
+
+    /**
      * 商户任意失败响应不得以明文进入通知日志，只保留长度和不可逆摘要。
      */
     @Test

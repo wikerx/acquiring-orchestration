@@ -1,5 +1,6 @@
 package com.scott.payment.admin.entity.email;
 
+import com.scott.payment.component.mq.email.SmtpDeliveryBinding;
 import com.baomidou.mybatisplus.annotation.IdType;
 import com.baomidou.mybatisplus.annotation.TableId;
 import com.baomidou.mybatisplus.annotation.TableName;
@@ -115,6 +116,17 @@ public final class EmailEntities {
          * 逻辑删除标识；0 表示有效，1 表示已删除，查询必须沿用统一软删除口径。
          */
         private Long deleted;
+
+        /**
+         * 发信授权限定到当前应用、商户范围、发件身份和 SMTP 连接。名称、限流与超时调整不改变目的端。
+         */
+        public SmtpDeliveryBinding deliveryBinding() {
+            boolean approved = Long.valueOf(0L).equals(deleted) && Integer.valueOf(1).equals(status)
+                    && Integer.valueOf(1).equals(verifyStatus);
+            return SmtpDeliveryBinding.of(approved, id, appCode, scopeType, merchantId, sceneCode, providerType,
+                    fromEmail, replyToEmail, smtpHost, smtpPort, encryptionType, smtpAuthRequired,
+                    smtpUsername, smtpPasswordCipher);
+        }
     }
 
     /**

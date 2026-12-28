@@ -74,6 +74,7 @@ public interface DataMerchantNotificationMapper {
 
     /**
      * 查询与自动重试消息版本完全一致且已到期的通知任务。
+     * 首次领取超时后回收为 FAILED/0，仍需按第 1 次投递，由版本抢占排除旧消息。
      *
      * @param transactionId 平台交易 ID
      * @param notifyId 通知任务唯一标识
@@ -95,7 +96,7 @@ public interface DataMerchantNotificationMapper {
               AND version = #{expectedVersion}
               AND deleted = 0
               AND (
-                    (#{attemptNo} = 1 AND notify_status = 'INIT' AND last_attempt_no = 0)
+                    (#{attemptNo} = 1 AND notify_status IN ('INIT', 'FAILED') AND last_attempt_no = 0)
                     OR
                     (#{attemptNo} BETWEEN 2 AND 5
                      AND notify_status = 'FAILED'

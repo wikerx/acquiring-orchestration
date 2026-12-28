@@ -102,7 +102,7 @@ class DataMerchantNotificationMapperContractTests {
                 .contains("notify_id = #{notifyId}")
                 .contains("transaction_date_time = #{transactionDateTime}")
                 .contains("version = #{expectedVersion}")
-                .contains("#{attemptNo} = 1 AND notify_status = 'INIT'")
+                .contains("#{attemptNo} = 1 AND notify_status IN ('INIT', 'FAILED') AND last_attempt_no = 0")
                 .contains("#{attemptNo} BETWEEN 2 AND 5")
                 .contains("notify_status = 'FAILED'")
                 .contains("last_attempt_no < LEAST(max_retry_count, 5)")

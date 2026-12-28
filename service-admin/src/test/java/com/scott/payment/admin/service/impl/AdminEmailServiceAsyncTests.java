@@ -4,6 +4,7 @@ import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.core.conditions.Wrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
+import com.scott.payment.admin.dto.email.EmailDTOs.EmailAccountSaveRequest;
 import com.scott.payment.admin.dto.email.EmailDTOs.EmailAccountTestRequest;
 import com.scott.payment.admin.dto.email.EmailDTOs.EmailSendRequest;
 import com.scott.payment.admin.dto.email.EmailDTOs.EmailSendResult;
@@ -181,7 +182,7 @@ class AdminEmailServiceAsyncTests {
         when(enabledTemplateCacheReader.findEnabled("LOGIN_NOTICE", "zh-CN"))
                 .thenReturn(templateSnapshot());
         when(accountMapper.selectOne(any())).thenReturn(account());
-        when(payloadCrypto.encrypt("Hello 123456")).thenReturn("cipher-content");
+        when(payloadCrypto.encrypt("smtp1:" + account().deliveryBinding().fingerprint() + ":Hello 123456")).thenReturn("cipher-content");
         doAnswer(invocation -> {
             EmailSendRecordDO record = invocation.getArgument(0);
             record.setId(10L);
@@ -195,7 +196,7 @@ class AdminEmailServiceAsyncTests {
         EmailSendRecordDO record = recordCaptor.getValue();
         assertThat(record.getSendStatus()).isEqualTo(EmailDeliveryStatus.PENDING.getCode());
         assertThat(record.getMaxRetryCount()).isEqualTo(3);
-        assertThat(record.getDeliveryContentCipher()).isEqualTo("cipher-content");
+        assertThat(record.getDeliveryContentCipher()).isEqualTo("smtp1:cipher-content");
         assertThat(record.getContentSnapshot()).isEqualTo("Hello ******");
         assertThat(record.getVariablesSnapshot()).doesNotContain("123456");
         ArgumentCaptor<Wrapper<EmailAccountDO>> accountQueryCaptor = ArgumentCaptor.forClass(Wrapper.class);
@@ -234,6 +235,7 @@ class AdminEmailServiceAsyncTests {
     void shouldExplicitlyClearPreviousAccountErrorAfterSuccessfulTestEmail() {
         EmailAccountDO account = account();
         account.setLastErrorMessage("previous failure");
+        when(accountMapper.update(isNull(EmailAccountDO.class), any())).thenReturn(1);
         when(accountMapper.selectOne(any())).thenReturn(account);
         doAnswer(invocation -> {
             EmailSendRecordDO record = invocation.getArgument(0);
@@ -289,6 +291,9 @@ class AdminEmailServiceAsyncTests {
     private EmailAccountDO account() {
         EmailAccountDO account = new EmailAccountDO();
         account.setId(20L);
+        account.setDeleted(0L);
+        account.setVerifyStatus(1);
+        account.setStatus(1);
         account.setAccountCode("ADMIN_DEFAULT");
         account.setAppCode("ADMIN");
         account.setProviderType("SMTP");
@@ -306,5 +311,62 @@ class AdminEmailServiceAsyncTests {
         request.setToEmails(List.of("masked@example.invalid"));
         request.setVariables(Map.of("otp", "123456"));
         return request;
+    }
+    /**
+     * 编辑认证目的端必须主动提供凭据，并在重新验证之前停止正常投递。
+     */
+    @Test
+    void editingDestinationRequiresCredentialAndRevokesVerification() {
+        EmailAccountSaveRequest edit = new EmailAccountSaveRequest();
+        edit.setSmtpHost("new.example.invalid");
+        edit.setSmtpPort(465);
+        edit.setSmtpAuthRequired(1);
+        edit.setSmtpUsername("qa");
+        when(accountMapper.selectOne(any())).thenAnswer(invocation -> account());
+        assertThatThrownBy(() -> emailService.updateAccount(20L, edit)).hasMessageContaining("SMTP");
+        verify(accountMapper, never()).update(any(EmailAccountDO.class), any());
+        when(accountMapper.update(any(EmailAccountDO.class), any())).thenReturn(1);
+        edit.setSmtpPassword("synthetic");
+        when(payloadCrypto.encrypt("synthetic")).thenReturn("synthetic-cipher");
+        assertThat(emailService.updateAccount(20L, edit).getVerifyStatus()).isZero();
+    }
+
+    /**
+     * 测试期间配置被修改时，旧测试结果不能覆盖新配置。
+     */
+    @Test
+    void staleConnectionTestCannotApproveChangedAccount() {
+        when(accountMapper.selectOne(any())).thenReturn(account());
+        EmailAccountTestRequest request = new EmailAccountTestRequest();
+        request.setToEmail("fixture@example.invalid");
+        assertThatThrownBy(() -> emailService.sendTestEmail(20L, request)).hasMessageContaining("重新验证");
+    }
+
+    /**
+     * 模拟已排队邮件在认证信息切换后被消费。仅同一已验证配置能打开正文，不能按账号 ID 重新绑定。
+     */
+    @Test
+    void queuedBodyIsBoundToVerifiedTransportAndCredential() {
+        EmailAccountDO sender = account();
+        sender.setSmtpAuthRequired(1);
+        sender.setSmtpHost("first.example.invalid");
+        sender.setSmtpPort(465);
+        sender.setEncryptionType("SSL");
+        sender.setSmtpUsername("qa");
+        sender.setSmtpPasswordCipher("synthetic-v1");
+        EmailPayloadCrypto crypto = new EmailPayloadCrypto("test-key-never-used-for-delivery");
+        String envelope = sender.deliveryBinding().seal(crypto, "synthetic-body");
+        assertThat(envelope).doesNotContain("synthetic-body", "first.example.invalid", "synthetic-v1");
+        sender.setAccountName("renamed");
+        assertThat(sender.deliveryBinding().open(crypto, envelope)).isEqualTo("synthetic-body");
+        sender.setSmtpHost("second.example.invalid");
+        assertThat(sender.deliveryBinding().open(crypto, envelope)).isNull();
+        sender.setSmtpHost("first.example.invalid");
+        sender.setVerifyStatus(0);
+        assertThat(sender.deliveryBinding().open(crypto, envelope)).isNull();
+        sender.setVerifyStatus(1);
+        sender.setSmtpPasswordCipher("synthetic-v2");
+        assertThat(sender.deliveryBinding().open(crypto, envelope)).isNull();
+        assertThat(sender.deliveryBinding().open(crypto, crypto.encrypt("old-content"))).isNull();
     }
 }

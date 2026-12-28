@@ -33,6 +33,7 @@ import java.time.Instant;
 import java.time.LocalDateTime;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Supplier;
@@ -109,8 +110,7 @@ public class JobDispatchService {
         if (!JobStatusEnum.ENABLED.name().equals(task.getStatus())) {
             throw new ServiceException(ApiResultEnum.BAD_REQUEST.getCode(), "job task is disabled");
         }
-        if (PaymentCapabilityJobCodes.usesFencedLease(task.getHandlerCode())
-                && Boolean.FALSE.equals(jobHandlerRegistry.getRequiredDescriptor(task.getHandlerCode()).getAllowManualTrigger())) {
+        if (Boolean.FALSE.equals(jobHandlerRegistry.getRequiredDescriptor(task.getHandlerCode()).getAllowManualTrigger())) {
             throw new ServiceException(ApiResultEnum.BAD_REQUEST.getCode(), "job handler does not allow manual trigger");
         }
         LocalDateTime triggerTime = LocalDateTime.now();
@@ -134,9 +134,9 @@ public class JobDispatchService {
      * @param runLog 超时执行日志
      */
     public void markTimeout(SysJobRunLogDO runLog) {
-        jobFutureRegistry.cancel(runLog.getRunId());
-        boolean updated = jobRunLogService.finishAsTimeout(runLog);
-        if (updated) {
+        // 取消会同步触发完成回调。先争取终态，避免取消被当成失败并另行安排重试。
+        if (jobRunLogService.finishAsTimeout(runLog)) {
+            jobFutureRegistry.cancel(runLog.getRunId());
             finishTaskRun(runLog.getJobId(), runLog, JobRunStatusEnum.TIMEOUT);
         }
     }
@@ -172,13 +172,9 @@ public class JobDispatchService {
         }
         if (triggerType == JobTriggerTypeEnum.SCHEDULE) {
             LocalDateTime nextTriggerTime = jobTaskTimingService.calculateNextTriggerTime(task, triggerTime);
-            if (fenced) {
-                if (!jobTaskService.markFencedScheduled(task.getId(), jobNodeContext.nodeId(), task.getLeaseEpoch(),
-                        task.getNextTriggerTime(), triggerTime, nextTriggerTime)) {
-                    throw new ServiceException(ApiResultEnum.NETWORK_BUSY.getCode(), "job execution lease was lost");
-                }
-            } else {
-                jobTaskService.markScheduled(task.getId(), task.getNextTriggerTime(), triggerTime, nextTriggerTime);
+            if (!jobTaskService.markFencedScheduled(task.getId(), jobNodeContext.nodeId(), task.getLeaseEpoch(),
+                    task.getNextTriggerTime(), triggerTime, nextTriggerTime)) {
+                throw new ServiceException(ApiResultEnum.NETWORK_BUSY.getCode(), "job execution lease was lost");
             }
         }
         SysJobRunLogDO runLog = jobRunLogService.createWaitingLog(task, context, JobParameterMasker.mask(paramsJson));
@@ -211,13 +207,12 @@ public class JobDispatchService {
                              SysJobRunLogDO runLog,
                              JobHandler handler) {
         Instant start = Instant.now();
-        CompletableFuture<JobExecuteResult> future = submitSyncHandler(context, handler);
+        CompletableFuture<JobExecuteResult> future = submitSyncHandler(task, context, handler);
         jobFutureRegistry.register(context.getRunId(), future);
         try {
             JobExecuteResult result = future.get(task.getTimeoutSeconds(), TimeUnit.SECONDS);
             finishSuccessOrFailure(task, runLog, context, result, start);
         } catch (TimeoutException exception) {
-            future.cancel(true);
             markTimeout(runLog);
             logJobEnd(context, Duration.between(start, Instant.now()).toMillis(),
                     JobRunStatusEnum.TIMEOUT.name(), exception.getClass().getSimpleName());
@@ -239,7 +234,7 @@ public class JobDispatchService {
                                      SysJobRunLogDO runLog,
                                      JobHandler handler) {
         Instant start = Instant.now();
-        CompletableFuture<JobExecuteResult> future = submitSyncHandler(context, handler);
+        CompletableFuture<JobExecuteResult> future = submitSyncHandler(task, context, handler);
         jobFutureRegistry.register(context.getRunId(), future);
         future.whenComplete((result, throwable) -> runWithTrace(context, () -> {
             try {
@@ -260,15 +255,26 @@ public class JobDispatchService {
     /**
      * 提交带 traceId 生命周期的同步处理器。
      */
-    private CompletableFuture<JobExecuteResult> submitSyncHandler(JobExecuteContext context, JobHandler handler) {
-        return CompletableFuture.supplyAsync(() -> {
-            TraceIdSupport.bindTraceId(context.getTraceId());
-            try {
-                return handler.execute(context);
-            } finally {
-                TraceIdSupport.clear();
-            }
-        }, jobTaskExecutor);
+    private CompletableFuture<JobExecuteResult> submitSyncHandler(SysJobTaskDO task, JobExecuteContext context,
+                                                                   JobHandler handler) {
+        try {
+            return CompletableFuture.supplyAsync(() -> {
+                TraceIdSupport.bindTraceId(context.getTraceId());
+                try {
+                    // 排队期间可能跨过租约到期或被其他节点接管，进入处理器前再确认一次。
+                    if (!renewLease(task, LocalDateTime.now())) {
+                        return JobExecuteResult.failed(ApiResultEnum.NETWORK_BUSY.getCode(), "job execution lease was lost");
+                    }
+                    return handler.execute(context);
+                } finally {
+                    TraceIdSupport.clear();
+                }
+            }, jobTaskExecutor);
+        } catch (RejectedExecutionException rejected) {
+            // 未提交的任务也走同一个失败终态和有限重试逻辑，禁止残留 RUNNING 或记录任务参数。
+            return CompletableFuture.completedFuture(JobExecuteResult.failed(
+                    ApiResultEnum.NETWORK_BUSY.getCode(), "job executor rejected submission"));
+        }
     }
 
     /**
@@ -330,14 +336,18 @@ public class JobDispatchService {
             return;
         }
         if (result != null && result.isSuccess()) {
-            jobRunLogService.finishAsSuccess(runLog.getId(), durationMs, result.getMessage());
+            if (!jobRunLogService.finishAsSuccess(runLog.getId(), durationMs, result.getMessage())) {
+                return;
+            }
             finishTaskRun(task.getId(), runLog, JobRunStatusEnum.SUCCESS);
             logJobEnd(context, durationMs, JobRunStatusEnum.SUCCESS.name(), null);
             return;
         }
         String failureMessage = result == null ? "job execute result is null"
                 : (result.getErrorMessage() == null || result.getErrorMessage().isBlank() ? result.getMessage() : result.getErrorMessage());
-        jobRunLogService.finishAsFailed(runLog.getId(), durationMs, failureMessage);
+        if (!jobRunLogService.finishAsFailed(runLog.getId(), durationMs, failureMessage)) {
+            return;
+        }
         if (context.getRetryIndex() < task.getRetryCount()) {
             if (scheduleRetry(task, context, context.getRetryIndex() + 1)) {
                 logJobEnd(context, durationMs, JobRunStatusEnum.FAILED.name(), failureMessage);
@@ -352,9 +362,8 @@ public class JobDispatchService {
      * 释放当前节点持有的任务锁；锁已转移时保留新持有者并记录可观测告警。
      */
     private void finishTaskRun(Long taskId, SysJobRunLogDO runLog, JobRunStatusEnum status) {
-        boolean done = runLog.getLeaseEpoch() == null
-                ? jobTaskService.finishTaskRun(taskId, status, jobNodeContext.nodeId())
-                : jobTaskService.finishFencedRun(taskId, runLog.getExecutorNode(), runLog.getLeaseEpoch(), status);
+        boolean done = runLog.getLeaseEpoch() != null
+                && jobTaskService.finishFencedRun(taskId, runLog.getExecutorNode(), runLog.getLeaseEpoch(), status);
         if (!done) {
             log.warn("任务锁释放被跳过, event: JOB_TASK_LOCK_RELEASE_SKIPPED, jobId: {}, runId: {}, status: {}, nodeId: {}",
                     taskId, runLog.getRunId(), status.name(), jobNodeContext.nodeId());
@@ -363,11 +372,8 @@ public class JobDispatchService {
 
     private boolean renewLease(SysJobTaskDO task, LocalDateTime now) {
         LocalDateTime lockUntil = calculateLockUntil(task, now);
-        if (PaymentCapabilityJobCodes.usesFencedLease(task.getHandlerCode())) {
-            return jobTaskService.renewFencedLock(task.getId(), jobNodeContext.nodeId(), task.getLeaseEpoch(), lockUntil);
-        }
-        jobTaskService.extendLock(task.getId(), jobNodeContext.nodeId(), lockUntil);
-        return true;
+        return task.getLeaseEpoch() != null
+                && jobTaskService.renewFencedLock(task.getId(), jobNodeContext.nodeId(), task.getLeaseEpoch(), lockUntil);
     }
 
     /**

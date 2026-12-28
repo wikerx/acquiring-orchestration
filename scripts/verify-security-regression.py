@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MATRIX = ROOT / "scripts/security-regression.tsv"
 MODULES = ":service-admin,:service-merchant,:service-job,:service-openapi,:service-data"
 REQUIRED = set("""
-    U01 U02 U03 U09 U12 U13 U15 U16 U20 U32 U33 U36 U38 U43 U44 U45 U46 U52
+    U01 U02 U03 U04 U09 U12 U13 U15 U16 U20 U32 U33 U36 U37 U38 U40 U41 U43 U44 U45 U46 U48 U49 U50 U51 U52
     BK-01 BK-02 BK-03 FE-02 LOGIN-MFA OP-MFA
 """.split())
 

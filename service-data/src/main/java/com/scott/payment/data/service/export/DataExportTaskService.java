@@ -39,6 +39,7 @@ import java.util.Set;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * 异步导出任务领域服务，负责提交幂等、租约领取、状态迁移、文件清理和下载审计。
@@ -472,24 +473,32 @@ public class DataExportTaskService {
             if (!executionSlots.tryAcquire()) {
                 break;
             }
-            String leaseOwner = request.getRequestId().trim() + ":" + candidate.getTaskNo();
-            LocalDateTime leaseUntil = request.getDispatchTime().plus(properties.getProcessingLease());
-            if (taskMapper.claim(candidate.getId(), candidate.getVersion(), leaseOwner,
-                    leaseUntil, request.getDispatchTime()) != 1) {
-                executionSlots.release();
-                continue;
+            // 提交成功后由工作线程归还名额，领取、重读或延后失败时由调度线程归还。
+            AtomicBoolean released = new AtomicBoolean();
+            boolean handedOff = false;
+            try {
+                String leaseOwner = request.getRequestId().trim() + ":" + candidate.getTaskNo();
+                LocalDateTime leaseUntil = request.getDispatchTime().plus(properties.getProcessingLease());
+                if (taskMapper.claim(candidate.getId(), candidate.getVersion(), leaseOwner,
+                        leaseUntil, request.getDispatchTime()) != 1) {
+                    continue;
+                }
+                claimed++;
+                DataExportTaskDO task = taskMapper.selectById(candidate.getId());
+                long processingVersion = task == null ? candidate.getVersion() + 1 : task.getVersion();
+                ClaimedTask claimedTask = new ClaimedTask(task, leaseOwner, processingVersion);
+                if (task == null || !submitClaimedTask(claimedTask, storage, released)) {
+                    deferClaimedTask(candidate.getId(), processingVersion, leaseOwner, LocalDateTime.now());
+                    deferred++;
+                    continue;
+                }
+                submitted++;
+                handedOff = true;
+            } finally {
+                if (!handedOff) {
+                    releaseExecutionSlot(released);
+                }
             }
-            claimed++;
-            DataExportTaskDO task = taskMapper.selectById(candidate.getId());
-            long processingVersion = task == null ? candidate.getVersion() + 1 : task.getVersion();
-            ClaimedTask claimedTask = new ClaimedTask(task, leaseOwner, processingVersion);
-            if (task == null || !submitClaimedTask(claimedTask, storage)) {
-                deferClaimedTask(candidate.getId(), processingVersion, leaseOwner, LocalDateTime.now());
-                executionSlots.release();
-                deferred++;
-                continue;
-            }
-            submitted++;
         }
         int expired = cleanupExpired(request.getDispatchTime(), Math.max(batchSize * 2, 10), storage);
         DispatchResult result = new DispatchResult();
@@ -508,15 +517,25 @@ public class DataExportTaskService {
     }
 
     /**
+     * 兼容执行器在提交线程中同步运行后抛错，两侧清理只能归还同一名额一次。
+     */
+    private void releaseExecutionSlot(AtomicBoolean released) {
+        if (released.compareAndSet(false, true)) {
+            executionSlots.release();
+        }
+    }
+
+    /**
      * 将已领取任务提交至专用线程池；提交成功后由执行线程归还并发槽位。
      */
-    private boolean submitClaimedTask(ClaimedTask claimedTask, ExportObjectStorageService storage) {
+    private boolean submitClaimedTask(ClaimedTask claimedTask, ExportObjectStorageService storage,
+                                      AtomicBoolean released) {
         try {
             taskExecutor.execute(() -> {
                 try {
                     executeClaimedTask(claimedTask, storage);
                 } finally {
-                    executionSlots.release();
+                    releaseExecutionSlot(released);
                 }
             });
             return true;

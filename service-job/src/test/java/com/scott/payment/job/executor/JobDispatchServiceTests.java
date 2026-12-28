@@ -10,6 +10,8 @@ import com.scott.payment.component.job.executor.JobHandler;
 import com.scott.payment.component.job.executor.JobHandlerDescriptor;
 import com.scott.payment.component.job.model.JobExecuteResult;
 import com.scott.payment.job.api.internal.dto.JobManualTriggerRequest;
+import com.scott.payment.job.config.JobSchedulerProperties;
+import com.scott.payment.job.scheduler.JobTriggerScanner;
 import com.scott.payment.job.entity.SysJobRunLogDO;
 import com.scott.payment.job.entity.SysJobTaskDO;
 import com.scott.payment.job.service.JobRunLogService;
@@ -23,6 +25,7 @@ import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
 
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
@@ -30,7 +33,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
@@ -126,7 +132,7 @@ class JobDispatchServiceTests {
         release.countDown();
         verify(fixture.jobRunLogService(), timeout(2_000)).finishAsSuccess(eq(99L), any(Long.class), eq("done"));
         verify(fixture.jobTaskService(), timeout(2_000))
-                .finishTaskRun(eq(14L), any(), eq("job-node"));
+                .finishFencedRun(eq(14L), eq("job-node"), eq(3L), any());
     }
 
     @Test
@@ -143,7 +149,7 @@ class JobDispatchServiceTests {
         verify(fixture.jobRunLogService(), timeout(2_000))
                 .finishAsFailed(eq(99L), any(Long.class), eq("failed"));
         verify(fixture.jobTaskService(), timeout(2_000))
-                .finishTaskRun(eq(14L), eq(JobRunStatusEnum.FAILED), eq("job-node"));
+                .finishFencedRun(eq(14L), eq("job-node"), eq(3L), eq(JobRunStatusEnum.FAILED));
     }
 
     /**
@@ -166,7 +172,7 @@ class JobDispatchServiceTests {
         try {
             fixture.service().triggerManual(14L, new JobManualTriggerRequest());
             verify(fixture.jobTaskService(), timeout(2_000))
-                    .finishTaskRun(eq(14L), eq(JobRunStatusEnum.FAILED), eq("job-node"));
+                    .finishFencedRun(eq(14L), eq("job-node"), eq(3L), eq(JobRunStatusEnum.FAILED));
 
             ILoggingEvent failureEvent = appender.list.stream()
                     .filter(event -> event.getFormattedMessage().contains("JOB_RETRY_SCHEDULE_FAILED"))
@@ -181,6 +187,99 @@ class JobDispatchServiceTests {
         }
     }
 
+    /**
+     * 已失去代次的节点不能写入下一次调度时间，也不得创建新的运行记录。
+     */
+    @Test
+    void lostLeaseStopsBeforeDispatch() {
+        Fixture fixture = fixture(successfulHandler());
+        when(fixture.jobTaskService().renewFencedLock(eq(14L), eq("job-node"), eq(3L), any())).thenReturn(false);
+        assertThatThrownBy(() -> fixture.service().triggerScheduled(fixture.task()))
+                .isInstanceOf(ServiceException.class);
+        verifyNoInteractions(fixture.jobRunLogService());
+    }
+
+    /**
+     * 调度和手工提交被拒时均结束当前运行，只有对应的锁所有者能执行清理。
+     */
+    @Test
+    void rejectionClosesScheduledAndManualRuns() {
+        Fixture fixture = fixture(successfulHandler());
+        taskExecutor.shutdown();
+        when(fixture.jobTaskService().tryAcquireLock(eq(fixture.task()), eq("job-node"), any())).thenReturn(true);
+        fixture.service().triggerScheduled(fixture.task());
+        fixture.service().triggerManual(14L, new JobManualTriggerRequest());
+        verify(fixture.jobRunLogService(), times(2))
+                .finishAsFailed(eq(99L), any(Long.class), eq("job executor rejected submission"));
+        verify(fixture.jobTaskService(), times(2))
+                .finishFencedRun(14L, "job-node", 3L, JobRunStatusEnum.FAILED);
+    }
+
+    /**
+     * 取消可能同步唤醒回调，回调必须观察到已提交的超时终态。
+     */
+    @Test
+    void timeoutMustWinBeforeCancellation() {
+        Fixture fixture = fixture(successfulHandler());
+        CompletableFuture<Void> running = new CompletableFuture<>();
+        fixture.futures().register("run-99", running);
+        fixture.service().markTimeout(fixture.runLog());
+        assertThat(running).isNotDone();
+        when(fixture.jobRunLogService().finishAsTimeout(fixture.runLog())).thenReturn(true);
+        fixture.service().markTimeout(fixture.runLog());
+        assertThat(running).isCancelled();
+        verify(fixture.jobTaskService()).finishFencedRun(14L, "job-node", 3L, JobRunStatusEnum.TIMEOUT);
+    }
+
+    /**
+     * 迟到失败未取得运行终态时，不可为旧运行安排下一轮重试或释放任务。
+     */
+    @Test
+    void lateFailureCannotRetryOrRelease() {
+        Fixture fixture = fixture(failingHandler());
+        fixture.task().setRetryCount(1);
+        when(fixture.jobRunLogService().finishAsFailed(eq(99L), any(Long.class), any())).thenReturn(false);
+        fixture.service().triggerScheduled(fixture.task());
+        verify(fixture.jobTaskService(), times(2))
+                .renewFencedLock(eq(14L), eq("job-node"), eq(3L), any());
+        verify(fixture.jobTaskService(), never()).finishFencedRun(any(), any(), any(), any());
+    }
+
+    /**
+     * 单条分派失败不得阻断同轮后续任务，也不能按节点名强制清除不确定的执行权。
+     */
+    @Test
+    void scannerIsolatesDispatchFailure() {
+        var scheduler = new JobSchedulerProperties();
+        var service = mock(JobTaskService.class);
+        var dispatcher = mock(JobDispatchService.class);
+        var node = mock(JobNodeContext.class);
+        when(node.nodeId()).thenReturn("job-node");
+        var first = task();
+        var second = task();
+        second.setId(15L);
+        when(service.selectDueTasks(any(), eq(scheduler.getScanBatchSize()))).thenReturn(List.of(first, second));
+        when(service.tryAcquireLock(any(), eq("job-node"), any())).thenReturn(true);
+        doThrow(new IllegalStateException("synthetic")).when(dispatcher).triggerScheduled(first);
+        new JobTriggerScanner(scheduler, service, dispatcher, node).scanDueTasks();
+        verify(dispatcher).triggerScheduled(second);
+        verify(service, never()).finishTaskRun(any(), any(), any());
+    }
+
+    /**
+     * 已成功提交但排队后失去租约时，工作线程不再进入业务处理器。
+     */
+    @Test
+    void queuedWorkerChecksOwnershipBeforeHandling() {
+        var handler = spy(successfulHandler());
+        Fixture fixture = fixture(handler);
+        when(fixture.jobTaskService().renewFencedLock(eq(14L), eq("job-node"), eq(3L), any()))
+                .thenReturn(true, false);
+        fixture.service().triggerScheduled(fixture.task());
+        verify(handler, never()).execute(any());
+        verify(fixture.jobRunLogService()).finishAsFailed(eq(99L), any(Long.class), eq("job execution lease was lost"));
+    }
+
     private Fixture fixture(JobHandler handler) {
         JobTaskService taskService = mock(JobTaskService.class);
         JobRunLogService runLogService = mock(JobRunLogService.class);
@@ -192,6 +291,16 @@ class JobDispatchServiceTests {
         when(taskService.getRequiredTask(14L)).thenReturn(task);
         SysJobRunLogDO runLog = new SysJobRunLogDO();
         runLog.setId(99L);
+        runLog.setJobId(14L);
+        runLog.setRunId("run-99");
+        runLog.setLeaseEpoch(3L);
+        runLog.setExecutorNode("job-node");
+        task.setLeaseEpoch(3L);
+        when(taskService.renewFencedLock(eq(14L), eq("job-node"), eq(3L), any())).thenReturn(true);
+        when(taskService.markFencedScheduled(eq(14L), eq("job-node"), eq(3L), any(), any(), any())).thenReturn(true);
+        when(runLogService.finishAsSuccess(eq(99L), any(Long.class), any())).thenReturn(true);
+        when(runLogService.finishAsFailed(eq(99L), any(Long.class), any())).thenReturn(true);
+        JobFutureRegistry futures = new JobFutureRegistry();
         when(runLogService.createWaitingLog(eq(task), any(), any())).thenReturn(runLog);
 
         taskExecutor = new ThreadPoolTaskExecutor();
@@ -208,12 +317,12 @@ class JobDispatchServiceTests {
                 runLogService,
                 timingService,
                 new JobHandlerRegistry(List.of(handler)),
-                new JobFutureRegistry(),
+                futures,
                 taskExecutor,
                 delayScheduler,
                 nodeContext
         );
-        return new Fixture(service, taskService, runLogService, handler, task);
+        return new Fixture(service, taskService, runLogService, handler, task, runLog, futures);
     }
 
     private JobHandler successfulHandler() {
@@ -265,6 +374,6 @@ class JobDispatchServiceTests {
                            JobTaskService jobTaskService,
                            JobRunLogService jobRunLogService,
                            JobHandler handler,
-                           SysJobTaskDO task) {
+                           SysJobTaskDO task, SysJobRunLogDO runLog, JobFutureRegistry futures) {
     }
 }

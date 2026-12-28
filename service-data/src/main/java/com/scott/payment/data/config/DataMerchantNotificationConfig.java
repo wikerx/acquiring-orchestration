@@ -5,6 +5,7 @@ import com.scott.payment.component.security.jwt.MerchantCallbackJwtSigner;
 import com.scott.payment.component.web.internal.InternalHttpTimeoutPolicy;
 import com.scott.payment.component.web.trace.TraceIdRestTemplateCustomizer;
 import com.scott.payment.data.service.impl.MerchantCallbackDnsResolver;
+import com.scott.payment.data.service.impl.MerchantCallbackResponseLimit;
 import com.scott.payment.data.service.impl.MerchantCallbackTargetValidator;
 import org.apache.hc.client5.http.config.ConnectionConfig;
 import org.apache.hc.client5.http.config.RequestConfig;
@@ -95,6 +96,7 @@ public class DataMerchantNotificationConfig {
         return HttpClients.custom()
                 .setConnectionManager(connectionManager)
                 .setDefaultRequestConfig(requestConfig)
+                .addExecInterceptorFirst("merchant-response-limit", new MerchantCallbackResponseLimit())
                 .disableAutomaticRetries()
                 .disableRedirectHandling()
                 .disableCookieManagement()

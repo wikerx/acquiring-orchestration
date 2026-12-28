@@ -1,5 +1,6 @@
 package com.scott.payment.job.handler.transaction;
 
+import com.scott.payment.job.support.JobParameterMasker;
 import com.scott.payment.component.core.enums.ApiResultEnum;
 import com.scott.payment.component.core.exception.ServiceException;
 import com.scott.payment.component.core.trace.TraceContext;
@@ -109,7 +110,7 @@ public class ChannelTransactionMatchJob implements JobHandler {
                 context == null ? null : context.getRunId(),
                 context == null ? null : context.getShardIndex(),
                 context == null ? null : context.getShardTotal(),
-                context == null ? null : context.getParamsJson(),
+                context == null ? null : JobParameterMasker.mask(context.getParamsJson()),
                 transactionDateTimes,
                 request.getChannelCode(),
                 limit);

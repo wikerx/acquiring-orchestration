@@ -259,15 +259,13 @@ public class JobTaskServiceImpl implements JobTaskService {
     @DS(DataSourceName.MASTER)
     public boolean tryAcquireLock(SysJobTaskDO task, String nodeId, LocalDateTime currentTime) {
         LocalDateTime lockUntil = currentTime.plusSeconds(Math.max(task.getTimeoutSeconds(), 30));
-        if (PaymentCapabilityJobCodes.usesFencedLease(task.getHandlerCode())) {
-            if (task.getLeaseEpoch() == null
-                    || sysJobTaskMapper.acquireFencedLock(task.getId(), nodeId, lockUntil, task.getVersion()) != 1) {
-                return false;
-            }
-            task.setLeaseEpoch(Math.incrementExact(task.getLeaseEpoch()));
-            return true;
+        // 所有任务共享同一个租约代次，节点名复用时旧线程也不能续租或释放新一轮锁。
+        if (task.getLeaseEpoch() == null
+                || sysJobTaskMapper.acquireFencedLock(task.getId(), nodeId, lockUntil, task.getVersion()) != 1) {
+            return false;
         }
-        return sysJobTaskMapper.acquireLock(task.getId(), nodeId, lockUntil, task.getVersion()) > 0;
+        task.setLeaseEpoch(Math.incrementExact(task.getLeaseEpoch()));
+        return true;
     }
 
     /**

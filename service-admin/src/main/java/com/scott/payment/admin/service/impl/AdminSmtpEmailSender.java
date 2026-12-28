@@ -69,8 +69,8 @@ public class AdminSmtpEmailSender {
         JavaMailSenderImpl sender = new JavaMailSenderImpl();
         sender.setHost(account.getSmtpHost());
         sender.setPort(account.getSmtpPort());
-        sender.setUsername(account.getSmtpUsername());
         if (Integer.valueOf(1).equals(account.getSmtpAuthRequired())) {
+            sender.setUsername(account.getSmtpUsername());
             sender.setPassword(payloadCrypto.decrypt(account.getSmtpPasswordCipher()));
         }
         Properties properties = sender.getJavaMailProperties();

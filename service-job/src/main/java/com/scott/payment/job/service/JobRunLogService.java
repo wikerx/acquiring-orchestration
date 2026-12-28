@@ -39,8 +39,9 @@ public interface JobRunLogService {
      * @param logId         日志主键
      * @param durationMs    执行耗时
      * @param resultMessage 结果摘要
+     * @return 仅本次抢先写入终态时为真，竞争失败方不得重试或释放租约
      */
-    void finishAsSuccess(Long logId, long durationMs, String resultMessage);
+    boolean finishAsSuccess(Long logId, long durationMs, String resultMessage);
 
     /**
      * 标记失败。
@@ -48,8 +49,9 @@ public interface JobRunLogService {
      * @param logId        日志主键
      * @param durationMs   执行耗时
      * @param errorMessage 错误摘要
+     * @return 仅本次抢先写入终态时为真，竞争失败方不得重试或释放租约
      */
-    void finishAsFailed(Long logId, long durationMs, String errorMessage);
+    boolean finishAsFailed(Long logId, long durationMs, String errorMessage);
 
     /**
      * 标记超时。

@@ -100,6 +100,15 @@ public class MerchantCallbackHttpExecutor {
                     new HttpEntity<>(request.encryptedBody(), request.headers()),
                     String.class);
             return fromResponse(response, request);
+        } catch (MerchantCallbackResponseLimit.OversizedResponse exception) {
+            int status = exception.status();
+            String audit = "length>" + MerchantCallbackResponseLimit.MAX_BYTES;
+            if (status / 100 != 2) {
+                return httpFailure(status, audit, request);
+            }
+            return MerchantCallbackAttemptResult.failed(
+                    MerchantCallbackFailureCode.ACKNOWLEDGEMENT_INVALID, status, audit,
+                    "merchant callback response exceeds byte limit", eventId(request), auditBody(request));
         } catch (HttpStatusCodeException exception) {
             return fromHttpException(exception, request);
         } catch (RestClientException exception) {

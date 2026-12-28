@@ -213,7 +213,7 @@ public class MerchantTemplateEmailServiceImpl implements MerchantTemplateEmailSe
         record.setContentSnapshot(maskSensitiveContent(template.getContentTemplate(), variables,
                 sensitiveVariableNames, htmlContent));
         record.setVariablesSnapshot(toJson(maskVariables(variables, sensitiveVariableNames)));
-        record.setDeliveryContentCipher(payloadCrypto.encrypt(content));
+        record.setDeliveryContentCipher(account.deliveryBinding().seal(payloadCrypto, content));
         record.setContentType(contentType);
         if (suppressDelivery) {
             record.setToEmails(toJson(List.of()));
@@ -364,6 +364,7 @@ public class MerchantTemplateEmailServiceImpl implements MerchantTemplateEmailSe
         return Wrappers.<MerchantEmailAccountDO>lambdaQuery()
                 .eq(MerchantEmailAccountDO::getDeleted, NOT_DELETED)
                 .eq(MerchantEmailAccountDO::getStatus, ENABLED)
+                .eq(MerchantEmailAccountDO::getVerifyStatus, 1)
                 .eq(MerchantEmailAccountDO::getDefaultFlag, YES)
                 .eq(MerchantEmailAccountDO::getAppCode, trimUpper(appCode))
                 .eq(MerchantEmailAccountDO::getScopeType, scopeType)

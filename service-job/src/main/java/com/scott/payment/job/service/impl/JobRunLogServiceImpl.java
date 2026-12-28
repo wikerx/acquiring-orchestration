@@ -13,7 +13,6 @@ import com.scott.payment.component.job.executor.JobExecuteContext;
 import com.scott.payment.job.api.internal.dto.JobRunLogQueryRequest;
 import com.scott.payment.job.entity.SysJobRunLogDO;
 import com.scott.payment.job.entity.SysJobTaskDO;
-import com.scott.payment.job.support.PaymentCapabilityJobCodes;
 import com.scott.payment.job.mapper.SysJobRunLogMapper;
 import com.scott.payment.job.service.JobRunLogService;
 import org.springframework.stereotype.Service;
@@ -66,9 +65,7 @@ public class JobRunLogServiceImpl implements JobRunLogService {
         runLog.setSchedulerMode(context.getSchedulerMode().name());
         runLog.setExecuteMode(context.getExecuteMode().name());
         runLog.setExecutorNode(context.getExecutorNode());
-        if (PaymentCapabilityJobCodes.usesFencedLease(task.getHandlerCode())) {
-            runLog.setLeaseEpoch(task.getLeaseEpoch());
-        }
+        runLog.setLeaseEpoch(task.getLeaseEpoch());
         runLog.setRunStatus(JobRunStatusEnum.WAITING.name());
         runLog.setRetryIndex(context.getRetryIndex());
         runLog.setMaxRetryCount(context.getMaxRetryCount());
@@ -105,11 +102,12 @@ public class JobRunLogServiceImpl implements JobRunLogService {
      * @param logId         运行日志主键
      * @param durationMs    执行耗时，单位毫秒
      * @param resultMessage 非敏感结果摘要
+     * @return 仅本次抢先写入终态时为真，竞争失败方不得重试或释放租约
      */
     @Override
-    public void finishAsSuccess(Long logId, long durationMs, String resultMessage) {
-        sysJobRunLogMapper.finishIfRunning(logId, JobRunStatusEnum.SUCCESS.name(), resultMessage, null,
-                durationMs, LocalDateTime.now());
+    public boolean finishAsSuccess(Long logId, long durationMs, String resultMessage) {
+        return sysJobRunLogMapper.finishIfRunning(logId, JobRunStatusEnum.SUCCESS.name(), resultMessage, null,
+                durationMs, LocalDateTime.now()) == 1;
     }
 
     /**
@@ -118,11 +116,12 @@ public class JobRunLogServiceImpl implements JobRunLogService {
      * @param logId        运行日志主键
      * @param durationMs   执行耗时，单位毫秒
      * @param errorMessage 已截断且不含敏感参数的错误摘要
+     * @return 仅本次抢先写入终态时为真，竞争失败方不得重试或释放租约
      */
     @Override
-    public void finishAsFailed(Long logId, long durationMs, String errorMessage) {
-        sysJobRunLogMapper.finishIfRunning(logId, JobRunStatusEnum.FAILED.name(), null, errorMessage,
-                durationMs, LocalDateTime.now());
+    public boolean finishAsFailed(Long logId, long durationMs, String errorMessage) {
+        return sysJobRunLogMapper.finishIfRunning(logId, JobRunStatusEnum.FAILED.name(), null, errorMessage,
+                durationMs, LocalDateTime.now()) == 1;
     }
 
     /**

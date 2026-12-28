@@ -5,6 +5,7 @@ import com.scott.payment.job.entity.SysJobTaskDO;
 import com.scott.payment.job.executor.JobDispatchService;
 import com.scott.payment.job.service.JobTaskService;
 import com.scott.payment.job.support.JobNodeContext;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
@@ -14,6 +15,7 @@ import java.util.List;
 /**
  * 任务触发扫描器
  */
+@Slf4j
 @Component
 public class JobTriggerScanner {
 
@@ -63,11 +65,15 @@ public class JobTriggerScanner {
         LocalDateTime now = LocalDateTime.now();
         List<SysJobTaskDO> dueTasks = jobTaskService.selectDueTasks(now, jobSchedulerProperties.getScanBatchSize());
         for (SysJobTaskDO dueTask : dueTasks) {
-            boolean acquired = jobTaskService.tryAcquireLock(dueTask, jobNodeContext.nodeId(), now);
-            if (!acquired) {
-                continue;
+            try {
+                if (jobTaskService.tryAcquireLock(dueTask, jobNodeContext.nodeId(), LocalDateTime.now())) {
+                    jobDispatchService.triggerScheduled(dueTask);
+                }
+            } catch (RuntimeException failure) {
+                // 不确定是否已有工作线程接管时不能无条件解锁，后续任务独立尝试抢占。
+                log.error("任务扫描分派失败, event: JOB_SCAN_DISPATCH_FAILED, jobId: {}, exceptionType: {}",
+                        dueTask.getId(), failure.getClass().getSimpleName());
             }
-            jobDispatchService.triggerScheduled(dueTask);
         }
     }
 }

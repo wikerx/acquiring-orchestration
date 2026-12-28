@@ -108,6 +108,7 @@ import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.timeout;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -998,6 +999,32 @@ class DataExportTaskServiceTest {
                     eq(20L), eq(20L), any(), any(), any(), anyLong(), any(), any(), any());
             taskExecutor.shutdownNow();
         }
+    }
+
+    /**
+     * 连续模拟领取、重读和延后写入故障，恢复后仍可按完整并发额度扫描和领取任务。
+     */
+    @Test
+    void shouldRecoverAllSlotsAfterDispatchDatabaseFailures() {
+        Fixture fixture = fixture(command -> {
+            throw new RejectedExecutionException("busy");
+        });
+        DataExportTaskDO candidate = task("PENDING");
+        when(fixture.taskMapper.selectDispatchCandidates(any(), anyInt())).thenReturn(List.of(candidate));
+        when(fixture.taskMapper.claim(anyLong(), anyLong(), any(), any(), any()))
+                .thenThrow(new IllegalStateException("claim")).thenReturn(1);
+        when(fixture.taskMapper.selectById(candidate.getId()))
+                .thenThrow(new IllegalStateException("read")).thenReturn(null);
+        when(fixture.taskMapper.deferClaim(anyLong(), anyLong(), any(), any(), any()))
+                .thenThrow(new IllegalStateException("defer")).thenReturn(1);
+        DispatchRequest request = dispatchRequest();
+        request.setBatchSize(5);
+        for (String stage : List.of("claim", "read", "defer")) {
+            assertThatThrownBy(() -> fixture.service.dispatch(request))
+                    .isInstanceOf(IllegalStateException.class).hasMessage(stage);
+        }
+        assertThat(fixture.service.dispatch(request).getDeferredCount()).isOne();
+        verify(fixture.taskMapper, times(4)).selectDispatchCandidates(any(), eq(2));
     }
 
     /**

@@ -1,90 +1,48 @@
 package com.scott.payment.job.support;
 
 import com.alibaba.fastjson2.JSON;
-import com.alibaba.fastjson2.JSONArray;
 import com.alibaba.fastjson2.JSONObject;
 
-import java.util.Locale;
-import java.util.Set;
+import java.util.List;
 
 /**
- * 任务参数脱敏工具
+ * 为作业审计及扫描日志生成有限摘要。执行、重试仍使用上下文中原始的业务参数。
  */
 public final class JobParameterMasker {
 
-    private static final Set<String> SENSITIVE_KEYS = Set.of(
-            "password",
-            "secret",
-            "token",
-            "privateKey",
-            "apiSecret",
-            "signKey",
-            "jwt",
-            "cvv",
-            "cardNo"
-    );
+    private static final List<String> BATCH_FIELDS = List.of("limit", "batchSize", "pageSize");
 
     /**
-     * 敏感任务参数在日志摘要中的固定替代值。
-     */
-    private static final String MASKED_VALUE = "******";
-
-    /**
-     * 禁止实例化无状态任务参数脱敏类。
+     * 审计投影无状态，禁止实例化。
      */
     private JobParameterMasker() {
     }
 
     /**
-     * 脱敏 JSON 文本。
+     * 只投影已知的批量控制整数，未知字段名、嵌套对象、数组和自由文本均不进入日志。
+     * 非对象或不可解析的输入只记录长度，保证审计列仍是合法 JSON。
      *
-     * @param paramsJson 原始参数 JSON
-     * @return 脱敏后的 JSON；解析失败时返回原文
+     * @param paramsJson 调度或手工提交的参数
+     * @return 安全的 JSON 摘要，无参数时返回空值
      */
     public static String mask(String paramsJson) {
         if (paramsJson == null || paramsJson.isBlank()) {
-            return paramsJson;
+            return null;
         }
+        JSONObject summary = new JSONObject();
+        summary.put("length", paramsJson.length());
         try {
-            Object value = JSON.parse(paramsJson);
-            maskObject(value);
-            return JSON.toJSONString(value);
-        } catch (Exception exception) {
-            return paramsJson;
-        }
-    }
-
-    /**
-     * 递归脱敏对象树。
-     *
-     * @param value JSON 对象树
-     */
-    private static void maskObject(Object value) {
-        if (value instanceof JSONObject jsonObject) {
-            for (String key : jsonObject.keySet()) {
-                Object child = jsonObject.get(key);
-                if (isSensitiveKey(key)) {
-                    jsonObject.put(key, MASKED_VALUE);
-                } else {
-                    maskObject(child);
+            Object parsed = JSON.parse(paramsJson);
+            if (parsed instanceof JSONObject object) {
+                for (String field : BATCH_FIELDS) {
+                    if (object.get(field) instanceof Integer size && size > 0 && size <= 100_000) {
+                        summary.put(field, size);
+                    }
                 }
             }
+        } catch (RuntimeException ignored) {
+            // 解析异常消息可能包含原参数片段，仅保留已计算的长度。
         }
-        if (value instanceof JSONArray jsonArray) {
-            for (Object child : jsonArray) {
-                maskObject(child);
-            }
-        }
-    }
-
-    /**
-     * 判断当前字段是否敏感。
-     *
-     * @param key JSON 字段名
-     * @return true 表示需要脱敏
-     */
-    private static boolean isSensitiveKey(String key) {
-        String normalized = key == null ? "" : key.toLowerCase(Locale.ROOT);
-        return SENSITIVE_KEYS.stream().anyMatch(normalized::contains);
+        return summary.toJSONString();
     }
 }

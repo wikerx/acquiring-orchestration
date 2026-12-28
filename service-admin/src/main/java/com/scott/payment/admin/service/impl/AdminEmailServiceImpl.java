@@ -225,11 +225,34 @@ public class AdminEmailServiceImpl implements AdminEmailService {
     @Transactional(rollbackFor = Exception.class)
     public EmailAccountResponse updateAccount(Long id, EmailAccountSaveRequest request) {
         EmailAccountDO row = requireAccount(id);
-        fillAccount(row, request, false, LocalDateTime.now());
+        LocalDateTime previousUpdate = row.getUpdateTime();
+        String previousBinding = row.deliveryBinding().fingerprint();
+        LocalDateTime now = LocalDateTime.now().truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
+        fillAccount(row, request, false, previousUpdate != null && !now.isAfter(previousUpdate)
+                ? previousUpdate.plusNanos(1_000_000) : now);
+        boolean changed = !previousBinding.equals(row.deliveryBinding().fingerprint());
+        if (changed) {
+            row.setVerifyStatus(VERIFY_UNVERIFIED);
+            row.setLastTestTime(null);
+            row.setLastErrorMessage(null);
+        }
         if (row.getDefaultFlag() == YES) {
             clearDefaultAccount(row, id);
         }
-        accountMapper.updateById(row);
+        // MyBatis 默认忽略空值。显式清除旧验证信息、已停用的凭据和撤销的可选路由字段。
+        var update = Wrappers.<EmailAccountDO>lambdaUpdate()
+                .eq(EmailAccountDO::getId, id)
+                .eq(EmailAccountDO::getDeleted, NOT_DELETED)
+                .eq(EmailAccountDO::getUpdateTime, previousUpdate)
+                .set(changed, EmailAccountDO::getLastTestTime, null)
+                .set(changed, EmailAccountDO::getLastErrorMessage, null)
+                .set(row.getSmtpPasswordCipher() == null, EmailAccountDO::getSmtpPasswordCipher, null)
+                .set(row.getPasswordUpdatedTime() == null, EmailAccountDO::getPasswordUpdatedTime, null)
+                .set(row.getReplyToEmail() == null, EmailAccountDO::getReplyToEmail, null)
+                .set(row.getMerchantId() == null, EmailAccountDO::getMerchantId, null);
+        if (accountMapper.update(row, update) != 1) {
+            throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(), "发件配置已更新，请刷新后重试");
+        }
         return toAccountResponse(row);
     }
 
@@ -246,7 +269,12 @@ public class AdminEmailServiceImpl implements AdminEmailService {
         row.setStatus(normalizeStatus(status));
         row.setUpdateBy(currentOperatorName());
         row.setUpdateTime(LocalDateTime.now());
-        accountMapper.updateById(row);
+        accountMapper.update(null, Wrappers.<EmailAccountDO>lambdaUpdate()
+                .eq(EmailAccountDO::getId, id)
+                .eq(EmailAccountDO::getDeleted, NOT_DELETED)
+                .set(EmailAccountDO::getStatus, row.getStatus())
+                .set(EmailAccountDO::getUpdateBy, row.getUpdateBy())
+                .set(EmailAccountDO::getUpdateTime, row.getUpdateTime()));
         return toAccountResponse(row);
     }
 
@@ -264,7 +292,12 @@ public class AdminEmailServiceImpl implements AdminEmailService {
         row.setUpdateBy(currentOperatorName());
         row.setUpdateTime(LocalDateTime.now());
         clearDefaultAccount(row, id);
-        accountMapper.updateById(row);
+        accountMapper.update(null, Wrappers.<EmailAccountDO>lambdaUpdate()
+                .eq(EmailAccountDO::getId, id)
+                .eq(EmailAccountDO::getDeleted, NOT_DELETED)
+                .set(EmailAccountDO::getDefaultFlag, row.getDefaultFlag())
+                .set(EmailAccountDO::getUpdateBy, row.getUpdateBy())
+                .set(EmailAccountDO::getUpdateTime, row.getUpdateTime()));
         return toAccountResponse(row);
     }
 
@@ -280,7 +313,13 @@ public class AdminEmailServiceImpl implements AdminEmailService {
         row.setDefaultFlag(NO);
         row.setUpdateBy(currentOperatorName());
         row.setUpdateTime(LocalDateTime.now());
-        accountMapper.updateById(row);
+        accountMapper.update(null, Wrappers.<EmailAccountDO>lambdaUpdate()
+                .eq(EmailAccountDO::getId, id)
+                .eq(EmailAccountDO::getDeleted, NOT_DELETED)
+                .set(EmailAccountDO::getDeleted, row.getDeleted())
+                .set(EmailAccountDO::getDefaultFlag, NO)
+                .set(EmailAccountDO::getUpdateBy, row.getUpdateBy())
+                .set(EmailAccountDO::getUpdateTime, row.getUpdateTime()));
     }
 
     /**
@@ -323,8 +362,15 @@ public class AdminEmailServiceImpl implements AdminEmailService {
         recordMapper.insert(record);
         EmailSendResult result = doSend(record, account, record.getContentSnapshot(), true);
         LocalDateTime completedAt = LocalDateTime.now();
-        accountMapper.update(null, Wrappers.<EmailAccountDO>lambdaUpdate()
+        int verified = accountMapper.update(null, Wrappers.<EmailAccountDO>lambdaUpdate()
                 .eq(EmailAccountDO::getId, account.getId())
+                .eq(EmailAccountDO::getUpdateTime, account.getUpdateTime())
+                .eq(EmailAccountDO::getSmtpHost, account.getSmtpHost())
+                .eq(EmailAccountDO::getSmtpPort, account.getSmtpPort())
+                .eq(EmailAccountDO::getEncryptionType, account.getEncryptionType())
+                .eq(EmailAccountDO::getSmtpAuthRequired, account.getSmtpAuthRequired())
+                .eq(EmailAccountDO::getSmtpUsername, account.getSmtpUsername())
+                .apply("BINARY smtp_password_cipher <=> BINARY {0}", account.getSmtpPasswordCipher())
                 .eq(EmailAccountDO::getDeleted, NOT_DELETED)
                 .set(EmailAccountDO::getVerifyStatus,
                         result.getSendStatus() == SEND_SUCCESS ? VERIFY_SUCCESS : VERIFY_FAILED)
@@ -333,6 +379,9 @@ public class AdminEmailServiceImpl implements AdminEmailService {
                         result.getSendStatus() == SEND_SUCCESS ? null : result.getErrorMessage())
                 .set(EmailAccountDO::getUpdateBy, currentOperatorName())
                 .set(EmailAccountDO::getUpdateTime, completedAt));
+        if (verified != 1) {
+            throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(), "测试期间发件配置已更新，请刷新后重新验证");
+        }
         return result;
     }
 
@@ -620,7 +669,7 @@ public class AdminEmailServiceImpl implements AdminEmailService {
             record.setSubject(render(template.getSubjectTemplate(), variables));
             record.setContentSnapshot(maskSensitiveContent(template.getContentTemplate(), bodyVariables, parseStringList(template.getSensitiveVariableNames())));
             record.setVariablesSnapshot(JSON.toJSONString(maskVariables(variables, parseStringList(template.getSensitiveVariableNames()))));
-            record.setDeliveryContentCipher(encryptSecret(content));
+            record.setDeliveryContentCipher(account.deliveryBinding().seal(payloadCrypto, content));
             record.setContentType(defaultIfBlank(trimUpper(template.getContentType()), CONTENT_HTML));
             recordMapper.insert(record);
             deliveryService.enqueue(record);
@@ -663,9 +712,14 @@ public class AdminEmailServiceImpl implements AdminEmailService {
         if ("LOGIN_OTP".equals(source.getSceneCode()) || "PASSWORD_RESET".equals(source.getSceneCode())) {
             throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(), "验证码和找回密码邮件请通过原业务流程重新发送");
         }
-        requireAccount(source.getAccountId());
+        EmailAccountDO account = requireAccount(source.getAccountId());
         if (!StringUtils.hasText(source.getDeliveryContentCipher())) {
             throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(), "邮件记录缺少可投递正文，请通过原业务流程重新创建");
+        }
+        if ("SMTP_CONFIG_REVIEW".equals(source.getErrorCode())
+                || account.deliveryBinding().open(payloadCrypto, source.getDeliveryContentCipher()) == null) {
+            throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(),
+                    "原投递配置无法确认，请核对发件账户后通过原业务流程重新创建邮件");
         }
         EmailSendRecordDO record = copyRetryRecord(source);
         recordMapper.insert(record);
@@ -780,6 +834,7 @@ public class AdminEmailServiceImpl implements AdminEmailService {
      * 填充账户。
      */
     private void fillAccount(EmailAccountDO row, EmailAccountSaveRequest request, boolean create, LocalDateTime now) {
+        String original = row.deliveryBinding().fingerprint();
         row.setAccountName(trim(request.getAccountName()));
         row.setAppCode(trimUpper(request.getAppCode()));
         row.setScopeType(trimUpper(request.getScopeType()));
@@ -796,11 +851,18 @@ public class AdminEmailServiceImpl implements AdminEmailService {
         row.setEncryptionType(defaultIfBlank(trimUpper(request.getEncryptionType()), "SSL"));
         row.setSmtpAuthRequired(defaultIfNull(request.getSmtpAuthRequired(), YES));
         row.setSmtpUsername(trim(request.getSmtpUsername()));
-        if (StringUtils.hasText(request.getSmtpPassword())) {
+        validateAccountScope(row);
+        if (NO == row.getSmtpAuthRequired()) {
+            row.setSmtpPasswordCipher(null);
+            row.setPasswordUpdatedTime(null);
+        } else if (YES != row.getSmtpAuthRequired()) {
+            throw new ServiceException(ApiResultEnum.PARAM_INVALID);
+        } else if (StringUtils.hasText(request.getSmtpPassword())) {
             row.setSmtpPasswordCipher(encryptSecret(request.getSmtpPassword()));
             row.setPasswordUpdatedTime(now);
-        } else if (create) {
-            throw new ServiceException(ApiResultEnum.PARAM_MISSING.getCode(), "smtpPassword is required");
+        } else if (create || !original.equals(row.deliveryBinding().fingerprint())
+                || !StringUtils.hasText(row.getSmtpPasswordCipher())) {
+            throw new ServiceException(ApiResultEnum.PARAM_MISSING.getCode(), "发件配置变更后，请重新输入 SMTP 授权码或密码");
         }
         row.setConnectTimeoutMs(defaultIfNull(request.getConnectTimeoutMs(), 10000));
         row.setReadTimeoutMs(defaultIfNull(request.getReadTimeoutMs(), 30000));
@@ -813,7 +875,6 @@ public class AdminEmailServiceImpl implements AdminEmailService {
         row.setSortOrder(defaultIfNull(request.getSortOrder(), 0));
         row.setUpdateBy(currentOperatorName());
         row.setUpdateTime(now);
-        validateAccountScope(row);
     }
 
     /**

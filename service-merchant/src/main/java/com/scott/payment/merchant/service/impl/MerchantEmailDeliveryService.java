@@ -100,17 +100,19 @@ public class MerchantEmailDeliveryService {
         if (status.isTerminal() || status != EmailDeliveryStatus.PENDING) {
             return true;
         }
-        LocalDateTime start = LocalDateTime.now();
+        LocalDateTime start = LocalDateTime.now().truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
         if (recordMapper.claimForDelivery(record.getId(), record.getEmailNo(), record.getAppCode(), start) != 1) {
             return true;
         }
         try {
             MerchantEmailAccountDO account = accountMapper.selectById(record.getAccountId());
-            if (account == null) {
-                throw new IllegalStateException("email account not found");
+            String content = account == null ? null
+                    : account.deliveryBinding().open(payloadCrypto, record.getDeliveryContentCipher());
+            if (content == null) {
+                return recordMapper.closeForConfigurationReview(record.getId(), record.getEmailNo(),
+                        record.getAppCode(), start, LocalDateTime.now()) == 1;
             }
             properties.validateSmtpTimeoutBudget(account.getConnectTimeoutMs(), account.getReadTimeoutMs());
-            String content = payloadCrypto.decrypt(record.getDeliveryContentCipher());
             smtpEmailSender.send(account, record, content, "HTML".equalsIgnoreCase(record.getContentType()));
         } catch (Exception exception) {
             LocalDateTime end = LocalDateTime.now();

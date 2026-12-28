@@ -103,4 +103,24 @@ class MerchantEmailSendRecordMapperH2Tests {
                         """,
                 emailNo, status, retryCount, maxRetryCount, nextRetryTime, sendStartTime, sendStartTime);
     }
+    /**
+     * 只允许当前领取者关闭任务，关闭后原记录不能再次领取或被自动补偿。
+     */
+    @Test
+    void reviewRetainsRecordAndStopsAutomaticRetry() {
+        try (SqlSession session = sqlSessionFactory.openSession(true)) {
+            var mapper = session.getMapper(MerchantEmailSendRecordMapper.class);
+            LocalDateTime now = LocalDateTime.of(2026, 8, 2, 22, 40);
+            insert("EMAIL-1", 0, 0, 3, null, now);
+            assertThat(mapper.claimForDelivery(1L, "EMAIL-1", "MERCHANT", now)).isOne();
+            assertThat(mapper.closeForConfigurationReview(1L, "EMAIL-1", "MERCHANT", now.minusSeconds(1), now)).isZero();
+            assertThat(mapper.closeForConfigurationReview(1L, "EMAIL-1", "MERCHANT", now, now)).isOne();
+            var stored = mapper.selectByDeliveryKey(1L, "EMAIL-1", "MERCHANT");
+            assertThat(stored.getSendStatus()).isEqualTo(3);
+            assertThat(stored.getErrorCode()).isEqualTo("SMTP_CONFIG_REVIEW");
+            assertThat(stored.getDeliveryContentCipher()).isNotNull();
+            assertThat(mapper.claimForDelivery(1L, "EMAIL-1", "MERCHANT", now)).isZero();
+            assertThat(mapper.selectDueForRetry("MERCHANT", now.plusDays(1), 10)).isEmpty();
+        }
+    }
 }
