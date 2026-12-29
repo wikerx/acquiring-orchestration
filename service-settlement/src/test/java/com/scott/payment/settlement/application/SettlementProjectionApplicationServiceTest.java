@@ -2,11 +2,17 @@ package com.scott.payment.settlement.application;
 
 import com.scott.payment.component.mq.constant.MqTag;
 import com.scott.payment.component.mq.constant.MqTopic;
+import com.scott.payment.finance.settlement.model.SettlementRateModels.CurrencyPair;
+import com.scott.payment.finance.settlement.model.SettlementRateModels.LockedRate;
+import com.scott.payment.finance.settlement.model.SettlementRateModels.QuoteDirection;
+import com.scott.payment.settlement.dto.SettlementCurrency;
 import com.scott.payment.settlement.entity.SettlementEventOutboxDO;
 import com.scott.payment.settlement.entity.SettlementOperationIdentityDO;
 import com.scott.payment.settlement.entity.SettlementProjectionTaskDO;
 import com.scott.payment.settlement.exception.SettlementProjectionProcessingException;
 import com.scott.payment.settlement.mapper.SettlementProjectionMapper;
+import com.scott.payment.settlement.mapper.SettlementProjectionRateMapper;
+import com.scott.payment.settlement.service.SettlementRateResolutionService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -14,10 +20,14 @@ import org.mockito.ArgumentCaptor;
 import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -28,11 +38,17 @@ class SettlementProjectionApplicationServiceTest {
 
     private SettlementProjectionMapper mapper;
     private SettlementProjectionApplicationService service;
+    private SettlementProjectionRateMapper evidence;
+    private SettlementRateResolutionService rates;
+    private SettlementProjectionRateService references;
 
     @BeforeEach
     void setUp() {
         mapper = mock(SettlementProjectionMapper.class);
-        service = new SettlementProjectionApplicationService(mapper);
+        evidence = mock(SettlementProjectionRateMapper.class);
+        rates = mock(SettlementRateResolutionService.class);
+        references = new SettlementProjectionRateService(evidence, rates);
+        service = new SettlementProjectionApplicationService(mapper, references);
     }
 
     /**
@@ -245,6 +261,87 @@ class SettlementProjectionApplicationServiceTest {
         when(mapper.recordFailure(task.getTaskNo(), 0, 0L,
                 failure.getFailureCode(), now.plusMinutes(1), now)).thenReturn(1);
         assertThat(service.recordFailure(failure, now)).isTrue();
+    }
+
+    /** 纯费用证据齐备但没有当天报价时，保留独立失败原因且不写参考价。 */
+    @Test
+    void missingTodaysQuoteKeepsTaskRetryableWithoutProjection() {
+        LocalDateTime now = LocalDateTime.of(2026, 12, 29, 12, 0);
+        var task = task("SETTLE");
+        task.setSettlementAmount(new BigDecimal("-0.25"));
+        var operation = failedOperation();
+        when(mapper.selectNextDueForUpdate(now)).thenReturn(task);
+        when(mapper.markProcessing(task.getTaskNo(), 0L, now)).thenReturn(1);
+        when(mapper.selectOperationIdentity(task.getTransactionId(), task.getTransactionDateTime()))
+                .thenReturn(operation);
+        when(evidence.selectOnlyFixedFee(task)).thenReturn("F1");
+        when(evidence.countVerifiedFeeLines(task, "JPY", "F1")).thenReturn(2);
+
+        var failure = org.assertj.core.api.Assertions.catchThrowableOfType(
+                () -> service.processNext(now), SettlementProjectionProcessingException.class);
+        assertThat(failure.getFailureCode()).isEqualTo("SETTLEMENT_PROJECTION_NO_CURRENT_RATE");
+        verify(evidence).selectOnlyFixedFee(task);
+        verify(evidence).countVerifiedFeeLines(task, "JPY", "F1");
+        verifyNoMoreInteractions(evidence);
+    }
+
+    /** 成功交易、混合费用、证据不全或无原审计的冲正均不能重新估值。 */
+    @Test
+    void ordinaryOrIncompleteFactsNeverUseReferenceQuotes() {
+        var task = task("SETTLE");
+        task.setSettlementAmount(new BigDecimal("-0.25"));
+        var now = task.getTransactionDateTime();
+        assertThatThrownBy(() -> references.referenceRate(task, operation("NOT_SETTLED"), now))
+                .isInstanceOf(IllegalStateException.class);
+        var operation = failedOperation();
+        assertThatThrownBy(() -> references.referenceRate(task, operation, now))
+                .isInstanceOf(IllegalStateException.class);
+        when(evidence.selectOnlyFixedFee(task)).thenReturn("F1");
+        when(evidence.countVerifiedFeeLines(task, "JPY", "F1")).thenReturn(1);
+        assertThatThrownBy(() -> references.referenceRate(task, operation, now))
+                .isInstanceOf(IllegalStateException.class);
+        task.setProjectionAction("REVERSE");
+        assertThatThrownBy(() -> references.referenceRate(task, operation, now))
+                .isInstanceOf(IllegalStateException.class);
+        verifyNoInteractions(rates);
+    }
+
+    /** 审计保存失败须中止，成功后隔日冲正仍从原任务恢复同一十二位参考价。 */
+    @Test
+    void reversalReadsOriginalReferenceWithoutRepricing() {
+        var task = task("SETTLE");
+        task.setSettlementAmount(new BigDecimal("-0.25"));
+        var operation = failedOperation();
+        var now = task.getTransactionDateTime();
+        var rate = new LockedRate(new CurrencyPair("JPY", "USD"), new BigDecimal("0.006123456789"),
+                0, 2, "TEST", "42", QuoteDirection.DIRECT, now);
+        when(evidence.selectOnlyFixedFee(task)).thenReturn("F1");
+        when(evidence.countVerifiedFeeLines(task, "JPY", "F1")).thenReturn(2);
+        var jpy = new SettlementCurrency("JPY", 0);
+        var usd = new SettlementCurrency("USD", 2);
+        when(rates.resolveTodayReference(jpy, usd, now)).thenReturn(Optional.of(rate));
+        assertThatThrownBy(() -> references.referenceRate(task, operation, now))
+                .isInstanceOf(IllegalStateException.class);
+        var audit = ArgumentCaptor.forClass(String.class);
+        when(evidence.insertReferenceAudit(eq(task), eq(operation), audit.capture(), eq(now))).thenReturn(1);
+        assertThat(references.referenceRate(task, operation, now)).isEqualByComparingTo(rate.directRate());
+        var reversal = task("REVERSE");
+        reversal.setOriginalBatchNo(task.getSettlementBatchNo());
+        reversal.setSettlementAmount(task.getSettlementAmount());
+        when(evidence.selectOriginalTaskNo(reversal)).thenReturn(task.getTaskNo());
+        when(evidence.selectReferenceAudit(reversal, task.getTaskNo())).thenReturn(audit.getValue());
+        assertThat(references.referenceRate(reversal, operation, now.plusDays(2)))
+                .isEqualByComparingTo(rate.directRate());
+        verify(rates, org.mockito.Mockito.times(2)).resolveTodayReference(jpy, usd, now);
+        verifyNoMoreInteractions(rates);
+    }
+
+    private SettlementOperationIdentityDO failedOperation() {
+        var operation = operation("NOT_SETTLED");
+        operation.setTransactionStatus("FAILED");
+        operation.setTransactionCurrency("JPY");
+        operation.setCurrencyExponent(0);
+        return operation;
     }
 
     private SettlementProjectionTaskDO task(String action) {

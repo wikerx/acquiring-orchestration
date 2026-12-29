@@ -37,6 +37,12 @@ public class SettlementOperationIdentityDO {
      * 原交易 ISO 币种。
      */
     private String transactionCurrency;
+    /** 交易币种精度，用于校验和归一跨币种参考报价。 */
+    private Integer currencyExponent;
+    /** 动作原始 UTC 时间，异常审计与交易共用同一时间身份。 */
+    private LocalDateTime transactionUtcTime;
+    /** 动作发生时的业务时区。 */
+    private String transactionTimeZone;
     /**
      * 清分标签金额使用的 ISO 币种。
      */

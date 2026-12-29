@@ -21,6 +21,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 
 /**
@@ -73,6 +74,32 @@ public class DefaultSettlementRateResolutionService implements SettlementRateRes
             }
         });
         return RateMatrix.of(locked);
+    }
+
+    /**
+     * 先筛掉非当日报价，再按既有优先级挑选来源，避免昨日默认来源遮住今日可用报价。
+     *
+     * @param source 原交易币种和精度
+     * @param target 已入账的目标币种和精度
+     * @param now 结算业务时间
+     * @return 当日有效的归一化参考价
+     */
+    @Override
+    @DS(DataSourceName.TRANSACTION)
+    public Optional<LockedRate> resolveTodayReference(SettlementCurrency source,
+                                                       SettlementCurrency target,
+                                                       LocalDateTime now) {
+        CurrencyPair pair = new CurrencyPair(source.currency(), target.currency());
+        List<SettlementRateQuoteDO> today = quoteMapper.selectEffectiveQuotes(List.of(pair), now)
+                .stream()
+                .filter(row -> matches(row, pair) && row.getId() != null)
+                .filter(row -> row.getEffectiveTime().toLocalDate().equals(now.toLocalDate())
+                        && !row.getEffectiveTime().isAfter(now))
+                .toList();
+        if (today.isEmpty()) {
+            return Optional.empty();
+        }
+        return Optional.of(resolveCross(source.currency(), source.exponent(), target, today));
     }
 
     /**

@@ -99,7 +99,8 @@ public interface SettlementProjectionMapper {
             SELECT operation.transaction_id, operation.operation_id, operation.merchant_id,
                    operation.merchant_order_no, operation.transaction_type,
                    operation.transaction_status, operation.transaction_currency,
-                   operation.label_currency, operation.settlement_status,
+                   operation.label_currency, operation.settlement_status, operation.currency_exponent,
+                   operation.transaction_utc_time, operation.transaction_time_zone,
                    locator.root_transaction_date_time
             FROM transaction_operation operation
             JOIN transaction_locator locator

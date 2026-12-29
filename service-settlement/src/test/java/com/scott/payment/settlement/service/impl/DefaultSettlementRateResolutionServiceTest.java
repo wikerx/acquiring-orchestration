@@ -70,6 +70,29 @@ class DefaultSettlementRateResolutionServiceTest {
                 .hasMessageContaining("EUR/USD");
     }
 
+    /** 昨日默认来源和未来报价都不能遮住当日已生效的反向报价。 */
+    @Test
+    void referenceUsesOnlyEffectiveQuotesFromToday() {
+        LocalDateTime now = LocalDateTime.of(2026, 12, 29, 11, 0);
+        var old = quote(1L, "OLD", "HKD", "USD", "0.12");
+        old.setEffectiveTime(now.minusDays(1));
+        var future = quote(2L, "NEXT", "HKD", "USD", "0.13");
+        future.setEffectiveTime(now.plusSeconds(1));
+        var current = quote(3L, "TEST", "USD", "HKD", "8.00");
+        current.setDefaultSource(0);
+        current.setEffectiveTime(now.toLocalDate().atStartOfDay());
+        when(quoteMapper.selectEffectiveQuotes(anyList(), eq(now)))
+                .thenReturn(List.of(old, future)).thenReturn(List.of(old, future, current));
+
+        var hkd = new SettlementCurrency("HKD", 2);
+        var usd = new SettlementCurrency("USD", 2);
+        assertThat(service.resolveTodayReference(hkd, usd, now)).isEmpty();
+        var rate = service.resolveTodayReference(hkd, usd, now).orElseThrow();
+        assertThat(rate.directRate()).isEqualByComparingTo("0.125");
+        assertThat(rate.sourceQuoteDirection()).isEqualTo(QuoteDirection.INVERSE);
+        assertThat(rate.quoteId()).isEqualTo("3");
+    }
+
     private SettlementRateQuoteDO quote(Long id,
                                         String sourceCode,
                                         String baseCurrency,

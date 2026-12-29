@@ -42,9 +42,12 @@ public class SettlementProjectionApplicationService {
     private static final int MAX_BACKOFF_MINUTES = 60;
 
     private final SettlementProjectionMapper projectionMapper;
+    private final SettlementProjectionRateService projectionRates;
 
-    public SettlementProjectionApplicationService(SettlementProjectionMapper projectionMapper) {
+    public SettlementProjectionApplicationService(SettlementProjectionMapper projectionMapper,
+                                                   SettlementProjectionRateService projectionRates) {
         this.projectionMapper = projectionMapper;
+        this.projectionRates = projectionRates;
     }
 
     /**
@@ -86,7 +89,9 @@ public class SettlementProjectionApplicationService {
             return true;
         } catch (RuntimeException exception) {
             throw new SettlementProjectionProcessingException(
-                    task.getTaskNo(), rollbackVersion, rollbackRetryCount, FAILURE_CODE, exception);
+                    task.getTaskNo(), rollbackVersion, rollbackRetryCount,
+                    exception instanceof SettlementProjectionRateService.ReferenceRateUnavailable
+                            ? "SETTLEMENT_PROJECTION_NO_CURRENT_RATE" : FAILURE_CODE, exception);
         }
     }
 
@@ -188,7 +193,7 @@ public class SettlementProjectionApplicationService {
                 throw new IllegalStateException("settlement reversal operation status is invalid");
             }
             BigDecimal settlementRate = requireSettlementRate(
-                    task.getOriginalBatchNo(), operation.getTransactionCurrency(), task.getSettlementCurrency());
+                    task.getOriginalBatchNo(), task, operation, now);
             int financeUpdated = projectionMapper.markFinanceStateReversed(
                     task.getTransactionId(), task.getTransactionDateTime(), task.getClearingRevision(),
                     task.getSettlementCurrency(), task.getSettlementAmount(), settlementRate,
@@ -226,7 +231,7 @@ public class SettlementProjectionApplicationService {
             return;
         }
         BigDecimal settlementRate = requireSettlementRate(
-                task.getSettlementBatchNo(), operation.getTransactionCurrency(), task.getSettlementCurrency());
+                task.getSettlementBatchNo(), task, operation, now);
         int financeUpdated = projectionMapper.markFinanceStateSettled(
                 task.getTransactionId(), task.getTransactionDateTime(), task.getClearingRevision(),
                 task.getSettlementCurrency(), settlementRate, task.getSettlementAmount(), task.getSettlementDate(),
@@ -263,13 +268,15 @@ public class SettlementProjectionApplicationService {
     }
 
     /**
-     * 读取批次冻结的交易币种到结算币种直接汇率，缺失或非正值时阻断投影。
+     * 优先使用原批锁汇。仅缺行时核验纯费用投影，已有的无效汇率不能被替换。
      */
-    private BigDecimal requireSettlementRate(String batchNo,
-                                             String sourceCurrency,
-                                             String targetCurrency) {
+    private BigDecimal requireSettlementRate(String batchNo, SettlementProjectionTaskDO task,
+                                             SettlementOperationIdentityDO operation, LocalDateTime now) {
         BigDecimal settlementRate = projectionMapper.selectDirectSettlementRate(
-                batchNo, sourceCurrency, targetCurrency);
+                batchNo, operation.getTransactionCurrency(), task.getSettlementCurrency());
+        if (settlementRate == null) {
+            settlementRate = projectionRates.referenceRate(task, operation, now);
+        }
         if (settlementRate == null || settlementRate.signum() <= 0 || settlementRate.scale() > 12) {
             throw new IllegalStateException("settlement projection direct rate is missing or invalid");
         }
