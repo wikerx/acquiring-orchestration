@@ -1120,14 +1120,17 @@ public class DefaultTransactionRecordService implements TransactionRecordService
     /**
      * 按渠道订单号和渠道交易 ID 定位动作单。
      *
+     * @param channelCode          渠道编码
      * @param channelOrderNo       渠道订单号
      * @param channelTransactionId 渠道交易 ID
      * @return 动作单
      */
     @Override
     @DS(DataSourceName.TRANSACTION)
-    public TransactionOperationDO findOperationByChannelTransaction(String channelOrderNo, String channelTransactionId) {
-        if (!StringUtils.hasText(channelOrderNo) || !StringUtils.hasText(channelTransactionId)) {
+    public TransactionOperationDO findOperationByChannelTransaction(
+            String channelCode, String channelOrderNo, String channelTransactionId) {
+        if (!StringUtils.hasText(channelCode) || !StringUtils.hasText(channelOrderNo)
+                || !StringUtils.hasText(channelTransactionId)) {
             throw new ServiceException(ApiResultEnum.PARAM_MISSING.getCode(), "channel_order_no and channel_transaction_id are required");
         }
         try (TransactionPrimaryRouteScope ignored = TransactionPrimaryRouteScope.open()) {
@@ -1135,9 +1138,16 @@ public class DefaultTransactionRecordService implements TransactionRecordService
             if (sourceTransactionDateTime == null) {
                 throw new ServiceException(ApiResultEnum.ORDER_NOT_FOUND);
             }
-            return transactionOperationMapper.selectByChannelTransaction(
-                    channelOrderNo, channelTransactionId, sourceTransactionDateTime, exclusiveEnd(LocalDateTime.now()));
+            return uniqueChannelOperation(channelCode, channelOrderNo, channelTransactionId, sourceTransactionDateTime);
         }
+    }
+
+    /** 只接受唯一匹配的渠道动作，禁止用时间排序消解重复渠道身份。 */
+    private TransactionOperationDO uniqueChannelOperation(String channelCode, String orderNo, String actionId,
+                                                           LocalDateTime start) {
+        List<TransactionOperationDO> matches = transactionOperationMapper.selectByChannelTransaction(
+                channelCode, orderNo, actionId, start, exclusiveEnd(LocalDateTime.now()));
+        return matches != null && matches.size() == 1 ? matches.get(0) : null;
     }
 
     /**
@@ -1351,13 +1361,12 @@ public class DefaultTransactionRecordService implements TransactionRecordService
     @DS(DataSourceName.TRANSACTION)
     public TransactionOperationDO findOperationByTrustedMpgsCallback(String channelOrderNo, String channelTransactionId) {
         if (!GlobalIdValidator.isValid(channelOrderNo) || !StringUtils.hasText(channelTransactionId)) {
-            return findOperationByChannelTransaction(channelOrderNo, channelTransactionId);
+            return findOperationByChannelTransaction("MPGS", channelOrderNo, channelTransactionId);
         }
         try (TransactionPrimaryRouteScope ignored = TransactionPrimaryRouteScope.open()) {
             LocalDateTime ordinaryTime = resolveSourceTransactionDateTime(channelOrderNo);
             if (ordinaryTime != null) {
-                return transactionOperationMapper.selectByChannelTransaction(
-                        channelOrderNo, channelTransactionId, ordinaryTime, exclusiveEnd(LocalDateTime.now()));
+                return uniqueChannelOperation("MPGS", channelOrderNo, channelTransactionId, ordinaryTime);
             }
             TransactionLocatorDO origin = resolveAttachedCheckoutOrigin(channelOrderNo);
             List<TransactionOperationDO> actions = transactionOperationMapper.selectByChannelTransactionInLifecycle(
@@ -2612,7 +2621,7 @@ public class DefaultTransactionRecordService implements TransactionRecordService
             operationDO.setChannelId(routeResultDTO.getChannelId());
             operationDO.setChannelCode(routeResultDTO.getChannelCode());
             operationDO.setChannelMidConfigId(routeResultDTO.getMidConfigId());
-            operationDO.setChannelRouteSnapshotJson(JsonUtils.toJsonString(routeResultDTO));
+            operationDO.setChannelRouteSnapshotJson(OriginalTransactionRouteResolver.store(routeResultDTO));
         }
         if (channelResponse != null) {
             operationDO.setChannelCode(channelResponse.getChannelCode());

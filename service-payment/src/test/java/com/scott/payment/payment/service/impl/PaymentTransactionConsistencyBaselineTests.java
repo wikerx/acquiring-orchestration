@@ -4094,7 +4094,8 @@ class PaymentTransactionConsistencyBaselineTests {
         }
 
         @Override
-        public TransactionOperationDO findOperationByChannelTransaction(String channelOrderNo, String channelTransactionId) {
+        public TransactionOperationDO findOperationByChannelTransaction(
+            String channelCode, String channelOrderNo, String channelTransactionId) {
             return null;
         }
 
@@ -4897,7 +4898,8 @@ class PaymentTransactionConsistencyBaselineTests {
          * 返回预置动作单，模拟按渠道订单号和渠道交易号反查命中。
          */
         @Override
-        public TransactionOperationDO findOperationByChannelTransaction(String channelOrderNo, String channelTransactionId) {
+        public TransactionOperationDO findOperationByChannelTransaction(
+            String channelCode, String channelOrderNo, String channelTransactionId) {
             return operation;
         }
 

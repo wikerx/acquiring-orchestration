@@ -99,6 +99,15 @@ class CheckoutWalletSimulationServiceTests {
 
     @BeforeEach
     void setUpCurrencyDictionary() {
+        when(isoDictionary.getCountry(anyString())).thenAnswer(call -> {
+            String code = call.getArgument(0);
+            if (!"USA".equals(code) && !"CAN".equals(code)) {
+                return Optional.empty();
+            }
+            return Optional.of(new com.scott.payment.component.core.iso.IsoCountryInfo(
+                    "USA".equals(code) ? "US" : "CA", code, null, null, null, null, null,
+                    null, null, null, null, null, null));
+        });
         when(isoDictionary.getCurrency(anyString())).thenAnswer(invocation -> currency(invocation.getArgument(0)));
         when(isoDictionary.isCurrencyFractionValid(any(), anyString())).thenAnswer(invocation -> {
             BigDecimal amount = invocation.getArgument(0);
@@ -106,6 +115,15 @@ class CheckoutWalletSimulationServiceTests {
                     .map(value -> amount.stripTrailingZeros().scale() <= value.defaultFractionDigits())
                     .orElse(false);
         });
+    }
+
+    @Test
+    void missingCountryCannotCreateAnImplicitUsWalletOrder() {
+        var session = session(MERCHANT, "7.00");
+        session.setPayerCountry(null);
+        assertThatThrownBy(() -> service.execute(session, "APPLE_PAY", "PREPARE"))
+                .isInstanceOf(ServiceException.class);
+        verify(simulator, never()).prepare(any(), anyString(), anyString());
     }
 
     @Test
@@ -136,6 +154,7 @@ class CheckoutWalletSimulationServiceTests {
         verify(routes).route(routeCommand.capture());
         assertThat(order.getValue().amount()).isEqualTo(new BigDecimal("7.00"));
         assertThat(order.getValue().currency()).isEqualTo("USD");
+        assertThat(order.getValue().countryCode()).isEqualTo("US");
         assertThat(order.getValue().channelMerchantId()).isEqualTo(MID);
         assertThat(order.getValue().number()).isEqualTo(TRANSACTION_ID);
         assertThat(routeCommand.getValue().getMerchantId()).isEqualTo(MERCHANT);
@@ -187,6 +206,12 @@ class CheckoutWalletSimulationServiceTests {
 
         var order = ArgumentCaptor.forClass(HostedWalletSimulator.Order.class);
         verify(simulator, times(3)).prepare(order.capture(), anyString(), anyString());
+        assertThat(order.getAllValues()).extracting(HostedWalletSimulator.Order::countryCode)
+                .containsExactly("CA", "CA", "CA");
+        billing.setCountry("USA");
+        assertThatThrownBy(() -> service.execute(session, "GOOGLE_PAY", "OPEN", true, billing))
+                .isInstanceOf(ServiceException.class);
+        verify(simulator, times(3)).prepare(any(), anyString(), anyString());
         assertThat(order.getAllValues()).extracting(HostedWalletSimulator.Order::number)
                 .containsExactly(TRANSACTION_ID, TRANSACTION_ID, TRANSACTION_ID);
         assertThat(issuedAttempt.get().getTransactionId()).isEqualTo(TRANSACTION_ID);

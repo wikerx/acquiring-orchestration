@@ -2,6 +2,10 @@ package com.scott.payment.admin.service.impl;
 
 import com.baomidou.mybatisplus.annotation.TableField;
 import com.baomidou.mybatisplus.core.MybatisConfiguration;
+import com.baomidou.mybatisplus.core.MybatisSqlSessionFactoryBuilder;
+import org.apache.ibatis.datasource.unpooled.UnpooledDataSource;
+import org.apache.ibatis.mapping.Environment;
+import org.apache.ibatis.transaction.jdbc.JdbcTransactionFactory;
 import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
 import com.scott.payment.component.db.iso.entity.IsoCountryDO;
 import com.scott.payment.component.db.iso.mapper.IsoCountryMapper;
@@ -476,6 +480,7 @@ class AdminChannelServiceImplTest {
 
     @Test
     void shouldCreateLimitRuleWithoutTransactionType() {
+        when(limitRuleMapper.selectConflictingSingleLimit(any())).thenReturn(null);
         when(channelInfoMapper.selectOne(any())).thenReturn(enabledChannel());
         when(capabilityMapper.selectList(any())).thenReturn(List.of(enabledCapability()));
         when(capabilityCardBrandMapper.selectList(any())).thenReturn(List.of(cardBrand("VISA", 1)));
@@ -583,6 +588,7 @@ class AdminChannelServiceImplTest {
 
     @Test
     void shouldCreateLimitRulesInBatch() {
+        when(limitRuleMapper.selectConflictingSingleLimit(any())).thenReturn(null);
         when(channelInfoMapper.selectOne(any())).thenReturn(enabledChannel());
         when(capabilityMapper.selectList(any())).thenReturn(List.of(enabledCapability()));
         when(capabilityCardBrandMapper.selectList(any())).thenReturn(List.of(cardBrand("VISA", 1)));
@@ -610,6 +616,7 @@ class AdminChannelServiceImplTest {
 
     @Test
     void shouldSaveLimitDimensionByUpdatingExistingAndCreatingMissingRules() {
+        when(limitRuleMapper.selectConflictingSingleLimit(any())).thenReturn(null);
         ChannelLimitRuleDO existing = existingLimit("SINGLE_MIN", "1.00");
         when(limitRuleMapper.selectOne(any()))
                 .thenReturn(existing)
@@ -640,6 +647,79 @@ class AdminChannelServiceImplTest {
         assertThat(updateCaptor.getValue().getLimitAmount()).isEqualByComparingTo("2.00");
         verify(limitRuleMapper).insert(any(ChannelLimitRuleDO.class));
         assertThat(responses).hasSize(2);
+    }
+
+    /** 执行真实 Mapper，覆盖通用、品牌、币种、停用、相等端点及事务回滚。 */
+    @Test
+    void shouldMatchOnlyOverlappingActiveRangesInDatabase() throws Exception {
+        var dataSource = new UnpooledDataSource("org.h2.Driver", "jdbc:h2:mem:single_limits;MODE=MySQL", "sa", "");
+        var configuration = new MybatisConfiguration(new Environment("limits", new JdbcTransactionFactory(), dataSource));
+        configuration.addMapper(ChannelLimitRuleMapper.class);
+        var factory = new MybatisSqlSessionFactoryBuilder().build(configuration);
+        try (var session = factory.openSession(false);
+             var statement = session.getConnection().createStatement()) {
+            statement.execute("""
+                    CREATE TABLE channel_limit_rule (
+                        id BIGINT PRIMARY KEY, channel_id BIGINT, business_type VARCHAR(16), limit_currency VARCHAR(3),
+                        payment_method VARCHAR(32), card_brand VARCHAR(32), limit_type VARCHAR(16),
+                        limit_amount DECIMAL(20, 6), rule_status INT, deleted INT)
+                    """);
+            statement.executeUpdate("""
+                    INSERT INTO channel_limit_rule VALUES
+                    (1, 1, 'ACQUIRING', 'USD', 'BANK_CARD', 'VISA', 'SINGLE_MIN', 100, 1, 0),
+                    (2, 1, 'ACQUIRING', 'USD', 'ALL', 'ALL', 'SINGLE_MAX', 100, 1, 0),
+                    (3, 1, 'ACQUIRING', 'USD', 'BANK_CARD', 'AMEX', 'SINGLE_MAX', 10, 1, 0),
+                    (4, 1, 'ACQUIRING', 'USD', 'BANK_CARD', 'ALL', 'SINGLE_MAX', 10, 0, 0),
+                    (5, 1, 'ACQUIRING', 'EUR', 'BANK_CARD', 'VISA', 'SINGLE_MAX', 10, 1, 0),
+                    (6, 1, 'ACQUIRING', 'USD', 'BANK_CARD', 'VISA', 'SINGLE_MAX', 10, 1, 1)
+                    """);
+            session.commit(true);
+            var rules = session.getMapper(ChannelLimitRuleMapper.class);
+            assertThat(rules.selectConflictingSingleLimit(1L)).isNull();
+            statement.executeUpdate("UPDATE channel_limit_rule SET limit_amount = 99 WHERE id = 2");
+            session.clearCache();
+            assertThat(rules.selectConflictingSingleLimit(1L)).isEqualTo(2L);
+            assertThat(rules.selectConflictingSingleLimit(2L)).isEqualTo(1L);
+            session.rollback(true);
+            statement.executeUpdate("UPDATE channel_limit_rule SET rule_status = 1 WHERE id = 4");
+            assertThat(rules.selectConflictingSingleLimit(1L)).isEqualTo(4L);
+            session.rollback(true);
+            assertThat(rules.selectConflictingSingleLimit(1L)).isNull();
+        }
+    }
+
+    /** 已停用的规则重新启用时必须使用保存后的有效交集。 */
+    @Test
+    void shouldRejectEnablingConflictingSingleLimit() {
+        var disabled = existingLimit("SINGLE_MIN", "101.00");
+        disabled.setRuleStatus(0);
+        when(limitRuleMapper.selectOne(any())).thenReturn(disabled);
+        when(limitRuleMapper.selectConflictingSingleLimit(301L)).thenReturn(302L);
+
+        assertThatThrownBy(() -> service.updateLimitStatus(301L, 1))
+                .isInstanceOf(ServiceException.class).hasMessageContaining("单笔最低金额");
+    }
+
+    /** 整批保存后再核对上下限，避免合法的区间整体上移被暂态旧上限拦截。 */
+    @Test
+    void shouldCheckOnlyFinalSingleLimitRangeInBatch() {
+        when(limitRuleMapper.selectConflictingSingleLimit(any())).thenReturn(null);
+        var minimum = existingLimit("SINGLE_MIN", "1.00");
+        var maximum = existingLimit("SINGLE_MAX", "10.00");
+        maximum.setId(302L);
+        when(limitRuleMapper.selectOne(any())).thenReturn(minimum, minimum, maximum, maximum);
+        when(channelInfoMapper.selectOne(any())).thenReturn(enabledChannel());
+        when(capabilityMapper.selectList(any())).thenReturn(List.of(enabledCapability()));
+        when(capabilityCardBrandMapper.selectList(any())).thenReturn(List.of(cardBrand("VISA", 1)));
+        when(dictDataMapper.selectCount(any())).thenReturn(1L);
+        LimitBatchSaveRequest batch = new LimitBatchSaveRequest();
+        batch.setItems(List.of(limitRequest("single_min", "20.00"), limitRequest("single_max", "20.00")));
+
+        assertThat(service.saveLimitDimension(batch)).hasSize(2);
+        var order = inOrder(limitRuleMapper);
+        order.verify(limitRuleMapper, times(2)).updateById(any(ChannelLimitRuleDO.class));
+        order.verify(limitRuleMapper).selectConflictingSingleLimit(301L);
+        order.verify(limitRuleMapper).selectConflictingSingleLimit(302L);
     }
 
     @Test

@@ -628,6 +628,13 @@ public class AdminChannelServiceImpl implements AdminChannelService {
     @Override
     @Transactional(rollbackFor = Exception.class)
     public LimitResponse createLimit(LimitSaveRequest request) {
+        LimitResponse saved = insertLimit(request);
+        validateSingleRange(saved.getId(), saved.getLimitType(), saved.getRuleStatus());
+        return saved;
+    }
+
+    /** 单条和批量共用写入逻辑，交集校验统一在外层写事务提交前完成。 */
+    private LimitResponse insertLimit(LimitSaveRequest request) {
         ChannelInfoDO channel = validateLimitRequest(request, null);
         prepareRouteInvalidationByChannel(channel.getId());
         ChannelLimitRuleDO entity = new ChannelLimitRuleDO();
@@ -651,8 +658,9 @@ public class AdminChannelServiceImpl implements AdminChannelService {
         validateLimitBatchAmountRelations(items);
         List<LimitResponse> responses = new ArrayList<>();
         for (LimitSaveRequest item : items) {
-            responses.add(createLimit(item));
+            responses.add(insertLimit(item));
         }
+        responses.forEach(row -> validateSingleRange(row.getId(), row.getLimitType(), row.getRuleStatus()));
         return responses;
     }
 
@@ -672,11 +680,12 @@ public class AdminChannelServiceImpl implements AdminChannelService {
         for (LimitSaveRequest item : items) {
             ChannelLimitRuleDO existing = findLimitByScope(item);
             if (existing == null) {
-                responses.add(createLimit(item));
+                responses.add(insertLimit(item));
             } else {
-                responses.add(updateLimit(existing.getId(), item));
+                responses.add(replaceLimit(existing.getId(), item));
             }
         }
+        responses.forEach(row -> validateSingleRange(row.getId(), row.getLimitType(), row.getRuleStatus()));
         return responses;
     }
 
@@ -690,6 +699,13 @@ public class AdminChannelServiceImpl implements AdminChannelService {
     @Override
     @Transactional(rollbackFor = Exception.class)
     public LimitResponse updateLimit(Long id, LimitSaveRequest request) {
+        LimitResponse saved = replaceLimit(id, request);
+        validateSingleRange(saved.getId(), saved.getLimitType(), saved.getRuleStatus());
+        return saved;
+    }
+
+    /** 替换一条规则，保留原有权限、维度校验及路由失效逻辑。 */
+    private LimitResponse replaceLimit(Long id, LimitSaveRequest request) {
         ChannelLimitRuleDO entity = findLimit(id);
         ChannelInfoDO channel = validateLimitRequest(request, id);
         prepareRouteInvalidationByChannel(entity.getChannelId());
@@ -718,6 +734,7 @@ public class AdminChannelServiceImpl implements AdminChannelService {
         entity.setUpdateBy(currentOperatorName());
         entity.setUpdateTime(LocalDateTime.now());
         limitRuleMapper.updateById(entity);
+        validateSingleRange(id, entity.getLimitType(), status);
         return toLimitResponse(entity, findChannel(entity.getChannelId()));
     }
 
@@ -1421,6 +1438,19 @@ public class AdminChannelServiceImpl implements AdminChannelService {
                     || !cardBrand.equals(defaultScope(item.getCardBrand()))) {
                 throw badRequest("维度编辑只能提交同一渠道、业务类型、支付方式和卡品牌下的限额");
             }
+        }
+    }
+
+    /** 单笔上下限按最终启用范围取交集，任一冲突抛出业务异常使本次写事务整体回滚。 */
+    private void validateSingleRange(Long id, String type, Integer status) {
+        if (!Integer.valueOf(ENABLED).equals(status) || !("SINGLE_MIN".equals(type) || "SINGLE_MAX".equals(type))) {
+            return;
+        }
+        if (id == null) {
+            throw new ServiceException(ApiResultEnum.INTERNAL_SERVER_ERROR);
+        }
+        if (limitRuleMapper.selectConflictingSingleLimit(id) != null) {
+            throw badRequest("单笔最低金额不能高于同一渠道、业务和币种下适用的单笔最高金额，请检查通用、支付方式和卡品牌规则");
         }
     }
 

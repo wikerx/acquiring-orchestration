@@ -565,6 +565,12 @@ public class DefaultTransactionCallbackService implements TransactionCallbackSer
                     "callback status is non-terminal and waits channel query match",
                     now);
         }
+        if ("MPGS".equals(normalizeChannelCode(commandDTO.getChannelCode()))
+                && !matchesMpgsAction(commandDTO, context.operationDO(), context.orderDO())) {
+            return updateCallbackProcessResult(callbackTable, context.transactionDateTime(), callbackId,
+                    CALLBACK_STATUS_RECEIVED, parsedStatus.targetStatus(), context.operationDO().getTransactionStatus(),
+                    null, PROCESS_RESULT_PENDING, "MPGS financial context requires channel query", now);
+        }
         applyCallbackReferences(context.operationDO(), channelCallbackResult);
         boolean changed = transactionRecordService.completeByChannelCallback(
                 context.operationDO(),
@@ -863,10 +869,70 @@ public class DefaultTransactionCallbackService implements TransactionCallbackSer
         );
     }
 
+    /** 终态前核对已验签事件与本次动作，禁止使用订单总额替代部分请款或退款金额。 */
+    private boolean matchesMpgsAction(TransactionChannelCallbackCommandDTO command,
+                                      TransactionOperationDO action, TransactionOrderDO order) {
+        Map<String, String> evidence = command.getExtension();
+        if (evidence == null || !"TRANSACTION".equals(evidence.get("moneySource"))
+                || !"MPGS".equalsIgnoreCase(action.getChannelCode())
+                || !StringUtils.hasText(command.getChannelOrderNo())
+                || !command.getChannelOrderNo().equals(action.getChannelOrderNo())
+                || !StringUtils.hasText(command.getChannelTransactionId())
+                || !command.getChannelTransactionId().equals(action.getChannelTransactionId())
+                || !StringUtils.hasText(action.getOperationId()) || !action.getOperationId().equals(order.getOperationId())
+                || action.getTransactionAmount() == null || command.getAmount() == null
+                || action.getTransactionAmount().compareTo(command.getAmount()) != 0
+                || !StringUtils.hasText(action.getTransactionCurrency())
+                || !action.getTransactionCurrency().equalsIgnoreCase(command.getCurrency())) {
+            return false;
+        }
+        String merchant = evidence.get("merchant");
+        if (!StringUtils.hasText(merchant) || !StringUtils.hasText(action.getTransactionType())) {
+            return false;
+        }
+        String expectedType = switch (action.getTransactionType()) {
+            case "PRE_AUTHORIZATION" -> "AUTHORIZATION";
+            case "PRE_AUTH_COMPLETION" -> "CAPTURE";
+            case "INCREMENTAL_AUTHORIZATION" -> "UPDATE_AUTHORIZATION";
+            default -> action.getTransactionType();
+        };
+        if (!expectedType.equalsIgnoreCase(evidence.get("transactionType")) || !matchesOriginalRequest(action)) {
+            return false;
+        }
+        if (!StringUtils.hasText(action.getChannelRouteSnapshotJson())) {
+            return merchant.equals(order.getChannelMerchantId());
+        }
+        try {
+            return merchant.equals(OriginalTransactionRouteResolver.channelMerchant(
+                    OriginalTransactionRouteResolver.snapshot(order, action)));
+        } catch (ServiceException invalidSnapshot) {
+            return false;
+        }
+    }
+
+    /** 在主库核实已提交的资金请求，排除未发送的占位请求和后续查单请求。 */
+    private boolean matchesOriginalRequest(TransactionOperationDO action) {
+        var request = transactionRecordService.findOriginalChannelRequestForQueryPrimary(action);
+        return request != null && Integer.valueOf(0).equals(request.getChannelMatchFlag())
+                && StringUtils.hasText(request.getRequestStatus()) && !"INIT".equals(request.getRequestStatus())
+                && "MPGS".equalsIgnoreCase(request.getChannelCode())
+                && action.getChannelId() != null && action.getChannelId().equals(request.getChannelId())
+                && action.getChannelMidConfigId() != null
+                && action.getChannelMidConfigId().equals(request.getChannelMidConfigId())
+                && action.getTransactionId().equals(request.getTransactionId())
+                && action.getOperationId().equals(request.getOperationId())
+                && action.getTransactionType().equals(request.getTransactionType())
+                && action.getChannelOrderNo().equals(request.getChannelOrderNo())
+                && action.getChannelTransactionId().equals(request.getChannelTransactionId())
+                && action.getTransactionCurrency().equalsIgnoreCase(request.getRequestCurrency())
+                && request.getRequestAmount() != null
+                && action.getTransactionAmount().compareTo(request.getRequestAmount()) == 0;
+    }
+
     /**
      * 按回调类型和渠道身份解析目标动作单。
      *
-     * <p>普通回调优先使用渠道订单号与渠道交易号精确定位，定位失败时再按平台交易号降级；
+     * <p>MPGS 资金回调按渠道和双号唯一定位，其他渠道保留各自的交易号兼容逻辑。
      * 3DS 回调直接关联平台交易号，避免把认证回调误匹配为资金动作。</p>
      */
     private TransactionOperationDO resolveCallbackOperation(TransactionChannelCallbackCommandDTO commandDTO,
@@ -881,23 +947,27 @@ public class DefaultTransactionCallbackService implements TransactionCallbackSer
             return callbackSecurityFailReason(commandDTO) == null && !commandDTO.isScottIdentityUnresolved()
                     ? transactionRecordService.findScottCallbackOperation(commandDTO) : null;
         }
+        String channelCode = normalizeChannelCode(commandDTO.getChannelCode());
         if (StringUtils.hasText(channelOrderNo) && StringUtils.hasText(channelTransactionId)) {
             try {
                 boolean trustedMpgs = "MPGS".equals(normalizeChannelCode(commandDTO.getChannelCode()))
                         && GlobalIdValidator.isValid(channelOrderNo) && callbackSecurityFailReason(commandDTO) == null;
                 TransactionOperationDO operationDO = trustedMpgs
                         ? transactionRecordService.findOperationByTrustedMpgsCallback(channelOrderNo, channelTransactionId)
-                        : transactionRecordService.findOperationByChannelTransaction(channelOrderNo, channelTransactionId);
+                        : transactionRecordService.findOperationByChannelTransaction(
+                                channelCode, channelOrderNo, channelTransactionId);
                 if (operationDO != null) {
                     return operationDO;
                 }
             } catch (DefaultTransactionRecordService.CheckoutChannelTupleUnresolvedException unresolved) {
                 throw unresolved;
             } catch (ServiceException exception) {
-                // 渠道部分回调可能只携带 order.id，继续按平台交易号降级定位原交易。
+                // 双号无法定位时，按下方各渠道的兼容规则决定是否继续。
             }
         }
-        return transactionRecordService.findSourceOperationByTransactionId(transactionId);
+        // MPGS 资金回调必须由原渠道双号唯一定位，不允许平台交易号替代缺失或冲突的请求身份。
+        return "MPGS".equals(channelCode) ? null
+                : transactionRecordService.findSourceOperationByTransactionId(transactionId);
     }
 
     /**

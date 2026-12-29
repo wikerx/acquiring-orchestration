@@ -270,6 +270,17 @@ public class DefaultTransactionChannelMatchService implements TransactionChannel
                 resultDTO.setPendingCount(resultDTO.getPendingCount() + 1);
                 return;
             }
+            // 同步结果存疑后，查单也必须提供本次退款金额与币种，避免缺字段的成功再次推进累计。
+            if ("SCOTT_CHANNEL_A".equalsIgnoreCase(operationDO.getChannelCode())
+                    && PaymentTransactionTypeEnum.REFUND.getCode().equals(operationDO.getTransactionType())
+                    && PaymentTransactionStatusEnum.SUCCESS.getCode().equals(resolution.getTargetStatus())
+                    && (response == null || response.getChannelAmount() == null
+                    || !StringUtils.hasText(response.getChannelCurrency()) || operationDO.getTransactionAmount() == null
+                    || !StringUtils.hasText(operationDO.getTransactionCurrency()))) {
+                markPending(operationDO, originalRequestDO, now, invokeResultDTO, "Scott refund money is unconfirmed");
+                resultDTO.setPendingCount(resultDTO.getPendingCount() + 1);
+                return;
+            }
             String mismatchType = moneyMismatchType(operationDO, response);
             if (mismatchType != null) {
                 // 金额或币种不一致时绝不推进终态，保留原平台事实并进入人工复核。
@@ -746,7 +757,8 @@ public class DefaultTransactionChannelMatchService implements TransactionChannel
     private PaymentRouteResultDTO restoreRouteResult(TransactionOperationDO operationDO) {
         PaymentRouteResultDTO frozenRoute = OriginalTransactionRouteResolver.snapshot(null, operationDO);
         if (StringUtils.hasText(operationDO.getChannelRouteSnapshotJson())) {
-            return frozenRoute;
+            return OriginalTransactionRouteResolver.resolveExecutionRoute(
+                    paymentChannelRouteService, operationDO, frozenRoute);
         }
         return paymentChannelRouteService.restore(
                 operationDO.getChannelCode(),

@@ -5,7 +5,7 @@ import java.math.BigDecimal;
 /** dev 环境渠道挡板的钱包托管支付能力，不参与真实资金渠道下单。 */
 public interface HostedWalletSimulator {
     record Order(String channelBaseUrl, String apiKey, String channelMerchantId, String number,
-                 BigDecimal amount, String currency, String method) {
+                 BigDecimal amount, String currency, String method, String countryCode) {
         @Override
         public String toString() {
             return "HostedWalletOrder[number=" + number + ", method=" + method + "]";

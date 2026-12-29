@@ -119,6 +119,12 @@ public class CallbackHandler {
         result.setSignatureValid(true);
         result.setChannelResponseCode(channelResponseCode(payload));
         result.setChannelResponseMessage(responseCodeMapper.responseMessage(payload));
+        // 订单总金额仅供展示，部分退款、请款等终态必须有动作自身的金额与币种。
+        put(result, "merchant", payload.getMerchant());
+        if (payload.getTransaction() != null && payload.getTransaction().getAmount() != null
+                && StringUtils.hasText(payload.getTransaction().getCurrency())) {
+            put(result, "moneySource", "TRANSACTION");
+        }
         put(result, "result", payload.getResult());
         put(result, "orderStatus", payload.getOrder() == null ? null : payload.getOrder().getStatus());
         put(result, "transactionType", payload.getTransaction() == null ? null : payload.getTransaction().getType());

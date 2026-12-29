@@ -131,7 +131,7 @@ class DefaultTransactionRecordServiceTests {
         attempt.setTransactionDateTime(time);
         var endpoints = new CheckoutWalletTransactionLedger.WalletEndpoints(
                 "http://127.0.0.1:58090", "http://127.0.0.1:8000", "http://127.0.0.1:8000");
-        var quote = new CheckoutWalletTransactionLedger.Quote(2, 2, new BigDecimal("0.71231"), "TEST_RATE", time, endpoints);
+        var quote = new CheckoutWalletTransactionLedger.Quote(2, 2, new BigDecimal("0.71231"), "TEST_RATE", time, endpoints, "CA");
         attempt.setResultSnapshot(JsonUtils.toJsonString(quote));
         var route = PaymentRouteResultDTO.routed("SCOTT_CHANNEL_A");
         route.setChannelId(5L);
@@ -228,11 +228,11 @@ class DefaultTransactionRecordServiceTests {
         var operation = new TransactionOperationDO();
         when(locatorMapper.selectByTransactionIdForTrustedService(id)).thenReturn(locator);
         when(operationMapper.selectByTransactionId(id, originalTime)).thenReturn(operation);
-        when(operationMapper.selectByChannelTransaction(eq(id), eq("CHANNEL-ACTION"), eq(originalTime), any()))
-                .thenReturn(operation);
+        when(operationMapper.selectByChannelTransaction(eq("MPGS"), eq(id), eq("CHANNEL-ACTION"), eq(originalTime), any()))
+                .thenReturn(java.util.List.of(operation));
 
         assertThat(recordService.findSourceOperationByTransactionId(id)).isSameAs(operation);
-        assertThat(recordService.findOperationByChannelTransaction(id, "CHANNEL-ACTION")).isSameAs(operation);
+        assertThat(recordService.findOperationByChannelTransaction("MPGS", id, "CHANNEL-ACTION")).isSameAs(operation);
     }
 
     @Test
@@ -596,7 +596,10 @@ class DefaultTransactionRecordServiceTests {
                 new TransactionShardingKeyParser(),
                 logicalShardingProperties());
 
-        recordService.recordInitialTransaction(baseCommand(), routeResult(), channelInvokeResult(), resultDTO(),
+        PaymentRouteResultDTO execution = routeResult();
+        execution.setMetadataValues(Map.of("newField", "sensitive-value"));
+        execution.setRequestUrl("https://channel.invalid/?token=sensitive-value");
+        recordService.recordInitialTransaction(baseCommand(), execution, channelInvokeResult(), resultDTO(),
                 PaymentRiskDecisionEnum.PASS, 2);
 
         assertThat(orderCapture.value.getOperationId()).isEqualTo("OP260714180001");
@@ -608,6 +611,10 @@ class DefaultTransactionRecordServiceTests {
         assertThat(orderCapture.value.getAuthorizedAmount()).isEqualByComparingTo("12.34");
         assertThat(orderCapture.value.getAvailableCaptureAmount()).isEqualByComparingTo("12.34");
         assertThat(orderCapture.value.getMerchantWebsite()).isEqualTo("https://merchant.example.com/checkout");
+        assertThat(operationCapture.value.getChannelRouteSnapshotJson())
+                .contains("TESTDEVMER031", "MPGS", "1001")
+                .doesNotContain("metadataValues", "requestUrl", "sensitive-value");
+        assertThat(execution.getMetadataValues()).containsKey("newField");
         assertThat(operationCapture.value.getChannelOrderNo()).isEqualTo("CODX260714180001");
         assertThat(operationCapture.value.getChannelTransactionId()).isEqualTo("CH260714180001");
         assertThat(operationCapture.value.getChannelResponseCode()).isEqualTo("00");

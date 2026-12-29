@@ -46,10 +46,14 @@ class HostedWalletSimulationClientTests {
         String notifyUrl = "https://gateway.example.test/channel/notify";
         String approvalPath = "/simulate/hosted-payins/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
         var approval = new AtomicReference<>(base + approvalPath);
+        var country = new AtomicReference<String>();
         var requests = new CopyOnWriteArrayList<String>();
         simulator.createContext(apiPath, exchange -> {
             try (exchange) {
                 requests.add(exchange.getRequestURI().getPath());
+                if (apiPath.equals(exchange.getRequestURI().getPath())) {
+                    country.set(JSON.parseObject(exchange.getRequestBody().readAllBytes()).getString("countryCode"));
+                }
                 byte[] response = JSON.toJSONString(Map.of("code", "SUCCESS", "data", Map.ofEntries(
                         Map.entry("merchantId", "TEST-MID"), Map.entry("merchantOrderNo", "TEST-ORDER"),
                         Map.entry("transactionId", "CMT-TEST-ORDER"), Map.entry("paymentMethod", "APPLE_PAY"),
@@ -65,8 +69,9 @@ class HostedWalletSimulationClientTests {
         simulator.start();
         try {
             var order = new Order(base + "/", "test-fixture", "TEST-MID", "TEST-ORDER",
-                    new BigDecimal("3.10"), "USD", "APPLE_PAY");
+                    new BigDecimal("3.10"), "USD", "APPLE_PAY", "CA");
             assertThat(client.prepare(order, returnUrl, notifyUrl).redirectUrl()).isEqualTo(approval.get());
+            assertThat(country.get()).isEqualTo("CA");
             assertThat(client.query(order).state()).isEqualTo(State.READY);
             assertThat(requests).containsExactly(apiPath, apiPath + "/query");
             approval.set("https://other-simulator.example.test/mock" + approvalPath);

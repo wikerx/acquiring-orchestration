@@ -245,7 +245,7 @@ class CheckoutWalletTransactionLedger {
     }
 
     record Quote(int labelExponent, int channelExponent, BigDecimal rate, String rateSource, LocalDateTime rateTime,
-                 WalletEndpoints walletEndpoints) {
+                 WalletEndpoints walletEndpoints, String countryCode) {
     }
 
     record WalletEndpoints(String channelBaseUrl, String browserReturnBaseUrl, String callbackBaseUrl) {

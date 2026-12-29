@@ -192,12 +192,15 @@ public class CheckoutWalletSimulationService {
         }
         PaymentRouteResultDTO route;
         PaymentCheckoutAttemptDO attempt;
+        // 创建与打开使用同一份账单国家。状态查询、回调及已过期订单无需重新解析国家。
+        var routedBilling = "STATUS".equals(action) ? null : walletBilling(session, billing);
+        String countryCode = routedBilling == null ? null : walletCountry(routedBilling);
         if ("PREPARE".equals(action)) {
-            route = route(session, method, billing);
+            route = route(session, method, routedBilling);
             String callbackGateway = resolveCallbackGateway(route);
             attempt = transactions.execute(tx -> {
                 if (linked) linkGuard.requireNewSubmissionAllowed(session.getCheckoutSessionId(), now());
-                return reserveAttempt(session, method, route, callbackGateway, linked, billing, requestId);
+                return reserveAttempt(session, method, route, callbackGateway, linked, billing, requestId, countryCode);
             });
         } else {
             attempt = attempts.selectLatestWalletAttempt(session.getCheckoutSessionId(), method);
@@ -218,10 +221,15 @@ public class CheckoutWalletSimulationService {
             return synchronize(session, attempt);
         }
         if ((linked || billing != null) && "OPEN".equals(action) && !isActive(session, attempt)) {
-            requireRoute(route(session, method, billing), attempt.getChannelMidConfigId());
+            requireRoute(route(session, method, routedBilling), attempt.getChannelMidConfigId());
         }
-        WalletEndpoints endpoints = walletEndpoints(session, attempt);
-        Order order = order(attempt, route, endpoints);
+        var quote = walletQuote(attempt);
+        WalletEndpoints endpoints = walletEndpoints(session, quote);
+        if (quote != null && quote.countryCode() != null && !quote.countryCode().equals(countryCode)) {
+            // 已准备的订单不能用同一订单号改换付款国家。
+            throw unavailable();
+        }
+        Order order = order(attempt, route, endpoints, countryCode);
         String returnUrl = endpoints.browserReturnBaseUrl() + CHANNEL_RETURN_PATH + "?returnToken=" + returnToken(attempt);
         Result result;
         try {
@@ -315,7 +323,7 @@ public class CheckoutWalletSimulationService {
     private PaymentCheckoutAttemptDO reserveAttempt(PaymentCheckoutSessionDO source, String method,
                                                      PaymentRouteResultDTO route, String callbackGateway, boolean linked,
                                                      PaymentCreateCommandDTO.BillingCardHolderInfoDTO billing,
-                                                     String requestId) {
+                                                     String requestId, String countryCode) {
         PaymentCheckoutSessionDO session = sessions.selectByCheckoutSessionIdForUpdate(source.getCheckoutSessionId());
         if (!supports(session, method)) {
             throw unavailable();
@@ -364,7 +372,7 @@ public class CheckoutWalletSimulationService {
             throw unavailable();
         }
         ChannelAmountPlan amountPlan = channelAmountPlan(session,
-                firstText(routedCurrency, normalizeCurrency(session.getLabelCurrency())), now, endpoints);
+                firstText(routedCurrency, normalizeCurrency(session.getLabelCurrency())), now, endpoints, countryCode);
         if (!validOrderAmount(amountPlan.amount(), amountPlan.currency())) {
             throw unavailable();
         }
@@ -470,7 +478,7 @@ public class CheckoutWalletSimulationService {
         PaymentRouteResultDTO route;
         try {
             route = restoreRoute(attempt);
-            Order order = order(attempt, route, walletEndpoints(session, attempt));
+            Order order = order(attempt, route, walletEndpoints(session, walletQuote(attempt)), null);
             result = channel.query(order);
             if (!Objects.equals(attempt.getChannelTransactionId(), result.transactionId())) {
                 throw unavailable();
@@ -618,15 +626,34 @@ public class CheckoutWalletSimulationService {
         command.setTransactionType("PAYMENT");
         command.setRequestSource("HOSTED_CHECKOUT");
         command.setPaymentMethod(method);
+        command.setBillingCardHolderInfo(billing);
+        return requireRoute(routes.route(command), null);
+    }
+
+    /** 选路和模拟请求共用显式账单、会话账单、付款人国家的优先级。 */
+    private PaymentCreateCommandDTO.BillingCardHolderInfoDTO walletBilling(
+            PaymentCheckoutSessionDO session, PaymentCreateCommandDTO.BillingCardHolderInfoDTO billing) {
         if (billing == null && StringUtils.hasText(session.getBillingInfoJson())) {
             billing = JsonUtils.parseObject(session.getBillingInfoJson(), PaymentCreateCommandDTO.BillingCardHolderInfoDTO.class);
         }
-        if (billing == null && StringUtils.hasText(session.getPayerCountry())) {
+        if (billing == null) {
             billing = new PaymentCreateCommandDTO.BillingCardHolderInfoDTO();
-            billing.setCountry(session.getPayerCountry());
         }
-        command.setBillingCardHolderInfo(billing);
-        return requireRoute(routes.route(command), null);
+        billing.setCountry(firstText(billing.getCountry(), session.getPayerCountry()));
+        return billing;
+    }
+
+    /** 路由使用 ISO 三位码，开发钱包创建接口使用同一国家的两位码。 */
+    private String walletCountry(PaymentCreateCommandDTO.BillingCardHolderInfoDTO billing) {
+        if (!StringUtils.hasText(billing.getCountry())) {
+            throw new ServiceException(ApiResultEnum.PARAM_INVALID);
+        }
+        var country = isoDictionary.getCountry(billing.getCountry().trim().toUpperCase(Locale.ROOT))
+                .filter(value -> value.alpha2() != null && value.alpha2().matches("[A-Z]{2}")
+                        && value.alpha3() != null && value.alpha3().matches("[A-Z]{3}"))
+                .orElseThrow(() -> new ServiceException(ApiResultEnum.PARAM_INVALID));
+        billing.setCountry(country.alpha3());
+        return country.alpha2();
     }
 
     /** 后续打开、查单和回调必须恢复原 MID，不能因商户路由调整而切换渠道身份。 */
@@ -650,7 +677,8 @@ public class CheckoutWalletSimulationService {
         return route;
     }
 
-    private Order order(PaymentCheckoutAttemptDO attempt, PaymentRouteResultDTO route, WalletEndpoints endpoints) {
+    private Order order(PaymentCheckoutAttemptDO attempt, PaymentRouteResultDTO route, WalletEndpoints endpoints,
+                        String countryCode) {
         BigDecimal storedAmount = attempt.getChannelRequestAmount();
         String currency = attempt.getChannelRequestCurrency();
         if (!Objects.equals(attempt.getChannelMidConfigId(), route.getMidConfigId()) || storedAmount == null) {
@@ -665,7 +693,7 @@ public class CheckoutWalletSimulationService {
         }
         return new Order(endpoints.channelBaseUrl(), route.getMetadataValues().get("apiKey"),
                 route.getMidNo(), attempt.getChannelOrderNo(),
-                channelAmount, currency, attempt.getPaymentMethod());
+                channelAmount, currency, attempt.getPaymentMethod(), countryCode);
     }
 
     private Map<String, String> browserState(PaymentCheckoutSessionDO session, PaymentCheckoutAttemptDO attempt,
@@ -681,7 +709,7 @@ public class CheckoutWalletSimulationService {
 
     /** 钱包沿用支付核心 EDC 方向：标签币种乘以交易汇率，且只在渠道目标币种精度处舍入一次。 */
     private ChannelAmountPlan channelAmountPlan(PaymentCheckoutSessionDO session, String routedCurrency,
-                                                LocalDateTime rateTime, WalletEndpoints endpoints) {
+                                                LocalDateTime rateTime, WalletEndpoints endpoints, String countryCode) {
         String labelCurrency = normalizeCurrency(session.getLabelCurrency());
         BigDecimal channelAmount = session.getLabelAmount();
         int labelExponent = currencyExponent(labelCurrency);
@@ -705,7 +733,7 @@ public class CheckoutWalletSimulationService {
         }
         return new ChannelAmountPlan(routedCurrency, channelAmount,
                 new CheckoutWalletTransactionLedger.Quote(
-                        labelExponent, channelExponent, lockedRate, rateSource, lockedRateTime, endpoints));
+                        labelExponent, channelExponent, lockedRate, rateSource, lockedRateTime, endpoints, countryCode));
     }
 
 
@@ -779,10 +807,14 @@ public class CheckoutWalletSimulationService {
         return new WalletEndpoints(route.getRequestUrl(), browserBase, callbackBase);
     }
 
-    /** 复用下单时锁定的地址，避免配置变更后向另一台挡板重放同一个订单号。 */
-    private WalletEndpoints walletEndpoints(PaymentCheckoutSessionDO session, PaymentCheckoutAttemptDO attempt) {
-        var quote = StringUtils.hasText(attempt.getResultSnapshot())
+    /** 旧尝试可能尚未冻结国家或地址。 */
+    private CheckoutWalletTransactionLedger.Quote walletQuote(PaymentCheckoutAttemptDO attempt) {
+        return StringUtils.hasText(attempt.getResultSnapshot())
                 ? JsonUtils.parseObject(attempt.getResultSnapshot(), CheckoutWalletTransactionLedger.Quote.class) : null;
+    }
+
+    /** 复用下单时锁定的地址，避免配置变更后向另一台挡板重放同一个订单号。 */
+    private WalletEndpoints walletEndpoints(PaymentCheckoutSessionDO session, CheckoutWalletTransactionLedger.Quote quote) {
         return quote != null && quote.walletEndpoints() != null ? quote.walletEndpoints()
                 : new WalletEndpoints(LEGACY_CHANNEL_BASE_URL, checkoutGatewayBase(session), LEGACY_CALLBACK_BASE_URL);
     }

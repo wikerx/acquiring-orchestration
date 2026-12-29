@@ -137,27 +137,29 @@ public interface TransactionOperationMapper extends BaseMapper<TransactionOperat
                                                  @Param("transactionDateTime") LocalDateTime transactionDateTime);
 
     /**
-     * 在受控半开时间范围内按渠道身份查询动作单。
+     * 按渠道及双号至多取两条候选，歧义由调用方拒绝。
      *
+     * @param channelCode 渠道编码
      * @param channelOrderNo 渠道订单号
      * @param channelTransactionId 渠道交易 ID
      * @param beginTime 查询开始时间
      * @param endTimeExclusive 查询结束时间，不包含
-     * @return 动作单，不存在时返回 null
+     * @return 至多两条候选动作
      */
     @Select("""
             SELECT
             """ + OPERATION_SELECT_COLUMNS + """
             FROM transaction_operation
-            WHERE channel_order_no = #{channelOrderNo}
+            WHERE channel_code = #{channelCode}
+              AND channel_order_no = #{channelOrderNo}
               AND channel_transaction_id = #{channelTransactionId}
               AND transaction_date_time >= #{beginTime}
               AND transaction_date_time < #{endTimeExclusive}
               AND deleted = 0
-            ORDER BY transaction_date_time DESC, id DESC
-            LIMIT 1
+            LIMIT 2
             """)
-    TransactionOperationDO selectByChannelTransaction(
+    List<TransactionOperationDO> selectByChannelTransaction(
+            @Param("channelCode") String channelCode,
             @Param("channelOrderNo") String channelOrderNo,
             @Param("channelTransactionId") String channelTransactionId,
             @Param("beginTime") LocalDateTime beginTime,

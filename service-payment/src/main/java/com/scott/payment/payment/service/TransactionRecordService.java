@@ -349,11 +349,13 @@ public interface TransactionRecordService {
      * MPGS 回调的 order.id 对应原始授权/支付平台 transactionId，transaction.id 对应平台生成的
      * channel_transaction_id；回调处理需通过二者定位具体授权、请款、退款或撤销动作。
      *
+     * @param channelCode          渠道编码
      * @param channelOrderNo       渠道订单号
      * @param channelTransactionId 渠道交易 ID
      * @return 平台交易动作单
      */
-    TransactionOperationDO findOperationByChannelTransaction(String channelOrderNo, String channelTransactionId);
+    TransactionOperationDO findOperationByChannelTransaction(
+            String channelCode, String channelOrderNo, String channelTransactionId);
 
     /** 定位并核对已验签的 Scott 动作。 */
     default TransactionOperationDO findScottCallbackOperation(TransactionChannelCallbackCommandDTO command) {
@@ -369,7 +371,7 @@ public interface TransactionRecordService {
     /** 已验签且通过来源检查的 MPGS 资金回调可使用此入口解析已承接的 Checkout 订单锚点。 */
     default TransactionOperationDO findOperationByTrustedMpgsCallback(String channelOrderNo,
                                                                        String channelTransactionId) {
-        return findOperationByChannelTransaction(channelOrderNo, channelTransactionId);
+        return findOperationByChannelTransaction("MPGS", channelOrderNo, channelTransactionId);
     }
 
     /**

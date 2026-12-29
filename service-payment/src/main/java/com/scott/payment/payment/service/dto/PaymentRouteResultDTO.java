@@ -20,6 +20,12 @@ public class PaymentRouteResultDTO implements Serializable {
      */
     private boolean routed;
 
+    /** 仅持久化路由引用时写入版本。历史完整快照和运行时路由没有该字段。 */
+    private Integer snapshotVersion;
+
+    /** 实际调用渠道的商户标识，供后续动作及回调比对。 */
+    private String channelMerchantId;
+
     /**
      * 渠道编码，例如 MPGS。
      */

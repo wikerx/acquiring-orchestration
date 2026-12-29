@@ -9,13 +9,51 @@ import com.scott.payment.payment.service.PaymentChannelRouteService;
 import com.scott.payment.payment.service.dto.PaymentRouteResultDTO;
 import org.springframework.util.StringUtils;
 
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
+
 /**
  * 后续资金动作的原交易渠道身份恢复器。
  *
- * <p>退款、请款、撤销和增额授权必须沿用原交易渠道与 MID。优先使用创建时冻结的完整路由快照；
+ * <p>退款、请款、撤销和增额授权必须沿用原交易渠道与 MID。按创建时冻结的渠道和 MID 引用恢复执行参数；
  * 快照存在但损坏或与动作事实冲突时直接拒绝，禁止重新路由到当前配置造成跨渠道资金动作。</p>
  */
 final class OriginalTransactionRouteResolver {
+
+    /** 首版引用快照与无版本的历史完整快照分开解析。 */
+    private static final int REFERENCE_VERSION = 1;
+
+    /** 白名单限定交易表中的路由信息，新增执行字段不会自动进入持久化契约。 */
+    private record RouteReference(int snapshotVersion, String channelCode, Long channelId,
+                                  Long midConfigId, String midNo, String channelMerchantId) {
+    }
+
+    /** 只保存原渠道与 MID 身份，不复制请求地址或任意渠道元数据。 */
+    static String store(PaymentRouteResultDTO route) {
+        return JsonUtils.toJsonString(new RouteReference(REFERENCE_VERSION, route.getChannelCode(),
+                route.getChannelId(), route.getMidConfigId(), route.getMidNo(), channelMerchant(route)));
+    }
+
+    /** 按适配器的读取顺序冻结实际商户号，避免配置主键不变时误用其他商户的账户。 */
+    static String channelMerchant(PaymentRouteResultDTO route) {
+        if (route == null || !StringUtils.hasText(route.getChannelCode())) {
+            return null;
+        }
+        if (route.getSnapshotVersion() != null) {
+            return route.getChannelMerchantId();
+        }
+        Map<String, String> values = route.getMetadataValues() == null ? Map.of() : route.getMetadataValues();
+        return switch (route.getChannelCode().toUpperCase(Locale.ROOT)) {
+            case "MPGS" -> firstText(values.get("merchantId"), route.getMidNo());
+            case "SCOTT_CHANNEL_A" -> firstText(values.get("merchantId"), values.get("merchant_id"),
+                    values.get("channelMid"), values.get("mid"), route.getMidNo());
+            case "WPGJSON", "WPGXML" -> firstText(values.get("worldpayMerchantCode"), values.get("merchantCode"),
+                    values.get("channelMid"), values.get("merchantId"), values.get("merchantNo"), values.get("midNo"),
+                    route.getMidNo());
+            default -> route.getMidNo();
+        };
+    }
 
     /**
      * 阻止仅提供静态能力的类型被实例化。
@@ -34,22 +72,34 @@ final class OriginalTransactionRouteResolver {
         if (snapshot == null || !StringUtils.hasText(snapshot.getChannelCode()) || snapshot.getMidConfigId() == null) {
             throw new ServiceException(ApiResultEnum.ORIGINAL_TRANSACTION_REJECTED);
         }
-        if (hasFrozenRoute(sourceOperation)) {
-            // 完整冻结快照已经包含调用元数据，直接复用，避免读取已轮换的当前 MID 配置。
+        return resolveExecutionRoute(routeService, sourceOperation, snapshot);
+    }
+
+    /** 查单与后续资金动作使用同一份身份校验，绝不重新选路。 */
+    static PaymentRouteResultDTO resolveExecutionRoute(PaymentChannelRouteService routeService,
+                                                       TransactionOperationDO operation,
+                                                       PaymentRouteResultDTO snapshot) {
+        if (hasFrozenRoute(operation) && snapshot.getSnapshotVersion() == null) {
+            // 旧动作保留原执行环境，后续动作落库时仍只写引用。
             return snapshot;
         }
-        // 仅兼容没有完整历史快照的旧交易，按已保存的渠道/MID 身份恢复当前调用元数据。
-        return routeService.restore(
-                snapshot.getChannelCode(),
-                snapshot.getChannelId(),
-                snapshot.getMidConfigId(),
-                snapshot.getMidNo());
+        PaymentRouteResultDTO restored = routeService.restore(snapshot.getChannelCode(), snapshot.getChannelId(),
+                snapshot.getMidConfigId(), snapshot.getMidNo());
+        if (snapshot.getSnapshotVersion() != null && (restored == null
+                || !snapshot.getChannelCode().equalsIgnoreCase(restored.getChannelCode())
+                || !snapshot.getChannelId().equals(restored.getChannelId())
+                || !snapshot.getMidConfigId().equals(restored.getMidConfigId())
+                || !snapshot.getMidNo().equals(restored.getMidNo())
+                || !Objects.equals(channelMerchant(snapshot), channelMerchant(restored)))) {
+            throw new ServiceException(ApiResultEnum.ORIGINAL_TRANSACTION_REJECTED);
+        }
+        return restored;
     }
 
     /**
      * 在主单短事务建立前完成原交易路由恢复。
      *
-     * <p>完整冻结快照只做本地解析；旧交易需要读取当前渠道与 MID 配置时，也必须在持有原订单
+     * <p>历史完整快照只做本地解析。引用快照需要读取原渠道与 MID 配置时，也必须在持有原订单
      * 行锁之前完成。原交易不可继续属于可持久化的业务拒绝，因此转换为规划结果而不是直接吞掉。</p>
      *
      * @param routeService 原渠道与 MID 恢复服务
@@ -138,6 +188,13 @@ final class OriginalTransactionRouteResolver {
                 || !StringUtils.hasText(snapshot.getChannelCode())
                 || snapshot.getChannelId() == null
                 || snapshot.getMidConfigId() == null) {
+            throw new ServiceException(ApiResultEnum.ORIGINAL_TRANSACTION_REJECTED);
+        }
+        if (snapshot.getSnapshotVersion() != null
+                && (snapshot.getSnapshotVersion() != REFERENCE_VERSION || !StringUtils.hasText(snapshot.getMidNo())
+                || !StringUtils.hasText(snapshot.getChannelMerchantId())
+                || sourceOperation.getChannelId() == null || sourceOperation.getChannelMidConfigId() == null
+                || !StringUtils.hasText(sourceOperation.getChannelCode()))) {
             throw new ServiceException(ApiResultEnum.ORIGINAL_TRANSACTION_REJECTED);
         }
         if (StringUtils.hasText(sourceOperation.getChannelCode())

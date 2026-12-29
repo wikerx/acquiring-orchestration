@@ -35,9 +35,12 @@ public final class HostedWalletSimulationClient implements HostedWalletSimulator
     /** 将订单号、金额、币种和支付方式发送至模拟渠道，同时登记回跳与通知地址。 */
     @Override
     public Result prepare(Order order, String returnUrl, String notifyUrl) {
+        if (order.countryCode() == null || !order.countryCode().matches("[A-Z]{2}")) {
+            throw new SimulationUnavailable();
+        }
         JSONObject data = checked(post(order, "", Map.of(
                 "merchantOrderNo", order.number(), "amount", order.amount(), "currency", order.currency(),
-                "countryCode", "US", "paymentMethod", order.method(), "walletMode", MODE,
+                "countryCode", order.countryCode(), "paymentMethod", order.method(), "walletMode", MODE,
                 "returnUrl", returnUrl, "notifyUrl", notifyUrl, "expiresInSeconds", 600)), order);
         if (!returnUrl.equals(data.getString("returnUrl")) || !notifyUrl.equals(data.getString("notifyUrl"))) {
             throw new SimulationUnavailable();

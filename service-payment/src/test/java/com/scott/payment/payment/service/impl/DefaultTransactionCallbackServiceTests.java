@@ -14,6 +14,7 @@ import com.scott.payment.payment.domain.state.PaymentProcessStageEnum;
 import com.scott.payment.payment.domain.state.PaymentTransactionStatusEnum;
 import com.scott.payment.payment.domain.state.PaymentTransactionTypeEnum;
 import com.scott.payment.payment.entity.TransactionChannelCallbackDO;
+import com.scott.payment.payment.entity.TransactionChannelRequestDO;
 import com.scott.payment.payment.entity.TransactionEventOutboxDO;
 import com.scott.payment.payment.entity.TransactionOperationDO;
 import com.scott.payment.payment.entity.TransactionOrderDO;
@@ -210,8 +211,10 @@ class DefaultTransactionCallbackServiceTests {
         when(callbackMapper.insertLogical(any())).thenReturn(1);
         when(callbackMapper.updateProcessResultLogical(anyString(), any(), any(), any(), anyString(),
                 any(), any(), any(), anyString(), any(), any())).thenReturn(1);
+        when(recordService.findOriginalChannelRequestForQueryPrimary(any()))
+                .thenAnswer(call -> originalRequest(call.getArgument(0)));
         when(recordService.findOperationByChannelTransaction(
-                "202607141000000000001", "CH202607141000000000001")).thenReturn(operation());
+                "MPGS", "202607141000000000001", "CH202607141000000000001")).thenReturn(operation());
         when(recordService.findOrder(any(LocalDateTime.class), eq("OP202607141000000000001"))).thenReturn(order());
         when(recordService.completeByChannelCallback(any(), any(), anyString(),
                 eq(PaymentTransactionStatusEnum.SUCCESS.getCode()), any(), any(),
@@ -268,8 +271,10 @@ class DefaultTransactionCallbackServiceTests {
         when(callbackMapper.insertLogical(any())).thenReturn(1);
         when(callbackMapper.updateProcessResultLogical(anyString(), any(), any(), any(), anyString(),
                 any(), any(), any(), anyString(), any(), any())).thenReturn(1);
+        when(recordService.findOriginalChannelRequestForQueryPrimary(any()))
+                .thenAnswer(call -> originalRequest(call.getArgument(0)));
         when(recordService.findOperationByChannelTransaction(
-                "202607141000000000001", "CH202607141000000000001")).thenReturn(operation());
+                "MPGS", "202607141000000000001", "CH202607141000000000001")).thenReturn(operation());
         when(recordService.findOrder(transactionDateTime, "OP202607141000000000001")).thenReturn(order());
         when(recordService.completeByChannelCallback(any(), any(), anyString(),
                 eq(PaymentTransactionStatusEnum.SUCCESS.getCode()), any(), any(),
@@ -318,8 +323,10 @@ class DefaultTransactionCallbackServiceTests {
                 .thenReturn(null, existed);
         when(callbackMapper.insertLogical(any()))
                 .thenThrow(new DuplicateKeyException("callback idempotency key conflict"));
+        when(recordService.findOriginalChannelRequestForQueryPrimary(any()))
+                .thenAnswer(call -> originalRequest(call.getArgument(0)));
         when(recordService.findOperationByChannelTransaction(
-                "202607141000000000001", "CH202607141000000000001")).thenReturn(operation());
+                "MPGS", "202607141000000000001", "CH202607141000000000001")).thenReturn(operation());
         when(recordService.findOrder(transactionDateTime, "OP202607141000000000001")).thenReturn(order());
         DefaultTransactionCallbackService callbackService = new DefaultTransactionCallbackService(
                 callbackLogMapper,
@@ -354,8 +361,10 @@ class DefaultTransactionCallbackServiceTests {
         when(callbackMapper.insertLogical(any())).thenReturn(1);
         when(callbackMapper.updateProcessResultLogical(anyString(), any(), any(), any(), anyString(),
                 any(), any(), any(), anyString(), any(), any())).thenReturn(0);
+        when(recordService.findOriginalChannelRequestForQueryPrimary(any()))
+                .thenAnswer(call -> originalRequest(call.getArgument(0)));
         when(recordService.findOperationByChannelTransaction(
-                "202607141000000000001", "CH202607141000000000001")).thenReturn(operation());
+                "MPGS", "202607141000000000001", "CH202607141000000000001")).thenReturn(operation());
         when(recordService.findOrder(transactionDateTime, "OP202607141000000000001")).thenReturn(order());
         when(recordService.completeByChannelCallback(any(), any(), anyString(),
                 eq(PaymentTransactionStatusEnum.SUCCESS.getCode()), any(), any(),
@@ -377,8 +386,54 @@ class DefaultTransactionCallbackServiceTests {
     }
 
     /**
-     * MPGS 成功回调应通过 order.id 和 transaction.id 定位动作单，并调用交易记录服务推进成功终态。
+     * 金额、归属或原请求证据不符时保留待确认，不调用资金终态写入或发布通知。
      */
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {
+            "amount", "currency", "missing", "orderTotal", "mid", "type", "channel", "request", "notSent"
+    })
+    void shouldLeaveInconsistentMpgsMoneyPendingWithoutPublishing(String conflict) {
+        TransactionChannelCallbackMapper callbackMapper = mock(TransactionChannelCallbackMapper.class);
+        TransactionRecordService recordService = mock(TransactionRecordService.class);
+        when(callbackMapper.insertLogical(any(TransactionChannelCallbackDO.class))).thenReturn(1);
+        when(callbackMapper.updateProcessResultLogical(anyString(), any(), any(), any(), anyString(),
+                any(), any(), any(), anyString(), any(), any()))
+                .thenReturn(1);
+        var action = operation();
+        var request = originalRequest(action);
+        when(recordService.findOriginalChannelRequestForQueryPrimary(action)).thenReturn(request);
+        when(recordService.findOperationByChannelTransaction("MPGS", "202607141000000000001", "CH202607141000000000001"))
+                .thenReturn(action);
+        when(recordService.findOrder(LocalDateTime.of(2026, 7, 14, 10, 0), "OP202607141000000000001"))
+                .thenReturn(order());
+        CapturingEventOutboxService eventOutboxService = new CapturingEventOutboxService();
+        DefaultTransactionCallbackService callbackService = new DefaultTransactionCallbackService(
+                mock(TransactionChannelCallbackLogMapper.class),
+                callbackMapper,
+                recordService,
+                eventOutboxService,
+                new TransactionShardingKeyParser());
+
+        TransactionChannelCallbackCommandDTO command = callbackCommand();
+        switch (conflict) {
+            case "amount" -> command.setAmount(new BigDecimal("1.23"));
+            case "currency" -> command.setCurrency("EUR");
+            case "missing" -> command.setAmount(null);
+            case "orderTotal" -> command.getExtension().remove("moneySource");
+            case "mid" -> command.getExtension().put("merchant", "OTHER");
+            case "type" -> command.getExtension().put("transactionType", "REFUND");
+            case "channel" -> action.setChannelCode("WPGXML");
+            case "request" -> request.setChannelMidConfigId(2002L);
+            case "notSent" -> request.setRequestStatus("INIT");
+            default -> throw new AssertionError(conflict);
+        }
+        assertThat(callbackService.recordChannelCallback(command).getProcessResult()).isEqualTo("PENDING_STATE_MAPPING");
+        verify(recordService, never()).completeByChannelCallback(any(), any(), anyString(), anyString(),
+                any(), any(), any(), any(), any());
+        assertThat(eventOutboxService.eventDO).isNull();
+    }
+
+    /** MPGS 双号、动作和金额一致时，成功回调落终态并发布一次通知。 */
     @Test
     void shouldProcessMpgsApprovedCallbackByChannelOrderAndTransactionId() {
         TransactionChannelCallbackMapper callbackMapper = mock(TransactionChannelCallbackMapper.class);
@@ -387,7 +442,9 @@ class DefaultTransactionCallbackServiceTests {
         when(callbackMapper.updateProcessResultLogical(anyString(), any(), any(), any(), anyString(),
                 any(), any(), any(), anyString(), any(), any()))
                 .thenReturn(1);
-        when(recordService.findOperationByChannelTransaction("202607141000000000001", "CH202607141000000000001"))
+        when(recordService.findOriginalChannelRequestForQueryPrimary(any()))
+                .thenAnswer(call -> originalRequest(call.getArgument(0)));
+        when(recordService.findOperationByChannelTransaction("MPGS", "202607141000000000001", "CH202607141000000000001"))
                 .thenReturn(operation());
         when(recordService.findOrder(LocalDateTime.of(2026, 7, 14, 10, 0), "OP202607141000000000001"))
                 .thenReturn(order());
@@ -425,14 +482,18 @@ class DefaultTransactionCallbackServiceTests {
         String id = fundsBody + LuhnMod10Utils.calculateCheckDigit(fundsBody);
         var originalTime = LocalDateTime.of(2026, 9, 30, 23, 59, 59, 999_000_000);
         var operation = operation();
+        operation.setChannelOrderNo(checkoutAnchor);
         operation.setTransactionId(id);
         operation.setTransactionDateTime(originalTime);
         operation.setOperationId("OP202609302359599990001");
         when(callbackMapper.insertLogical(any(TransactionChannelCallbackDO.class))).thenReturn(1);
         when(callbackMapper.updateProcessResultLogical(anyString(), any(), any(), any(), anyString(),
                 any(), any(), any(), anyString(), any(), any())).thenReturn(1);
+        when(recordService.findOriginalChannelRequestForQueryPrimary(operation)).thenReturn(originalRequest(operation));
         when(recordService.findOperationByTrustedMpgsCallback(eq(checkoutAnchor), anyString())).thenReturn(operation);
-        when(recordService.findOrder(originalTime, operation.getOperationId())).thenReturn(order());
+        var original = order();
+        original.setOperationId(operation.getOperationId());
+        when(recordService.findOrder(originalTime, operation.getOperationId())).thenReturn(original);
         when(recordService.completeByChannelCallback(any(), any(), anyString(), eq(PaymentTransactionStatusEnum.SUCCESS.getCode()),
                 any(), any(), eq("AUTHORIZED"), eq("00"), eq("Approved"))).thenReturn(true);
         var events = new CapturingEventOutboxService();
@@ -491,7 +552,9 @@ class DefaultTransactionCallbackServiceTests {
                 .thenReturn(1);
         TransactionOperationDO operationDO = operation();
         operationDO.setTransactionType(PaymentTransactionTypeEnum.PAYMENT.getCode());
-        when(recordService.findOperationByChannelTransaction("202607141000000000001", "CH202607141000000000001"))
+        when(recordService.findOriginalChannelRequestForQueryPrimary(any()))
+                .thenAnswer(call -> originalRequest(call.getArgument(0)));
+        when(recordService.findOperationByChannelTransaction("WPGXML", "202607141000000000001", "CH202607141000000000001"))
                 .thenReturn(operationDO);
         when(recordService.findOrder(LocalDateTime.of(2026, 7, 14, 10, 0), "OP202607141000000000001"))
                 .thenReturn(order());
@@ -548,7 +611,9 @@ class DefaultTransactionCallbackServiceTests {
         when(callbackMapper.updateProcessResultLogical(anyString(), any(), any(), any(), anyString(),
                 any(), any(), any(), anyString(), any(), any()))
                 .thenReturn(1);
-        when(recordService.findOperationByChannelTransaction("202607141000000000001", "CH202607141000000000001"))
+        when(recordService.findOriginalChannelRequestForQueryPrimary(any()))
+                .thenAnswer(call -> originalRequest(call.getArgument(0)));
+        when(recordService.findOperationByChannelTransaction("MPGS", "202607141000000000001", "CH202607141000000000001"))
                 .thenReturn(operation());
         when(recordService.findOrder(LocalDateTime.of(2026, 7, 14, 10, 0), "OP202607141000000000001"))
                 .thenReturn(order());
@@ -592,6 +657,7 @@ class DefaultTransactionCallbackServiceTests {
 
         assertThat(resultDTO.getCallbackStatus()).isEqualTo("FAILED");
         assertThat(resultDTO.getFailReason()).isEqualTo("transaction_id can not be resolved from callback");
+        verify(recordService, never()).findSourceOperationByTransactionId(anyString());
         verify(recordService, never()).completeByChannelCallback(any(), any(), anyString(),
                 anyString(), any(), any(), any(), any(), any());
     }
@@ -655,8 +721,10 @@ class DefaultTransactionCallbackServiceTests {
         when(callbackMapper.insertLogical(any(TransactionChannelCallbackDO.class))).thenReturn(1);
         when(callbackMapper.updateProcessResultLogical(anyString(), any(), any(), any(), anyString(),
                 any(), any(), any(), anyString(), any(), any())).thenReturn(1);
+        when(recordService.findOriginalChannelRequestForQueryPrimary(any()))
+                .thenAnswer(call -> originalRequest(call.getArgument(0)));
         when(recordService.findOperationByChannelTransaction(
-                "202607141000000000001", "CH202607141000000000001")).thenReturn(operation());
+                "MPGS", "202607141000000000001", "CH202607141000000000001")).thenReturn(operation());
         when(recordService.findOrder(LocalDateTime.of(2026, 7, 14, 10, 0), "OP202607141000000000001"))
                 .thenReturn(order());
         when(recordService.completeByChannelCallback(any(), any(), anyString(),
@@ -696,6 +764,11 @@ class DefaultTransactionCallbackServiceTests {
         commandDTO.setCallbackEventId("CH202607141000000000001");
         commandDTO.setChannelOrderNo("202607141000000000001");
         commandDTO.setChannelTransactionId("CH202607141000000000001");
+        commandDTO.getExtension().put("moneySource", "TRANSACTION");
+        commandDTO.getExtension().put("merchant", "MID-1");
+        commandDTO.setAmount(new BigDecimal("12.340"));
+        commandDTO.setCurrency("USD");
+        commandDTO.getExtension().put("transactionType", "AUTHORIZATION");
         commandDTO.setRawChannelStatus("AUTHORIZED");
         commandDTO.setChannelTradeStatus(ChannelTradeStatus.AUTHORIZED.getCode());
         commandDTO.setChannelResponseCode("00");
@@ -709,6 +782,9 @@ class DefaultTransactionCallbackServiceTests {
     private TransactionOperationDO operation() {
         TransactionOperationDO operationDO = new TransactionOperationDO();
         operationDO.setId(1L);
+        operationDO.setChannelCode("MPGS");
+        operationDO.setChannelId(101L);
+        operationDO.setChannelMidConfigId(1001L);
         operationDO.setOperationId("OP202607141000000000001");
         operationDO.setTransactionId("202607141000000000001");
         operationDO.setChannelOrderNo("202607141000000000001");
@@ -726,6 +802,23 @@ class DefaultTransactionCallbackServiceTests {
         return operationDO;
     }
 
+    private TransactionChannelRequestDO originalRequest(TransactionOperationDO action) {
+        TransactionChannelRequestDO request = new TransactionChannelRequestDO();
+        request.setChannelMatchFlag(0);
+        request.setRequestStatus("SENT");
+        request.setChannelCode(action.getChannelCode());
+        request.setChannelId(action.getChannelId());
+        request.setChannelMidConfigId(action.getChannelMidConfigId());
+        request.setTransactionId(action.getTransactionId());
+        request.setOperationId(action.getOperationId());
+        request.setTransactionType(action.getTransactionType());
+        request.setChannelOrderNo(action.getChannelOrderNo());
+        request.setChannelTransactionId(action.getChannelTransactionId());
+        request.setRequestAmount(action.getTransactionAmount());
+        request.setRequestCurrency(action.getTransactionCurrency());
+        return request;
+    }
+
     private TransactionOrderDO order() {
         TransactionOrderDO orderDO = new TransactionOrderDO();
         orderDO.setOperationId("OP202607141000000000001");
@@ -735,6 +828,7 @@ class DefaultTransactionCallbackServiceTests {
         orderDO.setTransactionStatus(PaymentTransactionStatusEnum.PROCESSING.getCode());
         orderDO.setTransactionCurrency("USD");
         orderDO.setTransactionAmount(new BigDecimal("12.34"));
+        orderDO.setChannelMerchantId("MID-1");
         orderDO.setCurrencyExponent(2);
         orderDO.setTransactionDateTime(LocalDateTime.of(2026, 7, 14, 10, 0));
         orderDO.setVersion(0);

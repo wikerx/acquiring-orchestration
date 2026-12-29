@@ -223,7 +223,7 @@ class PaymentApiClientTests {
     @Test
     void shouldNormalizeRefundAmountToTwoDecimalPlaces() {
         responseStatus.set(201);
-        responseBody.set(refundResponse());
+        responseBody.set(refundResponse().replace("10.25", "8.85").replace("USD", "HKD"));
         PaymentApiClient client = paymentClient(properties());
         ChannelPaymentRequest request = new ChannelPaymentRequest();
         request.setTransactionType("REFUND");
@@ -405,6 +405,21 @@ class PaymentApiClientTests {
                     assertThat(exception.getResponseEvidence().getResponseBodyJsonMasked())
                             .doesNotContain("4111111111111111", "\"123\"");
                 });
+    }
+
+    /** 同步成功必须证明本次退款金额和币种，缺失或冲突交由后续查单确认。 */
+    @Test
+    void shouldKeepUnprovenRefundSuccessUncertain() {
+        responseStatus.set(201);
+        String success = refundResponse().replace("10.25", "0.7800");
+        for (String invalid : java.util.List.of(refundResponse(), success.replace("USD", "HKD"),
+                success.replace(",\"amount\":0.7800", ""), success.replace("\"currency\":\"USD\",", ""))) {
+            responseBody.set(invalid);
+            assertThatThrownBy(() -> paymentClient(properties()).execute(refundRequest()))
+                    .isInstanceOf(ChannelResponseException.class);
+        }
+        responseBody.set(success);
+        assertThat(paymentClient(properties()).execute(refundRequest()).getChannelTradeStatus()).isEqualTo("SUCCESS");
     }
 
     private ChannelPaymentRequest refundRequest() {

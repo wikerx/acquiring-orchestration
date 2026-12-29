@@ -398,6 +398,11 @@ public class DefaultPaymentChannelRouteService implements PaymentChannelRouteSer
                 || !isActive(now, midConfig.getEffectiveTime(), midConfig.getExpireTime())) {
             rejectOriginalTransaction("original channel MID is unavailable", channelCode, channelId, midConfigId);
         }
+        if ((channelId != null && !channelId.equals(midConfig.getChannelId()))
+                || (StringUtils.hasText(midConfig.getChannelCode())
+                && !normalizedChannelCode.equals(normalize(midConfig.getChannelCode())))) {
+            rejectOriginalTransaction("original MID belongs to another channel", channelCode, channelId, midConfigId);
+        }
         Long resolvedChannelId = channelId == null ? midConfig.getChannelId() : channelId;
         ChannelInfoDO channelInfo = resolvedChannelId == null ? null : channelInfoMapper.selectById(resolvedChannelId);
         if (channelInfo == null

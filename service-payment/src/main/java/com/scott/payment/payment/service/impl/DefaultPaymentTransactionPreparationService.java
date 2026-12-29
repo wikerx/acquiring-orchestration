@@ -748,7 +748,7 @@ public class DefaultPaymentTransactionPreparationService implements PaymentTrans
             riskCompensationManaged.set(true);
             riskReservationCompensation.register(commandDTO, plan.riskDecisionDTO());
         }
-        acquireMerchantOrderFlow(commandDTO, plan.transactionType(), plan.merchantOrderFlowKey(), now);
+        acquireMerchantOrderFlow(commandDTO, plan.transactionType(), plan.merchantOrderFlowKey(), plan.resultDTO(), now);
         log.info("支付幂等占位成功, event: PAYMENT_IDEMPOTENCY_BEGIN_OK, stage: IDEMPOTENCY_BEGIN, traceId: {}, merchantId: {}, merchantOrderNo: {}, transactionType: {}, idempotencyKey: {}",
                 TraceContext.getTraceId(),
                 commandDTO.getMerchantId(),
@@ -930,6 +930,7 @@ public class DefaultPaymentTransactionPreparationService implements PaymentTrans
     private void acquireMerchantOrderFlow(PaymentCreateCommandDTO commandDTO,
                                           String transactionType,
                                           String merchantOrderFlowKey,
+                                          PaymentCreateResultDTO owner,
                                           LocalDateTime now) {
         TransactionIdempotencyDO flowRecord = transactionIdempotencyService.newProcessingRecord(
                 MERCHANT_ORDER_FLOW_SCOPE,
@@ -942,6 +943,9 @@ public class DefaultPaymentTransactionPreparationService implements PaymentTrans
                 DEFAULT_TIME_ZONE,
                 commandDTO.getRequestFingerprint(),
                 now);
+        // 首次占用与失败接管均直接绑定新动作，避免出现无持有者的写入窗口。
+        flowRecord.setOperationId(owner.getOperationId());
+        flowRecord.setTransactionId(owner.getTransactionId());
         if (transactionIdempotencyService.tryBegin(flowRecord)) {
             return;
         }

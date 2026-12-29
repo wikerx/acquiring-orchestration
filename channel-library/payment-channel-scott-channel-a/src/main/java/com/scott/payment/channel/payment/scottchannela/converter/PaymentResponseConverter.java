@@ -69,6 +69,10 @@ public class PaymentResponseConverter {
                 && ChannelTradeStatus.FAILED == mapStatus(request, data.getStatus());
         if (successfulHttpStatus && !definitiveFailure) {
             validateSuccessfulResponse(request, data, root.getCode());
+            if (ChannelCapability.REFUND.getCode().equals(normalize(request.getTransactionType()))
+                    && ChannelTradeStatus.SUCCESS == mapStatus(request, data.getStatus())) {
+                validateRefundMoney(request, data);
+            }
         }
         String responseStatus = data == null ? null : firstText(data.getStatus(), processingCode(root.getCode()));
         String responseCode = firstText(data == null ? null : data.getResponseCode(), root.getCode(),
@@ -80,6 +84,19 @@ public class PaymentResponseConverter {
                 root.getMessage(), status, deterministicRejection);
         addRawEvidence(result, data, status);
         return result;
+    }
+
+    /**
+     * 同步成功按本次退款的主币种金额核对，部分退款不能与原支付总额比较。
+     * 证据不足沿用渠道响应异常处理，保留请求供查单确认。
+     */
+    private void validateRefundMoney(ChannelPaymentRequest request, TransactionResponsePayload data) {
+        if (request.getAmount() == null || data.getAmount() == null
+                || request.getAmount().compareTo(data.getAmount()) != 0
+                || !StringUtils.hasText(request.getCurrency()) || !StringUtils.hasText(data.getCurrency())
+                || !request.getCurrency().trim().equalsIgnoreCase(data.getCurrency().trim())) {
+            throw new ChannelResponseException("ScottChannelA refund amount or currency is unconfirmed");
+        }
     }
 
     /**

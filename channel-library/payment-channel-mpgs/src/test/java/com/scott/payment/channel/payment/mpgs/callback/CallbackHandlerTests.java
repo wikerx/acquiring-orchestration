@@ -35,8 +35,25 @@ class CallbackHandlerTests {
         assertThat(result.getChannelTradeStatus()).isEqualTo(ChannelTradeStatus.SUCCESS.getCode());
         assertThat(result.getChannelResponseCode()).isEqualTo("00");
         assertThat(result.getRawChannelStatus()).isEqualTo("AUTHORIZED");
+        assertThat(result.getExtension()).doesNotContainKey("moneySource");
         assertThat(result.getAmount()).isEqualByComparingTo("1.00");
         assertThat(result.getCurrency()).isEqualTo("USD");
+    }
+
+    /** 部分退款以动作金额和渠道商户号作为财务证据。 */
+    @Test
+    void shouldIdentifyTransactionMoneyAndMerchantForRefund() {
+        ChannelCallbackResult event = handler.handle(request("""
+                {
+                  "merchant": "MID-A", "result": "SUCCESS",
+                  "order": {"id": "ORDER", "amount": "99.00", "currency": "USD"},
+                  "transaction": {"id": "ACTION", "type": "REFUND", "amount": "8.25", "currency": "USD"},
+                  "response": {"gatewayCode": "APPROVED", "acquirerCode": "00"}
+                }
+                """));
+        assertThat(event.getAmount()).isEqualByComparingTo("8.25");
+        assertThat(event.getExtension()).containsEntry("merchant", "MID-A")
+                .containsEntry("transactionType", "REFUND").containsEntry("moneySource", "TRANSACTION");
     }
 
     /**

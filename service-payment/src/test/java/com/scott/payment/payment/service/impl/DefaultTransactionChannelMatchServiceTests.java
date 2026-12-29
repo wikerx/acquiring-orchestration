@@ -104,6 +104,21 @@ class DefaultTransactionChannelMatchServiceTests {
     }
 
     @Test
+    void shouldKeepScottRefundPendingWhenQueryDoesNotConfirmMoney() {
+        var operation = pendingOperation();
+        operation.setTransactionType("REFUND");
+        operation.setChannelCode("SCOTT_CHANNEL_A");
+        operation.setChannelTransactionId("CMR-KNOWN");
+        var records = new InMemoryRecordService(operation, originalRequest(operation));
+        var invoke = new QueryCaptureInvokeService(ChannelTradeStatus.SUCCESS);
+        var result = matchService(records, invoke, new CapturingMatchResultTransactionService(records))
+                .matchOne(operation.getTransactionId(), TRANSACTION_TIME);
+        assertThat(invoke.queryInvokeCount.get()).isOne();
+        assertThat(result.getPendingCount()).isOne();
+        assertThat(records.completeAttemptCount).isZero();
+    }
+
+    @Test
     void shouldCarryOriginalTransactionTypeIntoChannelQuery() {
         TransactionOperationDO operationDO = pendingOperation();
         operationDO.setTransactionType(PaymentTransactionTypeEnum.CAPTURE.getCode());
@@ -116,6 +131,54 @@ class DefaultTransactionChannelMatchServiceTests {
 
         assertThat(invokeService.lastRequest.getExtension())
                 .containsEntry("originalTransactionType", PaymentTransactionTypeEnum.CAPTURE.getCode());
+    }
+
+    @Test
+    void shouldRestoreOnlyTheOriginalMidFromReferenceWithoutCopyingCredentials() {
+        var operation = pendingOperation();
+        operation.setChannelId(101L);
+        operation.setChannelMidConfigId(1001L);
+        var route = PaymentRouteResultDTO.routed("MPGS");
+        route.setChannelId(101L);
+        route.setMidConfigId(1001L);
+        route.setMidNo("MID-A");
+        route.getMetadataValues().put("merchantId", "MERCHANT-A");
+        route.getMetadataValues().put("password", "fixture-original");
+        operation.setChannelRouteSnapshotJson(OriginalTransactionRouteResolver.store(route));
+        assertThat(operation.getChannelRouteSnapshotJson()).doesNotContain("password", "fixture-original");
+        var routes = mock(PaymentChannelRouteService.class);
+        when(routes.restore("MPGS", 101L, 1001L, "MID-A")).thenReturn(route);
+        route.getMetadataValues().put("password", "fixture-replaced");
+        assertThat(OriginalTransactionRouteResolver.restore(routes, null, operation).getMetadataValues())
+                .containsEntry("password", "fixture-replaced");
+        route.getMetadataValues().put("merchantId", "MERCHANT-B");
+        assertThatThrownBy(() -> OriginalTransactionRouteResolver.restore(routes, null, operation))
+                .isInstanceOf(ServiceException.class);
+        route.getMetadataValues().put("merchantId", "MERCHANT-A");
+        route.setMidNo("MID-B");
+        assertThatThrownBy(() -> OriginalTransactionRouteResolver.restore(routes, null, operation))
+                .isInstanceOf(ServiceException.class);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"SCOTT_CHANNEL_A,merchant_id", "WPGJSON,worldpayMerchantCode",
+            "WPGXML,merchantNo"})
+    void shouldRejectChangedMerchantOnSameMid(String channel, String key) {
+        var operation = pendingOperation();
+        operation.setChannelCode(channel);
+        operation.setChannelId(101L);
+        operation.setChannelMidConfigId(1001L);
+        var route = PaymentRouteResultDTO.routed(channel);
+        route.setChannelId(101L);
+        route.setMidConfigId(1001L);
+        route.setMidNo("MID-A");
+        route.getMetadataValues().put(key, "FIRST");
+        operation.setChannelRouteSnapshotJson(OriginalTransactionRouteResolver.store(route));
+        var routes = mock(PaymentChannelRouteService.class);
+        when(routes.restore(channel, 101L, 1001L, "MID-A")).thenReturn(route);
+        route.getMetadataValues().put(key, "SECOND");
+        assertThatThrownBy(() -> OriginalTransactionRouteResolver.restore(routes, null, operation))
+                .isInstanceOf(ServiceException.class);
     }
 
     @Test
@@ -1159,7 +1222,8 @@ class DefaultTransactionChannelMatchServiceTests {
          * 通过预置记录模拟渠道标识反查命中。
          */
         @Override
-        public TransactionOperationDO findOperationByChannelTransaction(String channelOrderNo, String channelTransactionId) {
+        public TransactionOperationDO findOperationByChannelTransaction(
+            String channelCode, String channelOrderNo, String channelTransactionId) {
             return operation;
         }
 

@@ -1,6 +1,7 @@
 package com.scott.payment.payment.service.impl;
 
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
+import com.scott.payment.component.db.sharding.TransactionPrimaryRouteScope;
 import com.scott.payment.payment.entity.TransactionIdempotencyDO;
 import com.scott.payment.payment.mapper.TransactionIdempotencyMapper;
 import com.scott.payment.payment.domain.state.PaymentTransactionStatusEnum;
@@ -168,18 +169,19 @@ public class DefaultTransactionIdempotencyService implements TransactionIdempote
                                         TransactionIdempotencyDO replacement) {
         if (existingRecord == null
                 || replacement == null
+                || replacement.getOperationId() == null || replacement.getTransactionId() == null
                 || existingRecord.getId() == null
                 || existingRecord.getVersion() == null) {
             return false;
         }
-        // 重启失败流时必须清除上一笔交易身份和结果，避免新请求复用旧 transactionId/快照。
+        // 在同一条条件更新内切换持有者并清除旧结果，旧动作无法再推进订单流。
         int affectedRows = idempotencyMapper.update(null, Wrappers.<TransactionIdempotencyDO>lambdaUpdate()
                 .set(TransactionIdempotencyDO::getMerchantId, replacement.getMerchantId())
                 .set(TransactionIdempotencyDO::getMerchantOrderNo, replacement.getMerchantOrderNo())
                 .set(TransactionIdempotencyDO::getMerchantOrderId, replacement.getMerchantOrderId())
                 .set(TransactionIdempotencyDO::getTransactionType, replacement.getTransactionType())
-                .set(TransactionIdempotencyDO::getTransactionId, null)
-                .set(TransactionIdempotencyDO::getOperationId, null)
+                .set(TransactionIdempotencyDO::getTransactionId, replacement.getTransactionId())
+                .set(TransactionIdempotencyDO::getOperationId, replacement.getOperationId())
                 .set(TransactionIdempotencyDO::getTransactionStatus, PaymentTransactionStatusEnum.PROCESSING.getCode())
                 .set(TransactionIdempotencyDO::getRequestAmount, null)
                 .set(TransactionIdempotencyDO::getRequestCurrency, null)
@@ -250,7 +252,21 @@ public class DefaultTransactionIdempotencyService implements TransactionIdempote
                          BigDecimal transactionAmount,
                          String transactionCurrency,
                          String resultSnapshot) {
-        // 首次完成写入业务身份和返回快照；同终态重放允许刷新快照，异终态覆盖被条件拒绝。
+        boolean orderFlow = MERCHANT_ORDER_FLOW_SCOPE.equals(scope);
+        Integer ownerVersion = null;
+        if (orderFlow) {
+            // 单次动作仍可保存自身结果。订单流已被接管时，迟到结果不得修改共享行。
+            TransactionIdempotencyDO owner;
+            try (TransactionPrimaryRouteScope ignored = TransactionPrimaryRouteScope.open()) {
+                owner = find(scope, key).orElse(null);
+            }
+            if (owner == null || operationId == null || transactionId == null || owner.getVersion() == null
+                    || !operationId.equals(owner.getOperationId()) || !transactionId.equals(owner.getTransactionId())) {
+                return;
+            }
+            ownerVersion = owner.getVersion();
+        }
+        // 读后仍可能发生终态同步或接管。版本竞争失败时保留新事实，不重试覆盖。
         idempotencyMapper.update(null, Wrappers.<TransactionIdempotencyDO>lambdaUpdate()
                 .set(TransactionIdempotencyDO::getOperationId, operationId)
                 .set(TransactionIdempotencyDO::getTransactionId, transactionId)
@@ -262,6 +278,9 @@ public class DefaultTransactionIdempotencyService implements TransactionIdempote
                 .setSql("version = version + 1")
                 .eq(TransactionIdempotencyDO::getIdempotencyScope, scope)
                 .eq(TransactionIdempotencyDO::getIdempotencyKey, key)
+                .eq(orderFlow, TransactionIdempotencyDO::getOperationId, operationId)
+                .eq(orderFlow, TransactionIdempotencyDO::getTransactionId, transactionId)
+                .eq(orderFlow, TransactionIdempotencyDO::getVersion, ownerVersion)
                 .and(wrapper -> wrapper
                         .notIn(TransactionIdempotencyDO::getTransactionStatus,
                                 PaymentTransactionStatusEnum.SUCCESS.getCode(), PaymentTransactionStatusEnum.FAILED.getCode())

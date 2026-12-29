@@ -2182,7 +2182,8 @@ class PaymentTransactionServiceImplTests {
          * 仅在固定渠道订单号和渠道交易号同时匹配时返回源动作单。
          */
         @Override
-        public TransactionOperationDO findOperationByChannelTransaction(String channelOrderNo, String channelTransactionId) {
+        public TransactionOperationDO findOperationByChannelTransaction(
+            String channelCode, String channelOrderNo, String channelTransactionId) {
             if (!SOURCE_TRANSACTION_ID.equals(channelOrderNo) || !SOURCE_CHANNEL_TRANSACTION_ID.equals(channelTransactionId)) {
                 return null;
             }
