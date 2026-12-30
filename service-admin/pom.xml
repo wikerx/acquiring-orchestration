@@ -149,6 +149,17 @@
             <artifactId>h2</artifactId>
             <scope>test</scope>
         </dependency>
+        <!--仅在隔离数据库回归账户锁、在途申请和流水序号的当前读。-->
+        <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>mysql</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
 
     <build>

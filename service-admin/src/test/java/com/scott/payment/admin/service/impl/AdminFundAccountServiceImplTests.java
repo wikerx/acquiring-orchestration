@@ -293,6 +293,7 @@ class AdminFundAccountServiceImplTests {
         MerchantFundAccountDO account = account();
         MerchantFundRechargeDO existing = recharge("PENDING_AUDIT", 10L, null);
         when(fixture.accountMapper.selectOne(any())).thenReturn(account);
+        when(fixture.accountMapper.selectByIdForUpdate(100L)).thenReturn(account);
         when(fixture.rechargeMapper.selectOne(any())).thenReturn(null);
         when(fixture.rechargeMapper.selectByRequestIdForUpdate("REQ-10001")).thenReturn(existing);
         when(fixture.merchantInfoMapper.selectList(any())).thenReturn(List.of(merchant()));
@@ -316,6 +317,7 @@ class AdminFundAccountServiceImplTests {
         MerchantFundAccountDO account = account();
         MerchantFundRechargeDO existing = recharge("PENDING_AUDIT", 10L, null);
         when(fixture.accountMapper.selectOne(any())).thenReturn(account);
+        when(fixture.accountMapper.selectByIdForUpdate(100L)).thenReturn(account);
         when(fixture.rechargeMapper.selectOne(any())).thenReturn(null);
         when(fixture.rechargeMapper.selectByRequestIdForUpdate("REQ-10001")).thenReturn(existing);
         doThrow(new DuplicateKeyException("duplicate request id"))
@@ -334,6 +336,7 @@ class AdminFundAccountServiceImplTests {
     void shouldRejectSubmitterAudit() {
         Fixture fixture = new Fixture();
         MerchantFundRechargeDO recharge = recharge("PENDING_AUDIT", 10L, null);
+        when(fixture.rechargeMapper.selectById(1L)).thenReturn(recharge);
         when(fixture.rechargeMapper.selectByIdForUpdate(1L)).thenReturn(recharge);
 
         assertThatThrownBy(() -> fixture.service.auditRecharge(1L, "同意", 10L, "提交人", "maker", AdminMerchantDataScope.all()))
@@ -349,6 +352,7 @@ class AdminFundAccountServiceImplTests {
     void shouldRejectSubmitterRecheck() {
         Fixture fixture = new Fixture();
         MerchantFundRechargeDO recharge = recharge("PENDING_RECHECK", 10L, 20L);
+        when(fixture.rechargeMapper.selectById(1L)).thenReturn(recharge);
         when(fixture.rechargeMapper.selectByIdForUpdate(1L)).thenReturn(recharge);
 
         assertThatThrownBy(() -> fixture.service.recheckRecharge(1L, "同意", 10L, "提交人", "maker", AdminMerchantDataScope.all()))
@@ -364,6 +368,7 @@ class AdminFundAccountServiceImplTests {
     void shouldRequireThreeDifferentOperatorsForNormalAccount() {
         Fixture fixture = new Fixture();
         MerchantFundRechargeDO recharge = recharge("PENDING_RECHECK", 10L, 20L);
+        when(fixture.rechargeMapper.selectById(1L)).thenReturn(recharge);
         when(fixture.rechargeMapper.selectByIdForUpdate(1L)).thenReturn(recharge);
 
         assertThatThrownBy(() -> fixture.service.recheckRecharge(1L, "同意", 20L, "审核人", "reviewer", AdminMerchantDataScope.all()))
@@ -380,6 +385,7 @@ class AdminFundAccountServiceImplTests {
         Fixture fixture = new Fixture();
         MerchantFundRechargeDO recharge = recharge("PENDING_AUDIT", 10L, null);
         MerchantFundAccountDO account = account();
+        when(fixture.rechargeMapper.selectById(1L)).thenReturn(recharge);
         when(fixture.rechargeMapper.selectByIdForUpdate(1L)).thenReturn(recharge);
         when(fixture.accountMapper.selectOne(any())).thenReturn(account);
         when(fixture.accountMapper.selectByIdForUpdate(100L)).thenReturn(account);
@@ -415,6 +421,7 @@ class AdminFundAccountServiceImplTests {
         Fixture fixture = new Fixture();
         MerchantFundRechargeDO recharge = recharge("PENDING_RECHECK", 10L, 20L);
         MerchantFundAccountDO account = account();
+        when(fixture.rechargeMapper.selectById(1L)).thenReturn(recharge);
         when(fixture.rechargeMapper.selectByIdForUpdate(1L)).thenReturn(recharge);
         when(fixture.accountMapper.selectByIdForUpdate(100L)).thenReturn(account);
         when(fixture.ledgerMapper.selectMaxAccountSequence(100L)).thenReturn(7L);
@@ -437,6 +444,7 @@ class AdminFundAccountServiceImplTests {
         Fixture fixture = new Fixture();
         MerchantFundDeductionDO deduction = deduction("PENDING_AUDIT", 10L, null);
         MerchantFundAccountDO account = account();
+        when(fixture.deductionMapper.selectById(1L)).thenReturn(deduction);
         when(fixture.deductionMapper.selectByIdForUpdate(1L)).thenReturn(deduction);
         when(fixture.accountMapper.selectOne(any())).thenReturn(account);
         when(fixture.accountMapper.selectByIdForUpdate(100L)).thenReturn(account);
@@ -471,6 +479,7 @@ class AdminFundAccountServiceImplTests {
         MerchantFundDeductionDO deduction = deduction("PENDING_RECHECK", 10L, 20L);
         MerchantFundAccountDO account = account();
         account.setAccountStatus("CLOSED");
+        when(fixture.deductionMapper.selectById(1L)).thenReturn(deduction);
         when(fixture.deductionMapper.selectByIdForUpdate(1L)).thenReturn(deduction);
         when(fixture.accountMapper.selectByIdForUpdate(100L)).thenReturn(account);
 
@@ -528,7 +537,9 @@ class AdminFundAccountServiceImplTests {
         var fixture = new Fixture();
         var recharge = recharge("PENDING_RECHECK", 10L, 20L);
         var deduction = deduction("PENDING_RECHECK", 10L, 20L);
+        when(fixture.rechargeMapper.selectById(1L)).thenReturn(recharge);
         when(fixture.rechargeMapper.selectByIdForUpdate(1L)).thenReturn(recharge);
+        when(fixture.deductionMapper.selectById(1L)).thenReturn(deduction);
         when(fixture.deductionMapper.selectByIdForUpdate(1L)).thenReturn(deduction);
         when(fixture.deductionMapper.selectOne(any())).thenReturn(deduction);
         var scope = AdminMerchantDataScope.limited(Set.of("M10002"));
@@ -708,7 +719,86 @@ class AdminFundAccountServiceImplTests {
         return org.assertj.core.groups.Tuple.tuple(values);
     }
 
+    /** 冻结账户禁止新建扣减和已有申请复核，不影响被动充值。 */
+    @Test
+    void frozenAccountBlocksOnlyDebits() {
+        var fixture = statusFixture("FROZEN");
+        var scope = AdminMerchantDataScope.all();
+        var deduction = deduction("PENDING_RECHECK", 10L, 20L);
+        when(fixture.deductionMapper.selectById(1L)).thenReturn(deduction);
+        when(fixture.deductionMapper.selectByIdForUpdate(1L)).thenReturn(deduction);
+        assertThatThrownBy(() -> fixture.service.createDeduction(deductionRequest("1"), 10L, "提交", "admin", scope))
+                .hasMessageContaining("冻结");
+        assertThatThrownBy(() -> fixture.service.recheckDeduction(1L, "批准", 30L, "复核", "admin", scope))
+                .hasMessageContaining("冻结");
+        verify(fixture.deductionMapper, never()).insert(any(MerchantFundDeductionDO.class));
+        verifyNoInteractions(fixture.ledgerMapper);
+        assertThat(fixture.service.createRecharge(rechargeRequest("100"), 10L, "提交", "maker", scope)
+                .getRechargeStatus()).isEqualTo("PENDING_AUDIT");
+    }
+
+    /** 按真实币种精度精确建单，尾零可去除，超出最小货币单位必须拒绝。 */
+    @Test
+    void validateMinorUnitsBeforeCreatingRequests() {
+        var fixture = new Fixture();
+        var account = account();
+        var scope = AdminMerchantDataScope.all();
+        when(fixture.accountMapper.selectByIdForUpdate(100L)).thenReturn(account);
+        when(fixture.accountMapper.selectFractionDigits("JPY")).thenReturn(0);
+        when(fixture.accountMapper.selectFractionDigits("KWD")).thenReturn(3);
+        account.setSettlementCurrency("JPY");
+        assertThatThrownBy(() -> fixture.service.createRecharge(rechargeRequest("100.1"), 10L, "提交", "maker", scope))
+                .hasMessageContaining("0 位小数");
+        assertThat(fixture.service.createRecharge(rechargeRequest("100.00"), 10L, "提交", "maker", scope)
+                .getAmount()).isEqualTo(new BigDecimal("100"));
+        account.setSettlementCurrency("KWD");
+        assertThatThrownBy(() -> fixture.service.createDeduction(deductionRequest("0.0001"), 10L, "提交", "maker", scope))
+                .hasMessageContaining("3 位小数");
+        assertThat(fixture.service.createDeduction(deductionRequest("0.0010"), 10L, "提交", "maker", scope)
+                .getAmount()).isEqualTo(new BigDecimal("0.001"));
+        account.setSettlementCurrency("USD");
+        assertThatThrownBy(() -> fixture.service.createRecharge(rechargeRequest("100.001"), 10L, "提交", "maker", scope))
+                .hasMessageContaining("2 位小数");
+        when(fixture.accountMapper.selectFractionDigits("USD")).thenReturn(null);
+        assertThatThrownBy(() -> fixture.service.createDeduction(deductionRequest("1"), 10L, "提交", "maker", scope))
+                .hasMessageContaining("精度配置");
+        verifyNoInteractions(fixture.ledgerMapper);
+    }
+
+    /** 两类历史申请均需重验币种及精度，锁等待后已被驳回的申请也不得记账。 */
+    @Test
+    void recheckRejectsStaleCurrencyInvalidAmountAndStaleState() {
+        var fixture = statusFixture("NORMAL");
+        var recharge = recharge("PENDING_RECHECK", 10L, 20L);
+        var deduction = deduction("PENDING_RECHECK", 10L, 20L);
+        when(fixture.rechargeMapper.selectById(1L)).thenReturn(recharge);
+        when(fixture.deductionMapper.selectById(1L)).thenReturn(deduction);
+        when(fixture.rechargeMapper.selectByIdForUpdate(1L)).thenReturn(recharge);
+        when(fixture.deductionMapper.selectByIdForUpdate(1L)).thenReturn(deduction);
+        var scope = AdminMerchantDataScope.all();
+        for (String currency : List.of("JPY", "USD")) {
+            recharge.setCurrency(currency);
+            deduction.setCurrency(currency);
+            recharge.setAmount(new BigDecimal("120.001"));
+            deduction.setAmount(new BigDecimal("1.001"));
+            String reason = "USD".equals(currency) ? "2 位小数" : "币种已变化";
+            assertThatThrownBy(() -> fixture.service.recheckRecharge(1L, "复核", 30L, "复核", "checker", scope))
+                    .hasMessageContaining(reason);
+            assertThatThrownBy(() -> fixture.service.recheckDeduction(1L, "复核", 30L, "复核", "checker", scope))
+                    .hasMessageContaining(reason);
+        }
+        when(fixture.rechargeMapper.selectByIdForUpdate(1L)).thenReturn(recharge("REJECTED", 10L, 20L));
+        assertThatThrownBy(() -> fixture.service.recheckRecharge(1L, "复核", 30L, "复核", "checker", scope))
+                .hasMessageContaining("状态已变化");
+        verify(fixture.accountMapper, never()).updateById(any(MerchantFundAccountDO.class));
+        verifyNoInteractions(fixture.ledgerMapper);
+    }
+
     private static final class Fixture {
+        Fixture() {
+            when(accountMapper.selectFractionDigits("USD")).thenReturn(2);
+        }
+
         private final MerchantFundAccountMapper accountMapper = mock(MerchantFundAccountMapper.class);
         private final MerchantFundLedgerMapper ledgerMapper = mock(MerchantFundLedgerMapper.class);
         private final MerchantFundRechargeMapper rechargeMapper = mock(MerchantFundRechargeMapper.class);

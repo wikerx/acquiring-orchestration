@@ -5,6 +5,9 @@ import com.scott.payment.admin.entity.fund.FundAccountEntities.MerchantFundAccou
 import org.apache.ibatis.annotations.Insert;
 import org.apache.ibatis.annotations.Param;
 import org.apache.ibatis.annotations.Select;
+import org.apache.ibatis.annotations.Update;
+
+import java.time.LocalDateTime;
 
 /**
  * 商户资金账户开户、查询和余额变更锁数据访问。
@@ -33,20 +36,42 @@ public interface MerchantFundAccountMapper extends BaseMapper<MerchantFundAccoun
             """)
     int insertIfAbsent(@Param("account") MerchantFundAccountDO account);
 
-    /**
-     * 统计账户主库是否已产生余额或保证金记录，用于结算币种变更前的不可逆业务保护。
-     *
-     * @param accountId 资金账户主键
-     * @param merchantId 商户号
-     * @return 余额流水和保证金记录总数；交易活动由交易副本查询服务独立判断
-     */
+    /** 按账户实际币种读取有效的最小单位精度，未知币种不能默认按两位小数记账。 */
     @Select("""
-            SELECT
-                (SELECT COUNT(1) FROM merchant_fund_ledger
-                 WHERE account_id = #{accountId} AND merchant_id = #{merchantId})
-              + (SELECT COUNT(1) FROM merchant_reserve_item
-                 WHERE account_id = #{accountId} AND merchant_id = #{merchantId})
+            SELECT fraction_digits FROM base_iso_currency
+            WHERE alpha3_code = #{currency} AND status = 1 AND deleted = 0 FOR SHARE
             """)
-    long countAccountRecords(@Param("accountId") Long accountId,
-                             @Param("merchantId") String merchantId);
+    Integer selectFractionDigits(@Param("currency") String currency);
+
+    /** 换币已持有账户锁，使用当前读检查在等待期间可能提交的流水及保证金事实。 */
+    @Select("""
+            SELECT EXISTS (SELECT 1 FROM merchant_fund_ledger
+                           WHERE account_id = #{accountId} AND merchant_id = #{merchantId} FOR UPDATE)
+                OR EXISTS (SELECT 1 FROM merchant_reserve_item
+                           WHERE account_id = #{accountId} AND merchant_id = #{merchantId} FOR UPDATE)
+            """)
+    boolean hasAccountRecords(@Param("accountId") Long accountId, @Param("merchantId") String merchantId);
+
+    /** 未入账且未驳回的申请仍占用原币种。当前读与建单、复核统一先锁账户。 */
+    @Select("""
+            SELECT EXISTS (SELECT 1 FROM merchant_fund_recharge
+                           WHERE account_id = #{accountId} AND deleted = 0
+                             AND recharge_status NOT IN ('POSTED', 'REJECTED') FOR UPDATE)
+                OR EXISTS (SELECT 1 FROM merchant_fund_deduction
+                           WHERE account_id = #{accountId} AND deleted = 0
+                             AND deduction_status NOT IN ('POSTED', 'REJECTED') FOR UPDATE)
+            """)
+    boolean hasPendingRequests(@Param("accountId") Long accountId);
+
+    /** 仅更新原零余额账户的币种和版本，禁止以过期的整行快照覆盖余额或冻结状态。 */
+    @Update("""
+            UPDATE merchant_fund_account
+            SET settlement_currency = #{currency}, account_version = account_version + 1,
+                update_by = #{operator}, update_time = #{now}
+            WHERE id = #{account.id} AND merchant_id = #{account.merchantId} AND deleted = 0
+              AND account_version = #{account.accountVersion}
+              AND settlement_currency = #{account.settlementCurrency} AND available_balance = 0
+            """)
+    int changeCurrency(@Param("account") MerchantFundAccountDO account, @Param("currency") String currency,
+                       @Param("operator") String operator, @Param("now") LocalDateTime now);
 }

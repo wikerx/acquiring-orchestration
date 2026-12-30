@@ -13,6 +13,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -54,14 +55,14 @@ class AdminMerchantFundAccountProvisioningServiceTests {
         AdminTransactionFundQueryService transactionQueryService = mock(AdminTransactionFundQueryService.class);
         MerchantFundAccountDO account = account("USD", BigDecimal.ZERO);
         when(mapper.selectList(any())).thenReturn(List.of(account));
-        when(mapper.countAccountRecords(1L, "M10001")).thenReturn(0L);
+        when(mapper.changeCurrency(eq(account), eq("EUR"), eq("merchant-profile"), any())).thenReturn(1);
+        when(mapper.hasAccountRecords(1L, "M10001")).thenReturn(false);
         when(transactionQueryService.hasSuccessfulFundTransaction("M10001")).thenReturn(false);
 
         new AdminMerchantFundAccountProvisioningService(mapper, transactionQueryService)
                 .synchronizeSettlementCurrency("M10001", "eur");
 
-        verify(mapper).updateById(argThat(
-                (MerchantFundAccountDO updated) -> "EUR".equals(updated.getSettlementCurrency())));
+        verify(mapper).changeCurrency(eq(account), eq("EUR"), eq("merchant-profile"), any());
     }
 
     /**
@@ -87,7 +88,7 @@ class AdminMerchantFundAccountProvisioningServiceTests {
         MerchantFundAccountMapper mapper = mock(MerchantFundAccountMapper.class);
         AdminTransactionFundQueryService transactionQueryService = mock(AdminTransactionFundQueryService.class);
         when(mapper.selectList(any())).thenReturn(List.of(account("USD", BigDecimal.ZERO)));
-        when(mapper.countAccountRecords(1L, "M10001")).thenReturn(0L);
+        when(mapper.hasAccountRecords(1L, "M10001")).thenReturn(false);
         when(transactionQueryService.hasSuccessfulFundTransaction("M10001")).thenReturn(true);
 
         assertThatThrownBy(() -> new AdminMerchantFundAccountProvisioningService(mapper, transactionQueryService)
@@ -96,6 +97,21 @@ class AdminMerchantFundAccountProvisioningServiceTests {
                 .hasMessageContaining("禁止直接修改");
 
         verify(transactionQueryService).hasSuccessfulFundTransaction("M10001");
+    }
+
+    /** 在途申请阻止换币，同币种同步保持幂等，版本竞争时不能报告成功。 */
+    @Test
+    void pendingOrConcurrentUpdateCannotChangeCurrency() {
+        MerchantFundAccountMapper mapper = mock(MerchantFundAccountMapper.class);
+        var service = new AdminMerchantFundAccountProvisioningService(mapper, mock(AdminTransactionFundQueryService.class));
+        when(mapper.selectList(any())).thenReturn(List.of(account("USD", BigDecimal.ZERO)));
+        when(mapper.hasPendingRequests(1L)).thenReturn(true, false);
+        service.synchronizeSettlementCurrency("M10001", "USD");
+        assertThatThrownBy(() -> service.synchronizeSettlementCurrency("M10001", "EUR"))
+                .hasMessageContaining("未完成");
+        assertThatThrownBy(() -> service.synchronizeSettlementCurrency("M10001", "EUR"))
+                .hasMessageContaining("刷新");
+        verify(mapper).changeCurrency(any(), eq("EUR"), eq("merchant-profile"), any());
     }
 
     private MerchantFundAccountDO account(String currency, BigDecimal available) {

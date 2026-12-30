@@ -40,6 +40,7 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.StringUtils;
 
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Locale;
@@ -365,11 +366,12 @@ public class AdminFundAccountServiceImpl implements AdminFundAccountService {
                                                String operatorName,
                                                String loginAccount,
                                                AdminMerchantDataScope scope) {
-        MerchantFundAccountDO account = requireAccount(findAccount(request.getAccountId()), scope);
+        MerchantFundAccountDO account = requireAccount(accountMapper.selectByIdForUpdate(request.getAccountId()), scope);
+        BigDecimal amount = rechargeAmount(account.getSettlementCurrency(), request.getAmount());
         String requestId = request.getRequestId().trim();
         MerchantFundRechargeDO existing = findRechargeByRequestId(requestId);
         if (existing != null) {
-            return resolveIdempotentRecharge(existing, account, request.getAmount());
+            return resolveIdempotentRecharge(existing, account, amount);
         }
         LocalDateTime now = LocalDateTime.now();
         MerchantFundRechargeDO recharge = new MerchantFundRechargeDO();
@@ -377,7 +379,7 @@ public class AdminFundAccountServiceImpl implements AdminFundAccountService {
         recharge.setAccountId(account.getId());
         recharge.setMerchantId(account.getMerchantId());
         recharge.setCurrency(account.getSettlementCurrency());
-        recharge.setAmount(request.getAmount());
+        recharge.setAmount(amount);
         recharge.setRechargeStatus(PENDING_AUDIT);
         recharge.setRemark(request.getRemark().trim());
         recharge.setSubmitById(operatorId);
@@ -395,7 +397,7 @@ public class AdminFundAccountServiceImpl implements AdminFundAccountService {
             if (concurrentRecharge == null) {
                 throw exception;
             }
-            return resolveIdempotentRecharge(concurrentRecharge, account, request.getAmount());
+            return resolveIdempotentRecharge(concurrentRecharge, account, amount);
         }
         return toRecharge(recharge, account, merchantName(account.getMerchantId()));
     }
@@ -414,6 +416,7 @@ public class AdminFundAccountServiceImpl implements AdminFundAccountService {
                                                             BigDecimal amount) {
         if (!Objects.equals(existing.getMerchantId(), account.getMerchantId())
                 || !existing.getAccountId().equals(account.getId())
+                || !Objects.equals(existing.getCurrency(), account.getSettlementCurrency())
                 || existing.getAmount().compareTo(amount) != 0) {
             throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(), "请求号已被其他充值申请使用");
         }
@@ -473,18 +476,14 @@ public class AdminFundAccountServiceImpl implements AdminFundAccountService {
                                                 String operatorName,
                                                 String loginAccount,
                                                AdminMerchantDataScope scope) {
+        // 预读仅用于校验权限及定位账户。所有资金写入统一先锁账户，再锁申请。
+        MerchantFundRechargeDO initial = rechargeMapper.selectById(id);
+        checkRechargeReview(initial, scope, operatorId, loginAccount);
+        MerchantFundAccountDO account = requireAccount(accountMapper.selectByIdForUpdate(initial.getAccountId()), scope);
         MerchantFundRechargeDO recharge = requireLockedRecharge(id, scope);
-        requireStatus(recharge, PENDING_RECHECK);
-        if (!isBuiltinAdmin(loginAccount) && sameOperator(recharge.getSubmitById(), operatorId)) {
-            throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(), "提交人不能复核自己提交的充值申请");
-        }
-        if (!isBuiltinAdmin(loginAccount) && sameOperator(recharge.getAuditById(), operatorId)) {
-            throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(), "普通账号的提交、审核和复核必须由三个人完成");
-        }
-        MerchantFundAccountDO account = accountMapper.selectByIdForUpdate(recharge.getAccountId());
-        if (account == null || !account.getMerchantId().equals(recharge.getMerchantId())) {
-            throw new ServiceException(ApiResultEnum.NOT_FOUND.getCode(), "充值资金账户不存在");
-        }
+        checkRechargeReview(recharge, scope, operatorId, loginAccount);
+        requireMatchingAccount(account, recharge.getAccountId(), recharge.getMerchantId(), recharge.getCurrency());
+        recharge.setAmount(rechargeAmount(account.getSettlementCurrency(), recharge.getAmount()));
         LocalDateTime now = LocalDateTime.now();
         BigDecimal before = account.getAvailableBalance();
         BigDecimal after = before.add(recharge.getAmount());
@@ -620,16 +619,14 @@ public class AdminFundAccountServiceImpl implements AdminFundAccountService {
                                                  String operatorName,
                                                  String loginAccount,
                                                AdminMerchantDataScope scope) {
-        MerchantFundAccountDO account = requireAccount(findAccount(request.getAccountId()), scope);
-        if (CLOSED.equals(normalizeManualStatus(account.getAccountStatus()))) {
-            throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(), "已关闭的资金账户不允许扣减余额");
-        }
-        validateDeductionAmount(request.getAmount());
+        MerchantFundAccountDO account = requireAccount(accountMapper.selectByIdForUpdate(request.getAccountId()), scope);
+        requireDebitAllowed(account);
         String category = validateDeductionCategory(request.getDeductionCategory());
+        BigDecimal amount = deductionAmount(account.getSettlementCurrency(), request.getAmount());
         String requestId = request.getRequestId().trim();
         MerchantFundDeductionDO existing = findDeductionByRequestId(requestId);
         if (existing != null) {
-            return resolveIdempotentDeduction(existing, account, request.getAmount(), category);
+            return resolveIdempotentDeduction(existing, account, amount, category);
         }
         LocalDateTime now = LocalDateTime.now();
         MerchantFundDeductionDO deduction = new MerchantFundDeductionDO();
@@ -637,7 +634,7 @@ public class AdminFundAccountServiceImpl implements AdminFundAccountService {
         deduction.setAccountId(account.getId());
         deduction.setMerchantId(account.getMerchantId());
         deduction.setCurrency(account.getSettlementCurrency());
-        deduction.setAmount(request.getAmount());
+        deduction.setAmount(amount);
         deduction.setDeductionCategory(category);
         deduction.setDeductionStatus(PENDING_AUDIT);
         deduction.setReason(request.getReason().trim());
@@ -656,7 +653,7 @@ public class AdminFundAccountServiceImpl implements AdminFundAccountService {
             if (concurrent == null) {
                 throw exception;
             }
-            return resolveIdempotentDeduction(concurrent, account, request.getAmount(), category);
+            return resolveIdempotentDeduction(concurrent, account, amount, category);
         }
         return toDeduction(deduction, account, merchantName(account.getMerchantId()));
     }
@@ -701,21 +698,15 @@ public class AdminFundAccountServiceImpl implements AdminFundAccountService {
                                                   String operatorName,
                                                   String loginAccount,
                                                AdminMerchantDataScope scope) {
+        // 预读仅用于校验权限及定位账户。所有资金写入统一先锁账户，再锁申请。
+        MerchantFundDeductionDO initial = deductionMapper.selectById(id);
+        checkDeductionReview(initial, scope, operatorId, loginAccount);
+        MerchantFundAccountDO account = requireAccount(accountMapper.selectByIdForUpdate(initial.getAccountId()), scope);
         MerchantFundDeductionDO deduction = requireLockedDeduction(id, scope);
-        requireDeductionStatus(deduction, PENDING_RECHECK);
-        if (!isBuiltinAdmin(loginAccount) && sameOperator(deduction.getSubmitById(), operatorId)) {
-            throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(), "提交人不能复核自己提交的扣减申请");
-        }
-        if (!isBuiltinAdmin(loginAccount) && sameOperator(deduction.getAuditById(), operatorId)) {
-            throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(), "普通账号的提交、审核和复核必须由三个人完成");
-        }
-        MerchantFundAccountDO account = accountMapper.selectByIdForUpdate(deduction.getAccountId());
-        if (account == null || !account.getMerchantId().equals(deduction.getMerchantId())) {
-            throw new ServiceException(ApiResultEnum.NOT_FOUND.getCode(), "扣减资金账户不存在");
-        }
-        if (CLOSED.equals(normalizeManualStatus(account.getAccountStatus()))) {
-            throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(), "已关闭的资金账户不允许扣减余额");
-        }
+        checkDeductionReview(deduction, scope, operatorId, loginAccount);
+        requireMatchingAccount(account, deduction.getAccountId(), deduction.getMerchantId(), deduction.getCurrency());
+        requireDebitAllowed(account);
+        deduction.setAmount(deductionAmount(account.getSettlementCurrency(), deduction.getAmount()));
         LocalDateTime now = LocalDateTime.now();
         BigDecimal before = account.getAvailableBalance();
         BigDecimal after = before.subtract(deduction.getAmount());
@@ -1169,6 +1160,7 @@ public class AdminFundAccountServiceImpl implements AdminFundAccountService {
                                                               String category) {
         if (!Objects.equals(existing.getMerchantId(), account.getMerchantId())
                 || !existing.getAccountId().equals(account.getId())
+                || !Objects.equals(existing.getCurrency(), account.getSettlementCurrency())
                 || existing.getAmount().compareTo(amount) != 0
                 || !existing.getDeductionCategory().equals(category)) {
             throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(), "请求号已被其他扣减申请使用");
@@ -1206,12 +1198,82 @@ public class AdminFundAccountServiceImpl implements AdminFundAccountService {
         }
     }
 
-    /**
-     * 校验服务层扣减金额边界，覆盖绕过 Controller 校验的内部调用。
-     */
-    private void validateDeductionAmount(BigDecimal amount) {
+    /** 在锁账户前校验操作资格，等待账户锁后再次校验最新的充值审批事实。 */
+    private void checkRechargeReview(MerchantFundRechargeDO recharge, AdminMerchantDataScope scope,
+                                     Long operatorId, String loginAccount) {
+        if (recharge == null || !allowsMerchant(requireScope(scope), recharge.getMerchantId())) {
+            throw new ServiceException(ApiResultEnum.NOT_FOUND.getCode(), "充值申请不存在");
+        }
+        requireStatus(recharge, PENDING_RECHECK);
+        if (!isBuiltinAdmin(loginAccount) && sameOperator(recharge.getSubmitById(), operatorId)) {
+            throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(), "提交人不能复核自己提交的充值申请");
+        }
+        if (!isBuiltinAdmin(loginAccount) && sameOperator(recharge.getAuditById(), operatorId)) {
+            throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(), "普通账号的提交、审核和复核必须由三个人完成");
+        }
+    }
+
+    /** 在锁账户前校验操作资格，等待账户锁后再次校验最新的扣减审批事实。 */
+    private void checkDeductionReview(MerchantFundDeductionDO deduction, AdminMerchantDataScope scope,
+                                     Long operatorId, String loginAccount) {
+        if (deduction == null || !allowsMerchant(requireScope(scope), deduction.getMerchantId())) {
+            throw new ServiceException(ApiResultEnum.NOT_FOUND.getCode(), "扣减申请不存在");
+        }
+        requireDeductionStatus(deduction, PENDING_RECHECK);
+        if (!isBuiltinAdmin(loginAccount) && sameOperator(deduction.getSubmitById(), operatorId)) {
+            throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(), "提交人不能复核自己提交的扣减申请");
+        }
+        if (!isBuiltinAdmin(loginAccount) && sameOperator(deduction.getAuditById(), operatorId)) {
+            throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(), "普通账号的提交、审核和复核必须由三个人完成");
+        }
+    }
+
+    /** 复核不得将原申请金额转记到不同商户、账户或结算币种。 */
+    private void requireMatchingAccount(MerchantFundAccountDO account, Long accountId,
+                                        String merchantId, String currency) {
+        if (!Objects.equals(account.getId(), accountId) || !Objects.equals(account.getMerchantId(), merchantId)
+                || currency == null || !currency.equals(account.getSettlementCurrency())) {
+            throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(), "资金账户或币种已变化，请驳回后重新申请");
+        }
+    }
+
+    /** 与账户查询的主动扣减权限一致，负余额本身不构成人工冻结。 */
+    private void requireDebitAllowed(MerchantFundAccountDO account) {
+        String status = normalizeManualStatus(account.getAccountStatus());
+        if (!NORMAL.equals(status)) {
+            throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(), CLOSED.equals(status)
+                    ? "已关闭的资金账户不允许扣减余额" : "资金账户已冻结或状态异常，不允许扣减余额");
+        }
+    }
+
+    /** 建单及复核沿用人工充值限额，拒绝历史超精度申请。 */
+    private BigDecimal rechargeAmount(String currency, BigDecimal amount) {
+        if (amount == null || amount.compareTo(new BigDecimal("100")) < 0
+                || amount.compareTo(new BigDecimal("100000000")) > 0) {
+            throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(), "充值金额必须在 100 至 100,000,000 之间");
+        }
+        return exactAmount(currency, amount);
+    }
+
+    /** 人工扣减保留正金额借方语义，允许扣后余额为负数。 */
+    private BigDecimal deductionAmount(String currency, BigDecimal amount) {
         if (amount == null || amount.signum() <= 0 || amount.compareTo(new BigDecimal("100000000")) > 0) {
             throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(), "扣减金额必须大于 0 且不超过 100,000,000");
+        }
+        return exactAmount(currency, amount);
+    }
+
+    /** 只允许去除末尾多余的零，不能按数据库八位小数上限替代真实币种精度。 */
+    private BigDecimal exactAmount(String currency, BigDecimal amount) {
+        Integer digits = accountMapper.selectFractionDigits(currency);
+        if (digits == null || digits < 0 || digits > 8) {
+            throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(), "账户币种精度配置无效，请核对币种资料");
+        }
+        try {
+            return amount.setScale(digits, RoundingMode.UNNECESSARY);
+        } catch (ArithmeticException invalidScale) {
+            throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(),
+                    currency + " 金额最多允许 " + digits + " 位小数，请核对金额");
         }
     }
 

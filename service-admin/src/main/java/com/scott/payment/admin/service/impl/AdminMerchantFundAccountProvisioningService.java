@@ -8,6 +8,8 @@ import com.scott.payment.component.core.enums.ApiResultEnum;
 import com.scott.payment.component.core.exception.ServiceException;
 import com.scott.payment.component.db.auth.entity.BaseMerchantInfoDO;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Propagation;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.util.StringUtils;
 
 import java.math.BigDecimal;
@@ -69,13 +71,14 @@ public class AdminMerchantFundAccountProvisioningService {
     /**
      * 在商户资料修改事务中同步当前单一资金账户的结算币种。
      *
-     * <p>只有可用余额为零，且从未产生余额流水、保证金或成功资金动作时才允许修改。
+     * <p>只有可用余额为零，且无在途人工申请，且从未产生余额流水、保证金或成功资金动作时才允许修改。
      * 账户尚未初始化时按新币种补建；发现多个活动账户时拒绝修改，避免在多币种能力上线前产生歧义。</p>
      *
      * @param merchantId 商户号，不允许为空
      * @param settlementCurrency 新结算币种，ISO 4217 三位代码
      * @throws ServiceException 账户已有资金或明细、存在多个活动账户或参数非法时抛出
      */
+    @Transactional(propagation = Propagation.MANDATORY, rollbackFor = Exception.class)
     public void synchronizeSettlementCurrency(String merchantId, String settlementCurrency) {
         synchronizeSettlementCurrency(merchantId, settlementCurrency, "merchant-profile");
     }
@@ -88,6 +91,7 @@ public class AdminMerchantFundAccountProvisioningService {
      * @param operatorName 实际操作人或受控业务来源
      * @throws ServiceException 账户已有资金或明细、存在多个活动账户或参数非法时抛出
      */
+    @Transactional(propagation = Propagation.MANDATORY, rollbackFor = Exception.class)
     public void synchronizeSettlementCurrency(String merchantId,
                                               String settlementCurrency,
                                               String operatorName) {
@@ -100,7 +104,8 @@ public class AdminMerchantFundAccountProvisioningService {
                 Wrappers.<MerchantFundAccountDO>lambdaQuery()
                         .eq(MerchantFundAccountDO::getMerchantId, merchantId)
                         .eq(MerchantFundAccountDO::getDeleted, 0L)
-                        .orderByAsc(MerchantFundAccountDO::getId));
+                        .orderByAsc(MerchantFundAccountDO::getId)
+                        .last("FOR UPDATE"));
         if (accounts.isEmpty()) {
             BaseMerchantInfoDO merchant = new BaseMerchantInfoDO();
             merchant.setMerchantId(merchantId);
@@ -116,22 +121,19 @@ public class AdminMerchantFundAccountProvisioningService {
         if (normalizedCurrency.equalsIgnoreCase(account.getSettlementCurrency())) {
             return;
         }
-        if (!isZero(account.getAvailableBalance())
-                || accountMapper.countAccountRecords(account.getId(), merchantId) > 0
+        if (accountMapper.hasPendingRequests(account.getId())) {
+            throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(),
+                    "资金账户存在未完成的充值或扣减申请，请先处理申请再修改结算币种");
+        }
+        if (account.getAvailableBalance() == null || account.getAvailableBalance().signum() != 0
+                || accountMapper.hasAccountRecords(account.getId(), merchantId)
                 || transactionFundQueryService.hasSuccessfulFundTransaction(merchantId)) {
             throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(),
                     "资金账户已有余额或资金明细，禁止直接修改商户结算币种");
         }
-        account.setSettlementCurrency(normalizedCurrency);
-        account.setUpdateBy(StringUtils.hasText(operatorName) ? operatorName.trim() : "merchant-profile");
-        account.setUpdateTime(LocalDateTime.now());
-        accountMapper.updateById(account);
-    }
-
-    /**
-     * 判断金额是否为空或为零。
-     */
-    private boolean isZero(BigDecimal amount) {
-        return amount == null || amount.compareTo(BigDecimal.ZERO) == 0;
+        String operator = StringUtils.hasText(operatorName) ? operatorName.trim() : "merchant-profile";
+        if (accountMapper.changeCurrency(account, normalizedCurrency, operator, LocalDateTime.now()) != 1) {
+            throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(), "资金账户已发生变化，请刷新后重试");
+        }
     }
 }

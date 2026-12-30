@@ -11,11 +11,17 @@ import org.apache.ibatis.annotations.Select;
 public interface MerchantFundLedgerMapper extends BaseMapper<MerchantFundLedgerDO> {
 
     /**
-     * 查询账户当前最大流水序号，调用方必须已持有资金账户行锁。
+     * 持有账户锁后按唯一索引当前读，避免复核预读的旧快照复用已经提交的流水序号。
      *
      * @param accountId 资金账户主键
      * @return 当前最大账户流水序号；没有流水时返回零
      */
-    @Select("SELECT COALESCE(MAX(account_sequence), 0) FROM merchant_fund_ledger WHERE account_id = #{accountId}")
+    @Select("""
+            SELECT COALESCE((
+                SELECT account_sequence FROM merchant_fund_ledger
+                WHERE account_id = #{accountId}
+                ORDER BY account_sequence DESC LIMIT 1 FOR UPDATE
+            ), 0)
+            """)
     long selectMaxAccountSequence(@Param("accountId") Long accountId);
 }
