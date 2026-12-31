@@ -262,10 +262,11 @@ public class DefaultClearingCompletionService implements ClearingCompletionServi
         Map<Long, LockedTier> lockedTiers = lockTiers(command, now);
         Map<Long, TierContext> tierContexts = new LinkedHashMap<>();
         lockedTiers.forEach((ruleId, value) -> tierContexts.put(ruleId, value.context()));
-        ClearingCalculationResult calculation = calculationService.calculate(new ClearingCalculationCommand(
+        ClearingCalculationResult proposed = calculationService.calculate(new ClearingCalculationCommand(
                 operation, command.feeSnapshot(), command.paymentType(), command.paymentMethod(),
                 command.occurredRiskServices(), tierContexts, refundContext.feeRefundCommand(),
                 refundContext.reserveReturnCommand()));
+        ClearingCalculationResult calculation = limitReserveReturn(proposed, refundContext.reserveState());
         String targetStatus = calculation.required()
                 ? ClearingStateEnum.CLEARED.name() : ClearingStateEnum.NOT_REQUIRED.name();
 
@@ -624,15 +625,39 @@ public class DefaultClearingCompletionService implements ClearingCompletionServi
             reserveState = reserveMapper.selectStateForUpdate(
                     source.operation().transactionId(), source.operation().transactionDateTime());
             validateReserveState(source, sourceState, reserveState, originalHoldAmount);
-            reserveReturnCommand = new ReserveReturnCommand(
-                    refundLabelAmount, originalLabelAmount, refundedLabelAmountBefore,
-                    reserveState.getOriginalReserveRate(),
-                    money(reserveState.getRetainedAmount(), reserveState),
-                    money(reserveState.getReturnedAmount(), reserveState),
-                    source.feeSnapshot().roundingMode());
+            // 已释放或已耗尽的保证金不再产生返还明细，本金、返费和结算候选仍按原流程处理。
+            if (reserveState.getRemainingAmount().signum() > 0) {
+                reserveReturnCommand = new ReserveReturnCommand(
+                        refundLabelAmount, originalLabelAmount, refundedLabelAmountBefore,
+                        reserveState.getOriginalReserveRate(),
+                        money(reserveState.getRetainedAmount(), reserveState),
+                        money(reserveState.getReturnedAmount(), reserveState),
+                        source.feeSnapshot().roundingMode());
+            }
         }
         return new RefundStageContext(feeRefundCommand, reserveReturnCommand,
                 sourceFeeGroups, reserveState);
+    }
+
+    /**
+     * 纯计算已按原比例和尾差规则给出返还额。锁内再排除已释放和已调减的部分，
+     * 另行借记追加的负债保留到期释放。明细、汇总和状态更新必须使用同一余额。
+     */
+    private ClearingCalculationResult limitReserveReturn(ClearingCalculationResult calculation,
+                                                           ClearingReserveStateDO state) {
+        ReserveCalculationResult proposed = calculation.reserve();
+        if (state == null || proposed == null || proposed.actionType() != ReserveActionType.RETURN) {
+            return calculation;
+        }
+        BigDecimal available = state.getRetainedAmount().subtract(state.getReturnedAmount())
+                .subtract(state.getReleasedAmount()).subtract(state.getCreditAdjustmentAmount())
+                .max(BigDecimal.ZERO);
+        BigDecimal returned = proposed.amount().amount().min(available);
+        ReserveCalculationResult actual = returned.signum() == 0 ? null : new ReserveCalculationResult(
+                ReserveActionType.RETURN, proposed.basisAmount(), proposed.reserveRate(),
+                money(returned, state), money(state.getRemainingAmount().subtract(returned), state));
+        return new ClearingCalculationResult(calculation.principal(), calculation.principalDirection(),
+                calculation.fees(), calculation.feeRefund(), actual);
     }
 
     /**
@@ -649,7 +674,8 @@ public class DefaultClearingCompletionService implements ClearingCompletionServi
                 || !Objects.equals(refund.operationId(), source.operation().operationId())
                 || !Objects.equals(refund.merchantId(), source.operation().merchantId())
                 || !Objects.equals(refund.merchantId(), source.feeSnapshot().merchantId())
-                || !SUCCESS.equals(source.operation().transactionStatus())) {
+                || !Objects.equals(source.operation().transactionType(), source.locator().transactionType())
+                || !source.operation().hasSuccessfulPaymentOrCapture()) {
             throw failure(ClearingFailureCodeEnum.SOURCE_CLEARING_NOT_FOUND,
                     "successful refund requires a consistent cleared source transaction");
         }
@@ -669,7 +695,8 @@ public class DefaultClearingCompletionService implements ClearingCompletionServi
                 completed = false;
             }
         }
-        if (!completed || state.getClearingRevision() == null || state.getClearingRevision() < 1
+        if (!completed || !Objects.equals(state.getFinanceStateId(), source.financeStateId())
+                || !Objects.equals(state.getClearingRevision(), source.clearingRevision())
                 || !Objects.equals(state.getTransactionId(), source.operation().transactionId())
                 || !Objects.equals(state.getOperationId(), source.operation().operationId())
                 || !Objects.equals(state.getMerchantId(), source.operation().merchantId())
@@ -909,14 +936,12 @@ public class DefaultClearingCompletionService implements ClearingCompletionServi
                                       ClearingTransactionFinanceStateDO sourceState,
                                       ClearingReserveStateDO state,
                                       BigDecimal expectedHoldAmount) {
-        BigDecimal accounted;
         if (state == null || state.getRetainedAmount() == null || state.getReturnedAmount() == null
-                || state.getReleasedAmount() == null || state.getRemainingAmount() == null) {
+                || state.getReleasedAmount() == null || state.getRemainingAmount() == null
+                || state.getDebitAdjustmentAmount() == null || state.getCreditAdjustmentAmount() == null) {
             throw failure(ClearingFailureCodeEnum.RESERVE_SOURCE_NOT_FOUND,
                     "source reserve state is unavailable");
         }
-        accounted = state.getReturnedAmount().add(state.getReleasedAmount(), CALCULATION_CONTEXT)
-                .add(state.getRemainingAmount(), CALCULATION_CONTEXT);
         if (!Objects.equals(state.getOriginalTransactionId(), source.operation().transactionId())
                 || !Objects.equals(state.getOperationId(), source.operation().operationId())
                 || !Objects.equals(state.getOriginalFinanceStateId(), sourceState.getFinanceStateId())
@@ -933,15 +958,41 @@ public class DefaultClearingCompletionService implements ClearingCompletionServi
                 || state.getOriginalReserveRate() == null
                 || state.getOriginalReserveRate().compareTo(source.feeSnapshot().reserve().reserveRate()) != 0
                 || !Objects.equals(state.getOriginalRoundingMode(), source.feeSnapshot().roundingMode().name())
-                || state.getVersion() == null || state.getReleasedAmount().signum() != 0
-                || state.getRetainedAmount().signum() < 0 || state.getReturnedAmount().signum() < 0
-                || state.getRemainingAmount().signum() < 0
+                || state.getVersion() == null || state.getVersion() < 0
                 || state.getRetainedAmount().compareTo(expectedHoldAmount) != 0
-                || state.getRetainedAmount().compareTo(accounted) != 0
-                || !Set.of("OPEN", "FULLY_RETURNED").contains(state.getReserveStatus())) {
+                || !validReserveBalance(state)) {
             throw failure(ClearingFailureCodeEnum.RESERVE_STATE_CONFLICT,
                     "source reserve state does not match the frozen source transaction facts");
         }
+    }
+
+    /**
+     * 借记调增负债，贷记调减负债。即使余额为零也要校验守恒和终态，避免把异常数据当成已释放。
+     */
+    private boolean validReserveBalance(ClearingReserveStateDO state) {
+        for (BigDecimal amount : List.of(state.getRetainedAmount(), state.getReturnedAmount(),
+                state.getReleasedAmount(), state.getDebitAdjustmentAmount(),
+                state.getCreditAdjustmentAmount(), state.getRemainingAmount())) {
+            if (amount.signum() < 0 || amount.stripTrailingZeros().scale() > state.getReserveCurrencyExponent()) {
+                return false;
+            }
+        }
+        BigDecimal total = state.getRetainedAmount().add(state.getDebitAdjustmentAmount());
+        BigDecimal accounted = state.getReturnedAmount().add(state.getReleasedAmount())
+                .add(state.getCreditAdjustmentAmount()).add(state.getRemainingAmount());
+        if (total.compareTo(accounted) != 0 || state.getReserveStatus() == null
+                || state.getReturnedAmount().compareTo(state.getRetainedAmount()) > 0) {
+            return false;
+        }
+        if (state.getRemainingAmount().signum() > 0) {
+            return "OPEN".equals(state.getReserveStatus());
+        }
+        return switch (state.getReserveStatus()) {
+            case "FULLY_RETURNED" -> state.getReturnedAmount().signum() > 0;
+            case "FULLY_RELEASED" -> state.getReleasedAmount().signum() > 0;
+            case "ADJUSTED" -> state.getCreditAdjustmentAmount().signum() > 0;
+            default -> false;
+        };
     }
 
     /**
@@ -1571,8 +1622,9 @@ public class DefaultClearingCompletionService implements ClearingCompletionServi
         row.setRemainingAmount(reserve.remainingAmount().amount());
         applyReserveSnapshot(row, sourceSnapshot);
         row.setReserveSnapshotHash(state.getOriginalReserveSnapshotHash());
-        row.setFormulaSnapshot("return = min(round(refund label amount * original reserve rate / 100), "
-                + "original hold remaining amount)");
+        row.setFormulaSnapshot("available = max(0, hold - returned - released - credit adjustments), "
+                + "return = final refund ? available : "
+                + "min(round(refund label amount * original reserve rate / 100), available)");
         row.setExpectedReserveReleaseDate(state.getExpectedReserveReleaseDate());
         row.setRecordStatus(ACTIVE);
         row.setTransactionDateTime(operation.transactionDateTime());

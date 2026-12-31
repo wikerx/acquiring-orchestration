@@ -612,8 +612,8 @@ WHERE transaction_id = ?
 `reserve_currency + amount`。`reserve_currency` 固定等于原支付 `label_currency`，不保存结算币种、汇率、
 报价 ID、估值时间或结算币种等值。
 
-`RETURN` 复用原 `HOLD` 的保证金比例和币种，最后一笔返还以 `remaining_amount` 兜底，防止多次舍入导致
-返还超过原扣留。保证金不是费用，不参与费用阶梯、费用上下限或费用合计。支付结算时的扣留和未来释放分别
+`RETURN` 复用原 `HOLD` 的保证金比例和币种，最后一笔按第 12.1 节的可返交易保证金吸收舍入尾差。
+人工追加单独保留到期释放。保证金不参与费用阶梯、费用上下限或费用合计。支付结算时的扣留和未来释放分别
 使用各自结算批次的统一汇率，持有期间汇率波动由商户承担，不回写保证金清分表。
 
 ### 10.4 保证金清分状态
@@ -637,6 +637,10 @@ retainedAmount + debitAdjustmentAmount
 人工差额调整只能追加 `ADJUSTMENT` 明细：`DEBIT` 增加标签币种保证金负债并累计到
 `debit_adjustment_amount`，`CREDIT` 减少负债并累计到 `credit_adjustment_amount`。申请与复核人必须不同；
 调整不得修改原 `HOLD/RETURN/RELEASE` 明细，也不得读取汇率或直接写商户余额。
+
+管理端和商户端按商户及原币种汇总 `OPEN` 状态的剩余金额和每笔尚未入账的有效 `RELEASE` 明细。
+按商户、保证金状态号、修订号、释放动作号及动作时间核对释放候选，仅在对应候选及其批次都已入账时
+扣除该笔释放。已冲正批次恢复在途展示。先前入账的释放不影响人工追加后的余额或下一次释放。
 
 ### 10.5 月累计阶梯
 
@@ -779,10 +783,12 @@ holdAmountLabel = round(reserveBasisLabel × originalReserveRate / 100,
 
 默认规则：
 
-1. PAYMENT、CAPTURE、PRE_AUTH_COMPLETION 成功计提预计保证金。
-2. 授权、失败交易、退款费、风险费不计提保证金。
-3. 退款默认按原支付标签金额和原支付保证金率比例返还，禁止读取退款时的新费率。
-4. 累计返还不得超过原扣留金额；最后一笔全额退款用剩余可返还金额兜底舍入尾差。
+1. 按成功的 PAYMENT、CAPTURE 或 PRE_AUTH_COMPLETION 动作各自的商户标签金额计提。多次请款逐笔计算。
+2. 授权、预授权、增量授权仅改变额度。失败交易、退款费、风险费均不计提保证金。
+3. 每次退款按本次退款标签金额和来源动作冻结的保证金比例返还。只累计同一成功动作的退款。
+4. 累计返还不能超过该笔原扣留。已返还、已释放、已贷记调减的部分不得再次返还。人工借记追加独立到期释放。
+   全额退清时返还剩余可返交易保证金以处理尾差。没有可返金额时只处理本金、费用和结算候选。
+   手续费按原退费规则分组返还，各组累计退费分别以实际扣费为上限。
 5. 预计释放日按原支付费用版本中的 T/D+N 规则和结算日历计算。
 
 退款返还公式：
@@ -790,8 +796,13 @@ holdAmountLabel = round(reserveBasisLabel × originalReserveRate / 100,
 ```text
 calculatedReturn = round(refundLabelAmount × originalReserveRate / 100,
                          labelCurrencyExponent, originalRoundingMode)
-returnAmount = min(calculatedReturn, remainingHeldAmount)
+available = max(0, retainedAmount - returnedAmount - releasedAmount - creditAdjustmentAmount)
+returnAmount = finalRefund ? available : min(calculatedReturn, available)
+remainingAfter = remainingAmount - returnAmount
 ```
+
+预授权 100 USD，增量授权 50 USD，实际完成 120 USD，按 10% 计提 12 USD。先退 30 USD 返还 3 USD，
+再退清 90 USD 返还 9 USD。如果另有人工追加 3 USD，到期按释放流程处理这 3 USD。
 
 支付 100 USD、原保证金率 10% 时写一条 `HOLD 10 USD`；退款 20 USD 时新增一条 `RETURN 2 USD`，原
 `HOLD 10 USD` 保持不变，状态表更新为累计已返还 2 USD、剩余可返还 8 USD。

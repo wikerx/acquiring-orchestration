@@ -42,8 +42,6 @@ public class DefaultClearingCalculationService implements ClearingCalculationSer
     private static final Set<String> CREDIT_PRINCIPAL_TYPES = Set.of(
             "PAYMENT", "CAPTURE", "PRE_AUTH_COMPLETION", "REPRESENTMENT");
     private static final Set<String> DEBIT_PRINCIPAL_TYPES = Set.of("REFUND", "CHARGEBACK");
-    private static final Set<String> RESERVE_HOLD_TYPES = Set.of(
-            "PAYMENT", "CAPTURE", "PRE_AUTH_COMPLETION");
 
     private final FeeComponentCalculator feeCalculator;
     private final FeeRefundCalculator feeRefundCalculator;
@@ -157,7 +155,7 @@ public class DefaultClearingCalculationService implements ClearingCalculationSer
             return command.reserveReturnCommand() == null
                     ? null : reserveCalculator.returnReserve(command.reserveReturnCommand());
         }
-        if (!RESERVE_HOLD_TYPES.contains(operation.transactionType())
+        if (!operation.hasSuccessfulPaymentOrCapture()
                 || command.feeSnapshot().reserve().reserveRate().signum() == 0) {
             return null;
         }

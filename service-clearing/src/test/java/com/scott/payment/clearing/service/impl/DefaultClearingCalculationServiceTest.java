@@ -590,6 +590,37 @@ class DefaultClearingCalculationServiceTest {
         }
     }
 
+    /** 授权额度只影响可请款上限，保证金按成功完成或分笔请款的实际金额计提。 */
+    @Test
+    void shouldHoldReserveOnlyOnActualSuccessfulAmounts() {
+        assertThat(calculateAction("PRE_AUTHORIZATION", "SUCCESS", "100.00").reserve()).isNull();
+        assertThat(calculateAction("INCREMENTAL_AUTHORIZATION", "SUCCESS", "50.00").reserve()).isNull();
+        assertThat(calculateAction("PRE_AUTH_COMPLETION", "FAILED", "150.00").reserve()).isNull();
+        assertThat(calculateAction("PRE_AUTH_COMPLETION", "SUCCESS", "120.00").reserve().amount())
+                .isEqualTo(new Money(new BigDecimal("12.00"), "EUR", 2));
+
+        assertThat(calculateAction("AUTHORIZATION", "SUCCESS", "100.00").reserve()).isNull();
+        assertThat(calculateAction("CAPTURE", "FAILED", "100.00").reserve()).isNull();
+        assertThat(calculateAction("CAPTURE", "SUCCESS", "40.00").reserve().amount().amount())
+                .isEqualByComparingTo("4.00");
+        assertThat(calculateAction("CAPTURE", "SUCCESS", "60.00").reserve().amount().amount())
+                .isEqualByComparingTo("6.00");
+    }
+
+    /** 将商户本次动作金额和渠道换算金额分开，防止计提基数误用渠道币种。 */
+    private ClearingCalculationResult calculateAction(String type, String status, String amount) {
+        ClearingCalculationCommand base = command(status);
+        ClearingOperationFacts source = base.operation();
+        ClearingOperationFacts operation = new ClearingOperationFacts(
+                type + "-" + amount, source.operationId(), source.sourceTransactionId(),
+                source.merchantId(), source.merchantOrderNo(), type, status,
+                "EUR", new BigDecimal(amount), "USD", new BigDecimal("145.00"),
+                "USD", new BigDecimal("145.00"), 2, source.transactionDateTime(),
+                source.transactionUtcTime(), source.transactionTimeZone(), source.operationVersion());
+        return service.calculate(new ClearingCalculationCommand(
+                operation, base.feeSnapshot(), base.paymentType(), base.paymentMethod(), Set.of(), Map.of(), null, null));
+    }
+
     /**
      * 请款和拒付申诉形成贷记本金，退款和拒付形成借记本金，均使用动作自身标签金额。
      */

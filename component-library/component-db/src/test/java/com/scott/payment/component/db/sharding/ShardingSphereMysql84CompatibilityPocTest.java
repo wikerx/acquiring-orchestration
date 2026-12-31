@@ -1,5 +1,7 @@
 package com.scott.payment.component.db.sharding;
 
+import com.scott.payment.component.db.settlement.PendingBalanceQuery;
+import com.scott.payment.component.db.settlement.UnsettledReserveQuery;
 import com.zaxxer.hikari.HikariDataSource;
 import org.apache.ibatis.annotations.Insert;
 import org.apache.ibatis.annotations.Options;
@@ -14,6 +16,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
+import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.containers.MySQLContainer;
@@ -22,6 +26,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.utility.DockerImageName;
 
 import javax.sql.DataSource;
+import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
@@ -85,7 +90,8 @@ class ShardingSphereMysql84CompatibilityPocTest {
         properties.setReplicaDataSources(List.of("slave"));
         properties.setPhysicalNodes(List.of("202603", "202604"));
         properties.setLogicTables(List.of(
-                "transaction_order", "transaction_operation", "transaction_merchant_notification"));
+                "transaction_order", "transaction_operation", "transaction_merchant_notification",
+                "transaction_reserve_clearing_state", "transaction_reserve_clearing_detail"));
         TransactionShardingDataSourceConfiguration configuration = new TransactionShardingDataSourceConfiguration();
         shardingDataSource = ShardingSphereDataSourceFactory.createDataSource(
                 Map.of("master", primary, "slave", replica),
@@ -99,6 +105,90 @@ class ShardingSphereMysql84CompatibilityPocTest {
         if (shardingDataSource instanceof AutoCloseable closeable) {
             closeable.close();
         }
+    }
+
+    /** 同币种跨季度必须合并净额，单季度币种、跨季负数及商户隔离均由真实分片查询验证。 */
+    @Test
+    void shouldMergePendingBalancesAcrossQuarters() {
+        JdbcTemplate read = direct(replica);
+        read.update("""
+                INSERT INTO transaction_operation_202603
+                    (operation_id, transaction_date_time, status, version, merchant_id, transaction_type,
+                     transaction_status, settlement_status, label_currency, label_amount, deleted)
+                VALUES
+                    ('P1','2026-09-30 23:59:59.999','OK',0,'M','PAYMENT','SUCCESS','NOT_SETTLED','USD',100.25,0),
+                    ('P2','2026-07-01','OK',0,'M','CAPTURE','SUCCESS','NOT_SETTLED','EUR',1.000001,0)
+                """);
+        read.update("""
+                INSERT INTO transaction_operation_202604
+                    (operation_id, transaction_date_time, status, version, merchant_id, transaction_type,
+                     transaction_status, settlement_status, label_currency, label_amount, deleted)
+                VALUES
+                    ('P3','2026-10-01','OK',0,'M','PAYMENT','SUCCESS','NOT_SETTLED','USD',24.75,0),
+                    ('R1','2026-10-02','OK',0,'M','REFUND','SUCCESS','NOT_SETTLED','USD',5,0),
+                    ('C1','2026-10-02','OK',0,'M','CHARGEBACK','SUCCESS','NOT_SETTLED','EUR',2,0),
+                    ('P4','2026-10-03','OK',0,'M','PRE_AUTH_COMPLETION','SUCCESS','NOT_SETTLED','HKD',3,0),
+                    ('P5','2026-10-03','OK',0,'X','PAYMENT','SUCCESS','NOT_SETTLED','USD',99,0),
+                    ('P6','2026-12-01','OK',0,'M','PAYMENT','SUCCESS','NOT_SETTLED','USD',88,0)
+                """);
+        var parameters = new MapSqlParameterSource()
+                .addValue("merchantId", "M")
+                .addValue("beginTime", LocalDateTime.of(2026, 7, 1, 0, 0))
+                .addValue("endTime", LocalDateTime.of(2026, 12, 1, 0, 0))
+                .addValue("transactionStatus", "SUCCESS")
+                .addValue("settlementStatus", "NOT_SETTLED")
+                .addValue("fundTransactionTypes", List.of(
+                        "PAYMENT", "CAPTURE", "PRE_AUTH_COMPLETION", "REFUND", "CHARGEBACK"))
+                .addValue("debitTransactionTypes", List.of("REFUND", "CHARGEBACK"));
+
+        var rows = PendingBalanceQuery.read(new NamedParameterJdbcTemplate(jdbcTemplate), parameters, Balance.class);
+
+        assertEquals(List.of("EUR", "HKD", "USD"), rows.stream().map(Balance::getCurrency).toList());
+        assertEquals(new BigDecimal("120.000000"), rows.get(2).getAmount());
+        assertEquals(new BigDecimal("-0.999999"), rows.get(0).getAmount());
+        assertEquals(new BigDecimal("3.000000"), rows.get(1).getAmount());
+    }
+
+    /** 同一笔保证金跨季度重开，原释放入账不能排除本轮明细或其他留存。只在副本提供数据。 */
+    @Test
+    void shouldAggregateReserveAcrossQuartersWithoutMatchingAnOlderPosting() {
+        JdbcTemplate read = direct(replica);
+        read.update("""
+                INSERT INTO transaction_reserve_clearing_state_202603 VALUES
+                    ('M', '2026-08-01', 'USD', 'OPEN', 3), ('X', '2026-08-01', 'USD', 'OPEN', 100),
+                    ('M', '2026-08-01', 'JPY', 'OPEN', 500)
+                """);
+        read.update("""
+                INSERT INTO transaction_reserve_clearing_detail_202604 VALUES
+                    ('M','2026-10-01','JPY','RS-JPY',1,'J1','2026-08-02','RELEASE','ACTIVE',200),
+                    ('M','2026-10-01','USD','RS',1,'R1','2026-08-01','RELEASE','ACTIVE',10),
+                    ('M','2026-10-02','USD','RS',3,'R3','2026-08-01','RELEASE','ACTIVE',4),
+                    ('M','2026-10-03','USD','RS',4,'R4','2026-08-01','RELEASE','SUPERSEDED',5),
+                    ('M','2026-10-04','USD','RS',5,'R5','2026-06-01','RELEASE','ACTIVE',20)
+                """);
+        read.update("INSERT INTO settlement_batch VALUES ('M','B','POSTED')");
+        read.update("""
+                INSERT INTO settlement_candidate VALUES
+                    ('M','RESERVE_RELEASE','RS',1,'R1','2026-10-01','POSTED','B'),
+                    ('M','RESERVE_RELEASE','RS',1,'R1','2026-10-01','POSTED','B'),
+                    ('M','RESERVE_RELEASE','RS',3,'OLD','2026-10-02','POSTED','B')
+                """);
+        var rows = UnsettledReserveQuery.read(new NamedParameterJdbcTemplate(jdbcTemplate), "M",
+                LocalDateTime.of(2026, 7, 1, 0, 0), LocalDateTime.of(2026, 12, 1, 0, 0), Balance.class);
+        assertEquals(2, rows.size());
+        assertEquals("JPY", rows.get(0).getCurrency());
+        assertEquals(0, new BigDecimal("700").compareTo(rows.get(0).getAmount()));
+        assertEquals("USD", rows.get(1).getCurrency());
+        assertEquals(0, new BigDecimal("7").compareTo(rows.get(1).getAmount()));
+    }
+
+    /** 模拟两端的币种汇总接收对象。 */
+    @lombok.Data
+    public static class Balance {
+        /** 交易标签币种或保证金原币种。 */
+        private String currency;
+        /** 当前币种的汇总金额。 */
+        private BigDecimal amount;
     }
 
     @Test
@@ -213,16 +303,45 @@ class ShardingSphereMysql84CompatibilityPocTest {
         template.execute("DROP TABLE IF EXISTS payment_transaction_auxiliary");
         template.execute("CREATE TABLE payment_transaction_auxiliary ("
                 + "id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY, request_id VARCHAR(64) NOT NULL, status VARCHAR(32) NOT NULL)");
+        template.execute("DROP TABLE IF EXISTS settlement_batch, settlement_candidate");
+        template.execute("""
+                CREATE TABLE settlement_batch (
+                    merchant_id VARCHAR(64), settlement_batch_no VARCHAR(64), batch_status VARCHAR(24))
+                """);
+        template.execute("""
+                CREATE TABLE settlement_candidate (
+                    merchant_id VARCHAR(64), source_type VARCHAR(24), source_business_id VARCHAR(64),
+                    source_revision INT, source_transaction_id VARCHAR(64), source_transaction_date_time DATETIME(3),
+                    candidate_status VARCHAR(24), settlement_batch_no VARCHAR(64))
+                """);
         for (String suffix : List.of("202603", "202604")) {
+            template.execute("DROP TABLE IF EXISTS transaction_reserve_clearing_state_" + suffix);
+            template.execute("DROP TABLE IF EXISTS transaction_reserve_clearing_detail_" + suffix);
+            template.execute("""
+                    CREATE TABLE transaction_reserve_clearing_state_%s (
+                        merchant_id VARCHAR(64), transaction_date_time DATETIME(3), reserve_currency CHAR(3),
+                        reserve_status VARCHAR(24), remaining_amount DECIMAL(24,8))
+                    """.formatted(suffix));
+            template.execute("""
+                    CREATE TABLE transaction_reserve_clearing_detail_%s (
+                        merchant_id VARCHAR(64), transaction_date_time DATETIME(3), reserve_currency CHAR(3),
+                        finance_state_id VARCHAR(64), clearing_revision INT, transaction_id VARCHAR(64),
+                        original_transaction_date_time DATETIME(3), reserve_action_type VARCHAR(16),
+                        record_status VARCHAR(16), released_amount DECIMAL(24,8))
+                    """.formatted(suffix));
             template.execute("DROP TABLE IF EXISTS transaction_order_" + suffix);
             template.execute("DROP TABLE IF EXISTS transaction_operation_" + suffix);
             template.execute("DROP TABLE IF EXISTS transaction_merchant_notification_" + suffix);
             template.execute("CREATE TABLE transaction_order_" + suffix + " ("
                     + "id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY, operation_id VARCHAR(64) NOT NULL, "
                     + "transaction_date_time DATETIME(3) NOT NULL, status VARCHAR(32) NOT NULL, version INT NOT NULL)");
-            template.execute("CREATE TABLE transaction_operation_" + suffix + " ("
-                    + "id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY, operation_id VARCHAR(64) NOT NULL, "
-                    + "transaction_date_time DATETIME(3) NOT NULL, status VARCHAR(32) NOT NULL, version INT NOT NULL)");
+            template.execute("""
+                    CREATE TABLE transaction_operation_%s (
+                        id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY, operation_id VARCHAR(64) NOT NULL,
+                        transaction_date_time DATETIME(3) NOT NULL, status VARCHAR(32) NOT NULL, version INT NOT NULL,
+                        merchant_id VARCHAR(64), transaction_type VARCHAR(32), transaction_status VARCHAR(32),
+                        settlement_status VARCHAR(32), label_currency CHAR(3), label_amount DECIMAL(20,6), deleted INT)
+                    """.formatted(suffix));
             template.execute("CREATE TABLE transaction_merchant_notification_" + suffix + " ("
                     + "id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY, notify_id VARCHAR(64) NOT NULL, "
                     + "transaction_date_time DATETIME(3) NOT NULL, notify_status VARCHAR(32) NOT NULL, version INT NOT NULL)");

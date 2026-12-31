@@ -48,11 +48,6 @@ public class DefaultClearingPreparationService implements ClearingPreparationSer
      */
     private static final Set<String> NON_EXECUTED_THREE_DS_INDICATORS =
             Set.of("N", "NO", "NONE", "NOT_REQUIRED", "SKIPPED", "FAILED", "REQUIRED");
-    /**
-     * 只有形成正向资金事实的交易类型可以创建保证金扣留。
-     */
-    private static final Set<String> RESERVE_HOLD_TRANSACTION_TYPES =
-            Set.of("PAYMENT", "CAPTURE", "PRE_AUTH_COMPLETION");
 
     /**
      * 读取非分表定位记录、支付维度和真实风险调用事实。
@@ -321,7 +316,7 @@ public class DefaultClearingPreparationService implements ClearingPreparationSer
      */
     private LocalDate reserveReleaseDate(ClearingOperationFacts operation,
                                          ReservePolicySnapshot reserve) {
-        if (reserve == null || !RESERVE_HOLD_TRANSACTION_TYPES.contains(operation.transactionType())
+        if (reserve == null || !operation.hasSuccessfulPaymentOrCapture()
                 || reserve.reserveRate().signum() == 0) {
             return null;
         }

@@ -51,6 +51,22 @@ class JdbcMerchantPendingBalanceQueryServiceTests {
         verify(readExecutor, never()).readPrimary(any());
     }
 
+    /** 同币种完全抵消仍保留零净额，没有合格交易的商户不应生成余额行。 */
+    @Test
+    void shouldDistinguishZeroPendingBalanceFromNoTransactions() {
+        JdbcDataSource dataSource = dataSource();
+        JdbcTemplate jdbc = prepareTransactionOperationTable(dataSource);
+        insert(jdbc, "merchant-a", "CAPTURE", "SUCCESS", "NOT_SETTLED", "USD", "1.000001");
+        insert(jdbc, "merchant-a", "REFUND", "SUCCESS", "NOT_SETTLED", "USD", "1.000001");
+        var service = service(dataSource, executingReadExecutor());
+
+        assertThat(service.sumPendingBalances("merchant-a")).singleElement().satisfies(balance -> {
+            assertThat(balance.getCurrency()).isEqualTo("USD");
+            assertThat(balance.getAmount()).isEqualByComparingTo(BigDecimal.ZERO);
+        });
+        assertThat(service.sumPendingBalances("merchant-b")).isEmpty();
+    }
+
     /**
      * 保证金清分生成后立即计入；释放候选只有最终入账后才从原币种余额移除。
      */
@@ -92,6 +108,38 @@ class JdbcMerchantPendingBalanceQueryServiceTests {
         assertThatThrownBy(() -> service.sumPendingBalances(" ")).isInstanceOf(ApiException.class);
 
         verify(readExecutor, never()).read(any());
+    }
+
+    /** 旧版已入账不抵消新增留存，重开后再次释放只计当前明细，批次冲正时恢复该笔。 */
+    @Test
+    void shouldTrackReopenedReserveAndEachReleaseIndependently() {
+        JdbcDataSource dataSource = dataSource();
+        JdbcTemplate jdbc = prepareReserveTables(dataSource);
+        var service = service(dataSource, executingReadExecutor());
+        insertReserveState(jdbc, "merchant-a", "RS", "USD", "3", "10", "OPEN");
+        insertSettlementBatch(jdbc, "B1", "POSTED");
+        insertReserveCandidate(jdbc, "RS", "POSTED", "B1");
+        assertThat(service.sumUnsettledReserveBalances("merchant-a")).singleElement()
+                .satisfies(row -> assertThat(row.getAmount()).isEqualByComparingTo("3"));
+
+        jdbc.update("UPDATE transaction_reserve_clearing_state SET reserve_status='FULLY_RELEASED', "
+                + "remaining_amount=0, released_amount=13");
+        insertRelease(jdbc, "merchant-a", "RS", "USD", "3", 3);
+        insertRelease(jdbc, "merchant-b", "OTHER", "USD", "60", 3);
+        insertSettlementBatch(jdbc, "B3", "POSTED");
+        jdbc.update("""
+                INSERT INTO settlement_candidate (source_type, source_business_id, candidate_status,
+                    settlement_batch_no, merchant_id, source_revision, source_transaction_id, source_transaction_date_time)
+                VALUES ('RESERVE_RELEASE', 'RS', 'POSTED', 'B3', 'merchant-a', 3, 'RS-3', '2026-08-19 00:00:01')
+                """);
+        assertThat(service.sumUnsettledReserveBalances("merchant-a")).singleElement()
+                .satisfies(row -> assertThat(row.getAmount()).isEqualByComparingTo("3"));
+        jdbc.update("UPDATE settlement_candidate SET source_transaction_date_time='2026-08-19 00:00:00' "
+                + "WHERE source_revision=3");
+        assertThat(service.sumUnsettledReserveBalances("merchant-a")).isEmpty();
+        jdbc.update("UPDATE settlement_batch SET batch_status='REVERSED' WHERE settlement_batch_no='B3'");
+        assertThat(service.sumUnsettledReserveBalances("merchant-a")).singleElement()
+                .satisfies(row -> assertThat(row.getAmount()).isEqualByComparingTo("3"));
     }
 
     private JdbcMerchantPendingBalanceQueryService service(
@@ -141,15 +189,26 @@ class JdbcMerchantPendingBalanceQueryServiceTests {
                 )
                 """);
         jdbc.execute("""
+                CREATE TABLE transaction_reserve_clearing_detail (
+                    finance_state_id VARCHAR(64), merchant_id VARCHAR(64), reserve_currency CHAR(3),
+                    released_amount DECIMAL(20,6), clearing_revision INT, transaction_id VARCHAR(64),
+                    original_transaction_date_time TIMESTAMP, transaction_date_time TIMESTAMP,
+                    reserve_action_type VARCHAR(16), record_status VARCHAR(16)
+                )
+                """);
+        jdbc.execute("""
                 CREATE TABLE settlement_candidate (
                     source_type VARCHAR(32) NOT NULL,
                     source_business_id VARCHAR(64) NOT NULL,
                     candidate_status VARCHAR(24) NOT NULL,
-                    settlement_batch_no VARCHAR(64)
+                    settlement_batch_no VARCHAR(64),
+                    merchant_id VARCHAR(64), source_revision INT, source_transaction_id VARCHAR(64),
+                    source_transaction_date_time TIMESTAMP
                 )
                 """);
         jdbc.execute("""
                 CREATE TABLE settlement_batch (
+                    merchant_id VARCHAR(64) DEFAULT 'merchant-a',
                     settlement_batch_no VARCHAR(64) NOT NULL,
                     batch_status VARCHAR(24) NOT NULL
                 )
@@ -172,6 +231,18 @@ class JdbcMerchantPendingBalanceQueryServiceTests {
                         """,
                 reserveStateId, merchantId, currency, new BigDecimal(remainingAmount),
                 new BigDecimal(releasedAmount), reserveStatus);
+        if (new BigDecimal(releasedAmount).signum() > 0) {
+            insertRelease(jdbc, merchantId, reserveStateId, currency, releasedAmount, 1);
+        }
+    }
+
+    /** 保证金释放以状态主键和修订号关联独立交易。 */
+    private void insertRelease(JdbcTemplate jdbc, String merchantId, String stateId,
+                               String currency, String amount, int revision) {
+        jdbc.update("""
+                INSERT INTO transaction_reserve_clearing_detail VALUES
+                  (?, ?, ?, ?, ?, ?, '2026-08-18 10:00:00', '2026-08-19 00:00:00', 'RELEASE', 'ACTIVE')
+                """, stateId, merchantId, currency, new BigDecimal(amount), revision, stateId + "-" + revision);
     }
 
     private void insertReserveCandidate(JdbcTemplate jdbc,
@@ -179,10 +250,11 @@ class JdbcMerchantPendingBalanceQueryServiceTests {
                                         String candidateStatus,
                                         String settlementBatchNo) {
         jdbc.update("""
-                        INSERT INTO settlement_candidate (
-                            source_type, source_business_id, candidate_status, settlement_batch_no
-                        ) VALUES ('RESERVE_RELEASE', ?, ?, ?)
-                        """, reserveStateId, candidateStatus, settlementBatchNo);
+                        INSERT INTO settlement_candidate (source_type, source_business_id, candidate_status,
+                            settlement_batch_no, merchant_id, source_revision, source_transaction_id,
+                            source_transaction_date_time)
+                        VALUES ('RESERVE_RELEASE', ?, ?, ?, 'merchant-a', 1, ?, '2026-08-19 00:00:00')
+                        """, reserveStateId, candidateStatus, settlementBatchNo, reserveStateId + "-1");
     }
 
     private void insertSettlementBatch(JdbcTemplate jdbc, String settlementBatchNo, String batchStatus) {

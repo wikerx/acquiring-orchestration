@@ -159,6 +159,7 @@ class ClearingPersistenceMapperContractTest {
                 .contains("#{returnAmount} > 0")
                 .contains("retained_amount + debit_adjustment_amount")
                 .contains("returned_amount + released_amount + credit_adjustment_amount + remaining_amount")
+                .contains("retained_amount >= returned_amount + released_amount + credit_adjustment_amount + #{returnAmount}")
                 .contains("remaining_amount = #{remainingAmount} + #{returnAmount}")
                 .contains("#{reserveStatus} = 'OPEN' AND #{remainingAmount} > 0")
                 .contains("#{reserveStatus} = 'FULLY_RETURNED' AND #{remainingAmount} = 0");

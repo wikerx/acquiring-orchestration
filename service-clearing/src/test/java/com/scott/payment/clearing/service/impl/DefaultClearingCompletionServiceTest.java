@@ -56,6 +56,7 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Set;
+import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
@@ -301,6 +302,111 @@ class DefaultClearingCompletionServiceTest {
 
     @Test
     void completeRefundShouldReverseActualSourceFeeAndReturnReserveWithCas() {
+        verifyRefund(state -> { }, "2.00", "7.00");
+    }
+
+    /** 到期释放、人工调减或前笔返还已经耗尽保证金时，本金、费用、候选仍应正常落库。 */
+    @Test
+    void shouldClearRefundWithoutReturningConsumedReserve() {
+        verifyRefund(state -> {
+            state.setReleasedAmount(new BigDecimal("9.00"));
+            state.setRemainingAmount(BigDecimal.ZERO);
+            state.setReserveStatus("FULLY_RELEASED");
+        }, "0", "0");
+        verifyRefund(state -> {
+            state.setCreditAdjustmentAmount(new BigDecimal("9.00"));
+            state.setRemainingAmount(BigDecimal.ZERO);
+            state.setReserveStatus("ADJUSTED");
+        }, "0", "0");
+        verifyRefund(state -> {
+            state.setReturnedAmount(new BigDecimal("10.00"));
+            state.setRemainingAmount(BigDecimal.ZERO);
+            state.setReserveStatus("FULLY_RETURNED");
+        }, "0", "0");
+    }
+
+    /** 按剩余交易保证金封顶，同时保留另行追加的保证金余额。 */
+    @Test
+    void shouldRespectAdjustedLiabilityWhenReturningReserve() {
+        verifyRefund(state -> {
+            state.setCreditAdjustmentAmount(new BigDecimal("8.25"));
+            state.setRemainingAmount(new BigDecimal("0.75"));
+        }, "0.75", "0.00");
+        verifyRefund(state -> {
+            state.setDebitAdjustmentAmount(new BigDecimal("3.00"));
+            state.setRemainingAmount(new BigDecimal("12.00"));
+        }, "2.00", "10.00");
+    }
+
+    /** 已退 10，本次退清余下 90。实收手续费 5 和保证金 10 分别扣除前次返还，追加的 3 留待释放。 */
+    @Test
+    void shouldLimitFinalRefundToEachSuccessfulSourceAndKeepManualReserve() {
+        for (String sourceType : List.of("PAYMENT", "CAPTURE", "PRE_AUTH_COMPLETION")) {
+            verifyRefund(refundCommand("USD", sourceType, "90.00"), state -> {
+                state.setDebitAdjustmentAmount(new BigDecimal("3.00"));
+                state.setRemainingAmount(new BigDecimal("12.00"));
+            }, "4.50", "9.00", "3.00", null);
+        }
+    }
+
+    /** 原扣留已经释放或调减的部分，不随新增人工保证金恢复可退额度。 */
+    @Test
+    void shouldNotRefundManualReserveWhenOriginalAmountWasConsumed() {
+        verifyRefund(state -> {
+            state.setReleasedAmount(new BigDecimal("9.00"));
+            state.setDebitAdjustmentAmount(new BigDecimal("3.00"));
+            state.setRemainingAmount(new BigDecimal("3.00"));
+        }, "0", "3.00");
+        verifyRefund(state -> {
+            state.setCreditAdjustmentAmount(new BigDecimal("8.25"));
+            state.setDebitAdjustmentAmount(new BigDecimal("3.00"));
+            state.setRemainingAmount(new BigDecimal("3.75"));
+        }, "0.75", "3.00");
+    }
+
+    /** 即使授权成功也不能直接退款。同一笔请款已退 10 后，剩余 90 不能再多退一分。 */
+    @Test
+    void shouldRejectNonPaymentSourcesAndOverRefundBeforeWriting() {
+        for (String type : List.of("AUTHORIZATION", "PRE_AUTHORIZATION", "INCREMENTAL_AUTHORIZATION")) {
+            verifyRefund(refundCommand("USD", type, "20.00"), state -> { }, null, null, null,
+                    ClearingFailureCodeEnum.SOURCE_CLEARING_NOT_FOUND);
+        }
+        verifyRefund(refundCommand("USD", "CAPTURE", "90.01"), state -> { }, null, null, null,
+                ClearingFailureCodeEnum.RESERVE_RETURN_EXCEEDED);
+    }
+
+    @Test
+    void shouldRejectBrokenReserveFactsBeforeWritingRefund() {
+        verifyRefund(state -> state.setRemainingAmount(new BigDecimal("8")), null, null);
+        verifyRefund(state -> state.setReserveStatus("FULLY_RELEASED"), null, null);
+        verifyRefund(state -> state.setReserveCurrency("EUR"), null, null);
+        verifyRefund(state -> state.setVersion(-1L), null, null);
+        verifyRefund(state -> {
+            state.setDebitAdjustmentAmount(new BigDecimal("0.001"));
+            state.setRemainingAmount(new BigDecimal("9.001"));
+        }, null, null);
+        verifyRefund(state -> {
+            state.setDebitAdjustmentAmount(new BigDecimal("3.00"));
+            state.setReturnedAmount(new BigDecimal("11.00"));
+            state.setRemainingAmount(new BigDecimal("2.00"));
+        }, null, null);
+        verifyRefund(state -> state.setDebitAdjustmentAmount(new BigDecimal("-1")), null, null);
+        verifyRefund(state -> {
+            state.setReleasedAmount(new BigDecimal("9.00"));
+            state.setRemainingAmount(BigDecimal.ZERO);
+        }, null, null);
+    }
+
+    private void verifyRefund(Consumer<ClearingReserveStateDO> stateChange,
+                              String expectedReturn, String expectedRemaining) {
+        verifyRefund(refundCommand("USD"), stateChange, "1.00", expectedReturn, expectedRemaining,
+                expectedReturn == null ? ClearingFailureCodeEnum.RESERVE_STATE_CONFLICT : null);
+    }
+
+    /** 复用真实清分计算，分别核对退款本金、实收手续费上限、保证金明细、汇总和结算候选。 */
+    private void verifyRefund(CompletionCommand command, Consumer<ClearingReserveStateDO> stateChange,
+                              String expectedFee, String expectedReturn, String expectedRemaining,
+                              ClearingFailureCodeEnum expectedFailure) {
         ClearingTransactionFinanceStateMapper financeMapper = mock(ClearingTransactionFinanceStateMapper.class);
         ClearingTransactionDetailMapper detailMapper = mock(ClearingTransactionDetailMapper.class);
         ClearingReserveMapper reserveMapper = mock(ClearingReserveMapper.class);
@@ -310,29 +416,34 @@ class DefaultClearingCompletionServiceTest {
         ClearingTransactionIdempotencyMapper idempotencyMapper = mock(ClearingTransactionIdempotencyMapper.class);
         ClearingTransactionEventOutboxMapper outboxMapper = mock(ClearingTransactionEventOutboxMapper.class);
         GlobalIdGenerator idGenerator = mock(GlobalIdGenerator.class);
+        ClearingSettlementCandidateService candidates = mock(ClearingSettlementCandidateService.class);
         DefaultClearingCompletionService service = new DefaultClearingCompletionService(
                 financeMapper, detailMapper, reserveMapper, tierMapper, contextMapper, projectionService,
                 idempotencyMapper, outboxMapper, new DefaultClearingCalculationService(), idGenerator,
-                mock(ClearingSettlementCandidateService.class),
+                candidates,
                 mock(com.scott.payment.clearing.service.ClearingAnomalyService.class),
                 mock(ClearingOperationalMetrics.class),
                 mock(com.scott.payment.clearing.mapper.ClearingTierPeriodReplayMapper.class));
         LocalDateTime now = LocalDateTime.of(2026, 8, 26, 12, 30);
-        CompletionCommand command = refundCommand();
+        LocatorFacts source = command.source().locator();
         LocalDateTime refundTime = command.currentLocator().transactionDateTime();
         LocalDateTime sourceTime = command.source().locator().transactionDateTime();
         List<LocatorFacts> refundLocators = List.of(
-                new LocatorFacts("RF-1", "OP-1", "PAY-1", "M-1", "ORDER-1",
-                        "REFUND", refundTime.minusDays(1), sourceTime),
+                new LocatorFacts("RF-1", "OP-1", source.rootTransactionId(), "M-1", "ORDER-1",
+                        "REFUND", refundTime.minusDays(1), source.rootTransactionDateTime()),
                 command.currentLocator());
 
         when(financeMapper.selectForUpdate("RF-2", refundTime)).thenReturn(processingRefundState(now, refundTime));
         when(financeMapper.selectForUpdate("PAY-1", sourceTime)).thenReturn(clearedSourceState(sourceTime));
-        when(detailMapper.selectActiveRevision("PAY-1", sourceTime, 1)).thenReturn(sourceClearingDetails(sourceTime));
+        List<ClearingTransactionDetailDO> sourceDetails = sourceClearingDetails(sourceTime);
+        sourceDetails.forEach(row -> row.setTransactionType(source.transactionType()));
+        when(detailMapper.selectActiveRevision("PAY-1", sourceTime, 1)).thenReturn(sourceDetails);
         when(contextMapper.selectRefundLocators("M-1", "OP-1"))
                 .thenReturn(refundLocators.stream().map(this::locatorRow).toList());
         when(detailMapper.selectRefundFacts("PAY-1", refundLocators)).thenReturn(refundFacts());
-        when(reserveMapper.selectStateForUpdate("PAY-1", sourceTime)).thenReturn(reserveState(sourceTime));
+        ClearingReserveStateDO locked = reserveState(sourceTime);
+        stateChange.accept(locked);
+        when(reserveMapper.selectStateForUpdate("PAY-1", sourceTime)).thenReturn(locked);
         when(detailMapper.insertBatch(any())).thenAnswer(invocation -> invocation.<List<?>>getArgument(0).size());
         when(reserveMapper.insertDetail(any())).thenReturn(1);
         when(reserveMapper.applyReturn(anyString(), any(), any(Long.class), any(), any(), anyString(),
@@ -345,6 +456,16 @@ class DefaultClearingCompletionServiceTest {
         when(idGenerator.nextId()).thenReturn(
                 "2001", "2002", "2003", "2004", "2005", "2006", "2007", "2008");
 
+        if (expectedFailure != null) {
+            assertThatExceptionOfType(ClearingProcessingException.class)
+                    .isThrownBy(() -> service.complete(command, now))
+                    .satisfies(error -> assertThat(error.getFailureCode())
+                            .isEqualTo(expectedFailure));
+            verify(detailMapper, never()).insertBatch(any());
+            verify(reserveMapper, never()).insertDetail(any());
+            verifyNoInteractions(candidates, idempotencyMapper, outboxMapper, projectionService);
+            return;
+        }
         CompletionResult result = service.complete(command, now);
 
         ArgumentCaptor<List<ClearingTransactionDetailDO>> detailCaptor = ArgumentCaptor.forClass(List.class);
@@ -355,19 +476,35 @@ class DefaultClearingCompletionServiceTest {
         assertThat(reversal.getSourceClearingDetailNo()).isEqualTo("SRC-FEE-1");
         assertThat(reversal.getDirection()).isEqualTo("CREDIT");
         assertThat(reversal.getCurrency()).isEqualTo("USD");
-        assertThat(reversal.getAmount()).isEqualByComparingTo("1.00");
+        assertThat(reversal.getAmount()).isEqualByComparingTo(expectedFee);
 
+        verify(projectionService).updateWithLocator(
+                command.claim().operation(), command.currentLocator(), ClearingStateEnum.CLEARED, null, now);
+        verify(candidates).create(anyString(), anyInt(), any(), anyString(), any(), any(), any());
+        ArgumentCaptor<FinanceSummary> summary = ArgumentCaptor.forClass(FinanceSummary.class);
+        verify(financeMapper).completeProcessing(any(Long.class), anyString(), any(), anyString(),
+                anyInt(), summary.capture(), any());
+        assertThat(summary.getValue().grossLabelAmount())
+                .isEqualByComparingTo(command.claim().operation().labelAmount().negate());
+        if ("0".equals(expectedReturn)) {
+            assertThat(result).isEqualTo(new CompletionResult("CLEARED", 1, 3, 0));
+            verify(reserveMapper, never()).insertDetail(any());
+            verify(reserveMapper, never()).applyReturn(anyString(), any(), any(Long.class), any(), any(),
+                    anyString(), anyString(), any(), any());
+            assertThat(summary.getValue().reserveReversalAmount()).isNull();
+            return;
+        }
+        assertThat(summary.getValue().reserveReversalAmount()).isEqualByComparingTo(expectedReturn);
         ArgumentCaptor<ClearingReserveDetailDO> reserveCaptor = ArgumentCaptor.forClass(ClearingReserveDetailDO.class);
         verify(reserveMapper).insertDetail(reserveCaptor.capture());
         assertThat(reserveCaptor.getValue().getReserveActionType()).isEqualTo("RETURN");
         assertThat(reserveCaptor.getValue().getSourceReserveDetailNo()).isEqualTo("SRC-HOLD-1");
         assertThat(reserveCaptor.getValue().getReserveCurrency()).isEqualTo("USD");
-        assertThat(reserveCaptor.getValue().getReturnedAmount()).isEqualByComparingTo("2.00");
-        assertThat(reserveCaptor.getValue().getRemainingAmount()).isEqualByComparingTo("7.00");
-        verify(reserveMapper).applyReturn("PAY-1", sourceTime, 4L, new BigDecimal("2.00"),
-                new BigDecimal("7.00"), "OPEN", "RF-2", refundTime, now);
-        verify(projectionService).updateWithLocator(
-                command.claim().operation(), command.currentLocator(), ClearingStateEnum.CLEARED, null, now);
+        assertThat(reserveCaptor.getValue().getReturnedAmount()).isEqualByComparingTo(expectedReturn);
+        assertThat(reserveCaptor.getValue().getRemainingAmount()).isEqualByComparingTo(expectedRemaining);
+        BigDecimal remaining = new BigDecimal(expectedRemaining);
+        verify(reserveMapper).applyReturn("PAY-1", sourceTime, 4L, new BigDecimal(expectedReturn),
+                remaining, remaining.signum() == 0 ? "FULLY_RETURNED" : "OPEN", "RF-2", refundTime, now);
         assertThat(result).isEqualTo(new CompletionResult("CLEARED", 1, 3, 1));
     }
 
@@ -801,20 +938,23 @@ class DefaultClearingCompletionServiceTest {
                 RefundFeeReturnPolicy.NONE, List.of(configuredRule), "a".repeat(64));
     }
 
-    private CompletionCommand refundCommand() {
-        return refundCommand("USD");
+    private CompletionCommand refundCommand(String labelCurrency) {
+        return refundCommand(labelCurrency, "PAYMENT", "20.00");
     }
 
-    private CompletionCommand refundCommand(String labelCurrency) {
+    private CompletionCommand refundCommand(String labelCurrency, String sourceType, String refundAmount) {
         LocalDateTime sourceTime = LocalDateTime.of(2026, 8, 20, 9, 0);
         LocalDateTime refundTime = LocalDateTime.of(2026, 8, 26, 10, 0);
+        boolean direct = "PAYMENT".equals(sourceType);
+        String rootId = direct ? "PAY-1" : "AUTH-1";
+        LocalDateTime rootTime = direct ? sourceTime : sourceTime.minusDays(1);
         ClearingOperationFacts refund = new ClearingOperationFacts(
                 "RF-2", "OP-1", "PAY-1", "M-1", "ORDER-1", "REFUND", "SUCCESS",
-                labelCurrency, new BigDecimal("20.00"), labelCurrency, new BigDecimal("20.00"),
-                labelCurrency, new BigDecimal("20.00"), 2, refundTime, refundTime.minusHours(8),
+                labelCurrency, new BigDecimal(refundAmount), labelCurrency, new BigDecimal(refundAmount),
+                labelCurrency, new BigDecimal(refundAmount), 2, refundTime, refundTime.minusHours(8),
                 "Asia/Shanghai", 8);
         ClearingOperationFacts source = new ClearingOperationFacts(
-                "PAY-1", "OP-1", null, "M-1", "ORDER-1", "PAYMENT", "SUCCESS",
+                "PAY-1", "OP-1", direct ? null : rootId, "M-1", "ORDER-1", sourceType, "SUCCESS",
                 labelCurrency, new BigDecimal("100.00"), labelCurrency, new BigDecimal("100.00"),
                 labelCurrency, new BigDecimal("100.00"), 2, sourceTime, sourceTime.minusHours(8),
                 "Asia/Shanghai", 6);
@@ -830,12 +970,12 @@ class DefaultClearingCompletionServiceTest {
         message.setTransactionType("REFUND");
         message.setTransactionDateTime(refundTime);
         LocatorFacts currentLocator = new LocatorFacts(
-                "RF-2", "OP-1", "PAY-1", "M-1", "ORDER-1", "REFUND", refundTime, sourceTime);
+                "RF-2", "OP-1", rootId, "M-1", "ORDER-1", "REFUND", refundTime, rootTime);
         LocatorFacts sourceLocator = new LocatorFacts(
-                "PAY-1", "OP-1", "PAY-1", "M-1", "ORDER-1", "PAYMENT", sourceTime, sourceTime);
+                "PAY-1", "OP-1", rootId, "M-1", "ORDER-1", sourceType, sourceTime, rootTime);
         return new CompletionCommand(message, claim, "worker-2", refundSnapshot(), currentLocator,
                 "BANK_CARD", "VISA", Set.of(),
-                new SourceContext(source, sourceLocator, sourceSnapshot(), "FS-PAY-1", 1),
+                new SourceContext(source, sourceLocator, sourceSnapshot(sourceType), "FS-PAY-1", 1),
                 refundTime.toLocalDate(), null);
     }
 
@@ -854,13 +994,13 @@ class DefaultClearingCompletionServiceTest {
                 RefundFeeReturnPolicy.NONE, List.of(configuredRule), "b".repeat(64));
     }
 
-    private FeeVersionSnapshot sourceSnapshot() {
+    private FeeVersionSnapshot sourceSnapshot(String sourceType) {
         FeeRuleSnapshot rule = new FeeRuleSnapshot(
                 101L, FeeMode.STANDARD, new BigDecimal("10"),
                 new Money(new BigDecimal("1.00"), "USD", 2), null,
                 new Money(new BigDecimal("5.00"), "USD", 2), null);
         FeeRuleConfigurationSnapshot configuredRule = new FeeRuleConfigurationSnapshot(
-                101L, "TRANSACTION_FEE", "PAYMENT", "BANK_CARD", "VISA", "NONE", "SUCCESS",
+                101L, "TRANSACTION_FEE", sourceType, "BANK_CARD", "VISA", "NONE", "SUCCESS",
                 rule, List.of());
         return new FeeVersionSnapshot(
                 3, "M-1", 10L, 11L, 2, LocalDateTime.of(2026, 8, 20, 8, 59), "USD",
@@ -985,6 +1125,8 @@ class DefaultClearingCompletionServiceTest {
         row.setRetainedAmount(new BigDecimal("10.00"));
         row.setReturnedAmount(new BigDecimal("1.00"));
         row.setReleasedAmount(BigDecimal.ZERO);
+        row.setDebitAdjustmentAmount(BigDecimal.ZERO);
+        row.setCreditAdjustmentAmount(BigDecimal.ZERO);
         row.setRemainingAmount(new BigDecimal("9.00"));
         row.setExpectedReserveReleaseDate(LocalDate.of(2027, 2, 16));
         row.setReserveStatus("OPEN");

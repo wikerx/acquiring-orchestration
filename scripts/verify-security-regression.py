@@ -11,9 +11,9 @@ from xml.etree import ElementTree
 
 ROOT = Path(__file__).resolve().parents[1]
 MATRIX = ROOT / "scripts/security-regression.tsv"
-MODULES = ":service-admin,:service-merchant,:service-job,:service-openapi,:service-data,:service-payment"
+MODULES = ":service-admin,:service-merchant,:service-job,:service-openapi,:service-data,:service-payment,:service-clearing"
 REQUIRED = set("""
-    U01 U02 U03 U04 U06 U07 U09 U10 U12 U13 U15 U16 U17 U20 U24 U25 U30 U31 U32 U33 U34 U35 U36 U37 U38 U40 U41 U43 U44 U45 U46 U48 U49 U50 U51 U52
+    U01 U02 U03 U04 U06 U07 U08 U09 U10 U12 U13 U15 U16 U17 U20 U24 U25 U26 U30 U31 U32 U33 U34 U35 U36 U37 U38 U40 U41 U43 U44 U45 U46 U48 U49 U50 U51 U52
     BK-01 BK-02 BK-03 FE-02 LOGIN-MFA OP-MFA
 """.split())
 
@@ -31,7 +31,7 @@ def select_tests(matrix, with_docker):
         issues[profile].add(issue)
         if with_docker or profile == "local":
             selected.setdefault(suite, set()).update(methods)
-    if issues["local"] != REQUIRED or issues["docker"] != {"U03", "U10", "U46"}:
+    if issues["local"] != REQUIRED or issues["docker"] != {"U03", "U10", "U26", "U46"}:
         raise ValueError("整改编号或独立容器验证项缺失，请核对 security-regression.tsv")
     return selected
 
@@ -72,7 +72,7 @@ def verify_reports(required, before, after):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--with-docker", action="store_true", help="额外执行 U03、U10、U46 的 Testcontainers 实库测试")
+    parser.add_argument("--with-docker", action="store_true", help="额外执行 U03、U10、U26、U46 的 Testcontainers 实库测试")
     parser.add_argument("--offline", action="store_true", help="只使用 Maven 本地依赖")
     parser.add_argument("--staged", action="store_true", help="仅检验 Git 暂存区，在临时副本构建")
     args = parser.parse_args()
@@ -92,7 +92,7 @@ def main():
         command.insert(1, "-o")
     subprocess.run(command, cwd=ROOT, check=True)
     total = verify_reports(required, before, report_versions(ROOT))
-    profile = "含 U03、U10、U46 容器测试" if args.with_docker else "未运行容器测试"
+    profile = "含 U03、U10、U26、U46 容器测试" if args.with_docker else "未运行容器测试"
     print(f"回归通过，{len(required)} 个测试类，{total} 项，{profile}")
 
 

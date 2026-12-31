@@ -5,11 +5,12 @@ import com.scott.payment.admin.entity.fund.FundAccountEntities.ReserveBalanceAgg
 import com.scott.payment.admin.service.AdminTransactionFundQueryService;
 import com.scott.payment.component.core.enums.ApiResultEnum;
 import com.scott.payment.component.core.exception.ServiceException;
+import com.scott.payment.component.db.settlement.PendingBalanceQuery;
+import com.scott.payment.component.db.settlement.UnsettledReserveQuery;
 import com.scott.payment.component.db.sharding.TransactionLogicalReadExecutor;
 import com.scott.payment.component.db.sharding.TransactionQueryJdbcTemplateFactory;
 import com.scott.payment.component.db.sharding.TransactionShardingProperties;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.jdbc.core.BeanPropertyRowMapper;
 import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -110,24 +111,8 @@ public class JdbcAdminTransactionFundQueryService implements AdminTransactionFun
     public List<PendingBalanceAggregate> sumPendingBalances(String merchantId) {
         String normalizedMerchantId = requireMerchantId(merchantId);
         MapSqlParameterSource parameters = fundParameters(normalizedMerchantId);
-        return transactionLogicalReadExecutor.read(() -> jdbcTemplate.query("""
-                SELECT merchant_id AS merchantId,
-                       label_currency AS currency,
-                       COALESCE(SUM(CASE
-                           WHEN transaction_type IN (:debitTransactionTypes) THEN -label_amount
-                           ELSE label_amount
-                       END), 0) AS amount
-                FROM transaction_operation
-                WHERE merchant_id = :merchantId
-                  AND transaction_date_time >= :beginTime
-                  AND transaction_date_time < :endTime
-                  AND transaction_status = :transactionStatus
-                  AND settlement_status = :settlementStatus
-                  AND transaction_type IN (:fundTransactionTypes)
-                  AND deleted = 0
-                GROUP BY merchant_id, label_currency
-                ORDER BY label_currency
-                """, parameters, BeanPropertyRowMapper.newInstance(PendingBalanceAggregate.class)));
+        return transactionLogicalReadExecutor.read(() ->
+                PendingBalanceQuery.read(jdbcTemplate, parameters, PendingBalanceAggregate.class));
     }
 
     /**
@@ -137,40 +122,9 @@ public class JdbcAdminTransactionFundQueryService implements AdminTransactionFun
     @Transactional(propagation = Propagation.NOT_SUPPORTED)
     public List<ReserveBalanceAggregate> sumUnsettledReserveBalances(String merchantId) {
         String normalizedMerchantId = requireMerchantId(merchantId);
-        MapSqlParameterSource parameters = new MapSqlParameterSource()
-                .addValue("merchantId", normalizedMerchantId)
-                .addValue("beginTime", registeredNodeBegin)
-                .addValue("endTime", LocalDateTime.now(clock));
-        return transactionLogicalReadExecutor.read(() -> jdbcTemplate.query("""
-                SELECT reserve_currency AS currency,
-                       SUM(CASE
-                           WHEN reserve_status = 'FULLY_RELEASED' THEN released_amount
-                           ELSE remaining_amount
-                       END) AS amount
-                FROM transaction_reserve_clearing_state reserve_state
-                WHERE merchant_id = :merchantId
-                  AND transaction_date_time >= :beginTime
-                  AND transaction_date_time < :endTime
-                  AND CASE
-                          WHEN reserve_status = 'FULLY_RELEASED' THEN released_amount
-                          ELSE remaining_amount
-                      END > 0
-                  AND NOT EXISTS (
-                      SELECT 1
-                      FROM settlement_candidate candidate
-                      WHERE candidate.source_type = 'RESERVE_RELEASE'
-                        AND candidate.source_business_id = reserve_state.reserve_state_id
-                        AND candidate.candidate_status = 'POSTED'
-                        AND EXISTS (
-                            SELECT 1
-                            FROM settlement_batch batch
-                            WHERE batch.settlement_batch_no = candidate.settlement_batch_no
-                              AND batch.batch_status = 'POSTED'
-                        )
-                  )
-                GROUP BY reserve_currency
-                ORDER BY reserve_currency
-                """, parameters, BeanPropertyRowMapper.newInstance(ReserveBalanceAggregate.class)));
+        LocalDateTime endTime = LocalDateTime.now(clock);
+        return transactionLogicalReadExecutor.read(() -> UnsettledReserveQuery.read(
+                jdbcTemplate, normalizedMerchantId, registeredNodeBegin, endTime, ReserveBalanceAggregate.class));
     }
 
     /**

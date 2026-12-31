@@ -51,5 +51,6 @@ class SecurityRegressionTest(unittest.TestCase):
         local = CHECK["select_tests"](StringIO(matrix), False)
         complete = CHECK["select_tests"](StringIO(matrix), True)
         self.assertEqual({"MerchantKeyMigrationMysqlTests", "MerchantKeyCryptoUsageTests",
-                          "MerchantOpenApiIsoDictionaryTests", "ManualFundLockMysqlTests"},
+                          "MerchantOpenApiIsoDictionaryTests", "ManualFundLockMysqlTests",
+                          "ShardingSphereMysql84CompatibilityPocTest"},
                          {name.split(".")[-1] for name in complete.keys() - local.keys()})

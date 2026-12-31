@@ -42,4 +42,10 @@ public record ClearingOperationFacts(String transactionId,
                                      LocalDateTime transactionUtcTime,
                                      String transactionTimeZone,
                                      Integer operationVersion) {
+
+    /** 授权和增量只改变可用额度，成功支付、请款和预授权完成才构成计提及退款来源。 */
+    public boolean hasSuccessfulPaymentOrCapture() {
+        return "SUCCESS".equals(transactionStatus) && ("PAYMENT".equals(transactionType)
+                || "CAPTURE".equals(transactionType) || "PRE_AUTH_COMPLETION".equals(transactionType));
+    }
 }

@@ -205,6 +205,7 @@ public interface ClearingReserveMapper {
               AND #{returnAmount} > 0
               AND retained_amount + debit_adjustment_amount
                   = returned_amount + released_amount + credit_adjustment_amount + remaining_amount
+              AND retained_amount >= returned_amount + released_amount + credit_adjustment_amount + #{returnAmount}
               AND remaining_amount >= #{returnAmount}
               AND remaining_amount = #{remainingAmount} + #{returnAmount}
               AND ((#{reserveStatus} = 'OPEN' AND #{remainingAmount} > 0)
