@@ -609,8 +609,8 @@ class JdbcAdminTransactionQueryServiceTest {
         verify(jdbcTemplate, atLeast(2)).query(
                 sqlCaptor.capture(), any(MapSqlParameterSource.class), any(RowMapper.class));
         assertThat(sqlCaptor.getAllValues()).allSatisfy(sql -> assertThat(sql)
-                .contains("o.label_currency", "o.label_amount")
-                .doesNotContain("o.transaction_currency", "o.transaction_amount", "o.currency_exponent"));
+                .contains("o.label_currency", "SUM(COALESCE(o.label_amount, 0)) AS amount")
+                .doesNotContain("COALESCE(SUM(", "o.transaction_currency", "o.transaction_amount", "o.currency_exponent"));
     }
 
     private ResultSet operationSummaryResultSet(String transactionStatus,
@@ -717,6 +717,7 @@ class JdbcAdminTransactionQueryServiceTest {
                 .findFirst()
                 .orElseThrow();
         assertThat(summarySql)
+                .doesNotContain("COALESCE(SUM(")
                 .contains("SUM(CASE WHEN transaction_status = 'SUCCESS' THEN 1 ELSE 0 END)")
                 .contains("SUM(CASE WHEN transaction_status = 'FAILED' THEN 1 ELSE 0 END)")
                 .contains("SUM(CASE WHEN transaction_status IN ('PENDING', 'PROCESSING') THEN 1 ELSE 0 END)")

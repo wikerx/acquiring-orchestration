@@ -321,6 +321,7 @@ public class JdbcMerchantTransactionQueryService implements MerchantTransactionQ
      * @return 跨季度操作统计
      */
     private TransactionOperationSummaryResponse operationSummary(TransactionPageQuery safeQuery) {
+        // 跨季度归并只识别顶层聚合，金额空值在 SUM 内部处理，避免只取首个分片。
         SummaryAccumulator accumulator = new SummaryAccumulator();
         selectAmountSummary(
                 TRANSACTION_OPERATION_TABLE,
@@ -411,7 +412,7 @@ public class JdbcMerchantTransactionQueryService implements MerchantTransactionQ
                 SELECT o.transaction_status AS transaction_status,
                        COALESCE(NULLIF(TRIM(o.label_currency), ''), 'UNKNOWN') AS currency,
                        COUNT(1) AS count,
-                       COALESCE(SUM(COALESCE(o.label_amount, 0)), 0) AS amount
+                       SUM(COALESCE(o.label_amount, 0)) AS amount
                 FROM %s o
                 WHERE o.deleted = 0
                   AND o.merchant_id = :merchantId
@@ -432,7 +433,7 @@ public class JdbcMerchantTransactionQueryService implements MerchantTransactionQ
                        p.payment_brand AS payment_brand,
                        COALESCE(NULLIF(TRIM(o.label_currency), ''), 'UNKNOWN') AS currency,
                        COUNT(1) AS count,
-                       COALESCE(SUM(COALESCE(o.label_amount, 0)), 0) AS amount
+                       SUM(COALESCE(o.label_amount, 0)) AS amount
                 FROM %s o
                 LEFT JOIN %s p ON p.transaction_id = o.transaction_id AND p.transaction_date_time = o.transaction_date_time
                 WHERE o.deleted = 0

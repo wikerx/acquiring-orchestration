@@ -2293,12 +2293,13 @@ public class JdbcAdminTransactionQueryService implements AdminTransactionQuerySe
      * 使用交易币种、交易金额或交易币种辅币位替代。
      */
     private TransactionOperationSummaryResponse operationSummary(TransactionPageQuery query, AdminMerchantDataScope scope) {
+        // 跨季度归并只识别顶层聚合，金额空值在 SUM 内部处理，避免只取首个分片。
         SummaryAccumulator accumulator = new SummaryAccumulator();
         jdbcTemplate.query("""
                     SELECT o.transaction_status AS transaction_status,
                            COALESCE(NULLIF(TRIM(o.label_currency), ''), 'UNKNOWN') AS currency,
                            COUNT(1) AS count,
-                           COALESCE(SUM(COALESCE(o.label_amount, 0)), 0) AS amount
+                           SUM(COALESCE(o.label_amount, 0)) AS amount
                     FROM %s o
                     WHERE o.deleted = 0
                     %s
@@ -2313,7 +2314,7 @@ public class JdbcAdminTransactionQueryService implements AdminTransactionQuerySe
                            p.payment_brand AS payment_brand,
                            COALESCE(NULLIF(TRIM(o.label_currency), ''), 'UNKNOWN') AS currency,
                            COUNT(1) AS count,
-                           COALESCE(SUM(COALESCE(o.label_amount, 0)), 0) AS amount
+                           SUM(COALESCE(o.label_amount, 0)) AS amount
                     FROM %s o
                     LEFT JOIN %s p ON p.transaction_id = o.transaction_id AND p.transaction_date_time = o.transaction_date_time
                     WHERE o.deleted = 0
@@ -2339,14 +2340,14 @@ public class JdbcAdminTransactionQueryService implements AdminTransactionQuerySe
                 SELECT COALESCE(transaction_currency, 'UNKNOWN') AS currency,
                        currency_exponent,
                        COUNT(1) AS total_count,
-                       COALESCE(SUM(CASE WHEN transaction_status = 'SUCCESS' THEN 1 ELSE 0 END), 0) AS success_count,
-                       COALESCE(SUM(CASE WHEN transaction_status = 'FAILED' THEN 1 ELSE 0 END), 0) AS failed_count,
-                       COALESCE(SUM(CASE WHEN transaction_status IN ('PENDING', 'PROCESSING') THEN 1 ELSE 0 END), 0) AS processing_count,
-                       COALESCE(SUM(CASE WHEN captured_amount > 0 THEN 1 ELSE 0 END), 0) AS captured_count,
-                       COALESCE(SUM(transaction_amount), 0) AS total_amount,
-                       COALESCE(SUM(CASE WHEN transaction_status = 'SUCCESS' THEN transaction_amount ELSE 0 END), 0) AS success_amount,
-                       COALESCE(SUM(CASE WHEN captured_amount > 0 THEN captured_amount ELSE 0 END), 0) AS captured_amount,
-                       COALESCE(SUM(CASE WHEN transaction_status = 'FAILED' THEN transaction_amount ELSE 0 END), 0) AS failed_amount
+                       SUM(CASE WHEN transaction_status = 'SUCCESS' THEN 1 ELSE 0 END) AS success_count,
+                       SUM(CASE WHEN transaction_status = 'FAILED' THEN 1 ELSE 0 END) AS failed_count,
+                       SUM(CASE WHEN transaction_status IN ('PENDING', 'PROCESSING') THEN 1 ELSE 0 END) AS processing_count,
+                       SUM(CASE WHEN captured_amount > 0 THEN 1 ELSE 0 END) AS captured_count,
+                       SUM(transaction_amount) AS total_amount,
+                       SUM(CASE WHEN transaction_status = 'SUCCESS' THEN transaction_amount ELSE 0 END) AS success_amount,
+                       SUM(CASE WHEN captured_amount > 0 THEN captured_amount ELSE 0 END) AS captured_amount,
+                       SUM(CASE WHEN transaction_status = 'FAILED' THEN transaction_amount ELSE 0 END) AS failed_amount
                 FROM %s
                 WHERE deleted = 0
                 %s

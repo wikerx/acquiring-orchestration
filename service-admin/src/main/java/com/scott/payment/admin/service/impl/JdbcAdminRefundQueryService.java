@@ -197,7 +197,8 @@ public class JdbcAdminRefundQueryService implements AdminRefundQueryService {
         String whereSql = whereSql(query);
         MapSqlParameterSource parameters = parameters(query);
         Long count = jdbcTemplate.queryForObject(
-                "SELECT COUNT(DISTINCT o.id) " + REFUND_FROM_SQL + whereSql,
+                "SELECT COUNT(1) FROM (SELECT DISTINCT o.id, o.transaction_date_time "
+                        + REFUND_FROM_SQL + whereSql + ") matched",
                 parameters, Long.class);
         long total = count == null ? 0L : count;
         long pageNo = query.safePageNo();
@@ -231,7 +232,8 @@ public class JdbcAdminRefundQueryService implements AdminRefundQueryService {
         String whereSql = whereSql(query, scope);
         MapSqlParameterSource parameters = parameters(query, scope);
         Long count = jdbcTemplate.queryForObject(
-                "SELECT COUNT(DISTINCT o.id) " + REFUND_FROM_SQL + whereSql,
+                "SELECT COUNT(1) FROM (SELECT DISTINCT o.id, o.transaction_date_time "
+                        + REFUND_FROM_SQL + whereSql + ") matched",
                 parameters, Long.class);
         long total = count == null ? 0L : count;
         long pageNo = query.safePageNo();
@@ -334,33 +336,40 @@ public class JdbcAdminRefundQueryService implements AdminRefundQueryService {
      * 读取列表统计和分币种金额，确保统计使用与分页完全相同的筛选条件。
      */
     private RefundSummary loadSummary(String whereSql, MapSqlParameterSource parameters) {
+        // 支付工具关联可能重复命中。先按分片时间和动作主键去重，再归并各分片的笔数与金额。
+        // DISTINCT CASE 在跨分片改写时会生成无效 SQL，SUM 必须处于最外层才能归并所有分片。
+        String matched = """
+                FROM (
+                    SELECT DISTINCT o.id, o.transaction_date_time, o.transaction_status, a.approval_status,
+                           o.transaction_currency, o.currency_exponent, o.transaction_amount
+                """ + REFUND_FROM_SQL + whereSql + ") o ";
         RefundSummary summary = jdbcTemplate.queryForObject("""
-                SELECT COUNT(DISTINCT o.id) AS total_count,
-                       COUNT(DISTINCT CASE WHEN a.approval_status = 'PENDING' THEN o.id END)
+                SELECT COUNT(1) AS total_count,
+                       SUM(CASE WHEN o.approval_status = 'PENDING' THEN 1 ELSE 0 END)
                            AS pending_approval_count,
-                       COUNT(DISTINCT CASE WHEN o.transaction_status IN ('PENDING', 'PROCESSING') THEN o.id END)
+                       SUM(CASE WHEN o.transaction_status IN ('PENDING', 'PROCESSING') THEN 1 ELSE 0 END)
                            AS processing_count,
-                       COUNT(DISTINCT CASE WHEN o.transaction_status = 'SUCCESS' THEN o.id END)
+                       SUM(CASE WHEN o.transaction_status = 'SUCCESS' THEN 1 ELSE 0 END)
                            AS success_count,
-                       COUNT(DISTINCT CASE WHEN o.transaction_status = 'FAILED'
-                             OR a.approval_status IN ('REJECTED', 'EXPIRED') THEN o.id END)
+                       SUM(CASE WHEN o.transaction_status = 'FAILED'
+                             OR o.approval_status IN ('REJECTED', 'EXPIRED') THEN 1 ELSE 0 END)
                            AS failed_or_rejected_count
-                """ + REFUND_FROM_SQL + whereSql, parameters, refundSummaryMapper());
+                """ + matched, parameters, refundSummaryMapper());
         RefundSummary safeSummary = summary == null ? new RefundSummary() : summary;
         safeSummary.setCurrencyAmounts(jdbcTemplate.query("""
                 SELECT o.transaction_currency AS currency,
                        o.currency_exponent,
-                       COALESCE(SUM(o.transaction_amount), 0) AS total_amount,
-                       COALESCE(SUM(CASE WHEN a.approval_status = 'PENDING'
-                                        THEN o.transaction_amount ELSE 0 END), 0)
+                       SUM(o.transaction_amount) AS total_amount,
+                       SUM(CASE WHEN o.approval_status = 'PENDING'
+                                THEN o.transaction_amount ELSE 0 END)
                            AS pending_approval_amount,
-                       COALESCE(SUM(CASE WHEN o.transaction_status = 'SUCCESS'
-                                        THEN o.transaction_amount ELSE 0 END), 0)
+                       SUM(CASE WHEN o.transaction_status = 'SUCCESS'
+                                THEN o.transaction_amount ELSE 0 END)
                            AS successful_amount,
-                       COALESCE(SUM(CASE WHEN o.transaction_status IN ('PENDING', 'PROCESSING')
-                                        THEN o.transaction_amount ELSE 0 END), 0)
+                       SUM(CASE WHEN o.transaction_status IN ('PENDING', 'PROCESSING')
+                                THEN o.transaction_amount ELSE 0 END)
                            AS pending_amount
-                """ + REFUND_FROM_SQL + whereSql + """
+                """ + matched + """
                 GROUP BY o.transaction_currency, o.currency_exponent
                 ORDER BY o.transaction_currency, o.currency_exponent
                 """, parameters, refundCurrencySummaryMapper()));
@@ -391,7 +400,9 @@ public class JdbcAdminRefundQueryService implements AdminRefundQueryService {
                 new MapSqlParameterSource()
                         .addValue("operationIds", operationIds)
                         .addValue("registeredNodeBegin", registeredNodeBegin)
-                        .addValue("registeredNodeEnd", LocalDateTime.now(ZoneId.of(STORAGE_TIME_ZONE)).plusDays(1)),
+                        // 当天结束使用次日零点开区间，避免季末为查询原单额外路由下一季度。
+                        .addValue("registeredNodeEnd",
+                                LocalDate.now(ZoneId.of(STORAGE_TIME_ZONE)).plusDays(1).atStartOfDay()),
                 (resultSet, rowNumber) -> new RootTransaction(
                         resultSet.getString("operation_id"),
                         resultSet.getObject("transaction_date_time", LocalDateTime.class),

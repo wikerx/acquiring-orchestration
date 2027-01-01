@@ -88,7 +88,7 @@ class ShardingSphereMysql84CompatibilityPocTest {
         TransactionShardingProperties properties = new TransactionShardingProperties();
         properties.setPrimaryDataSource("master");
         properties.setReplicaDataSources(List.of("slave"));
-        properties.setPhysicalNodes(List.of("202603", "202604"));
+        properties.setPhysicalNodes(List.of("202603", "202604", "202701"));
         properties.setLogicTables(List.of(
                 "transaction_order", "transaction_operation", "transaction_merchant_notification",
                 "transaction_reserve_clearing_state", "transaction_reserve_clearing_detail"));
@@ -147,6 +147,51 @@ class ShardingSphereMysql84CompatibilityPocTest {
         assertEquals(new BigDecimal("120.000000"), rows.get(2).getAmount());
         assertEquals(new BigDecimal("-0.999999"), rows.get(0).getAmount());
         assertEquals(new BigDecimal("3.000000"), rows.get(1).getAmount());
+    }
+
+    /** 使用真实分片归并器验证年末闭开区间、状态笔数和原币金额，避免仅在单表数据库上验证。 */
+    @Test
+    void shouldMergeStatusCountsAndAmountsAcrossYears() {
+        JdbcTemplate read = direct(replica);
+        read.update("""
+                INSERT INTO transaction_operation_202604
+                    (operation_id, transaction_date_time, status, version, merchant_id, transaction_type,
+                     transaction_status, label_currency, label_amount, deleted)
+                VALUES ('A','2026-12-31 23:59:59.999','OK',0,'M','REFUND','SUCCESS','USD',10.000001,0)
+                """);
+        read.update("""
+                INSERT INTO transaction_operation_202701
+                    (operation_id, transaction_date_time, status, version, merchant_id, transaction_type,
+                     transaction_status, label_currency, label_amount, deleted)
+                VALUES
+                    ('B','2027-01-01','OK',0,'M','REFUND','SUCCESS','USD',20,0),
+                    ('C','2027-01-01','OK',0,'M','REFUND','FAILED','USD',7,0),
+                    ('D','2027-01-02','OK',0,'M','REFUND','FAILED','USD',50,0),
+                    ('E','2027-01-01','OK',0,'X','REFUND','FAILED','USD',60,0)
+                """);
+        String sql = """
+                SELECT r.label_currency, COUNT(1) AS total_count,
+                       SUM(CASE WHEN r.transaction_status = 'SUCCESS' THEN 1 ELSE 0 END) AS success_count,
+                       SUM(CASE WHEN r.transaction_status = 'FAILED' THEN 1 ELSE 0 END) AS failed_count,
+                       SUM(r.label_amount) AS total_amount
+                FROM (
+                    SELECT DISTINCT id, transaction_date_time, transaction_status, label_currency, label_amount
+                    FROM transaction_operation
+                    WHERE merchant_id = ? AND transaction_date_time >= ? AND transaction_date_time < ?
+                      AND transaction_type = 'REFUND' AND deleted = 0
+                ) r
+                GROUP BY r.label_currency
+                """;
+        LocalDateTime midnight = LocalDateTime.of(2027, 1, 1, 0, 0);
+        LocalDateTime lastMillis = midnight.minusNanos(1_000_000);
+        var yearEnd = jdbcTemplate.queryForMap(sql, "M", lastMillis, midnight);
+        assertEquals(1L, ((Number) yearEnd.get("total_count")).longValue());
+        assertEquals(new BigDecimal("10.000001"), yearEnd.get("total_amount"));
+        var both = jdbcTemplate.queryForMap(sql, "M", lastMillis, midnight.plusDays(1));
+        assertEquals(3L, ((Number) both.get("total_count")).longValue());
+        assertEquals(2L, ((Number) both.get("success_count")).longValue());
+        assertEquals(1L, ((Number) both.get("failed_count")).longValue());
+        assertEquals(new BigDecimal("37.000001"), both.get("total_amount"));
     }
 
     /** 同一笔保证金跨季度重开，原释放入账不能排除本轮明细或其他留存。只在副本提供数据。 */
@@ -314,7 +359,7 @@ class ShardingSphereMysql84CompatibilityPocTest {
                     source_revision INT, source_transaction_id VARCHAR(64), source_transaction_date_time DATETIME(3),
                     candidate_status VARCHAR(24), settlement_batch_no VARCHAR(64))
                 """);
-        for (String suffix : List.of("202603", "202604")) {
+        for (String suffix : List.of("202603", "202604", "202701")) {
             template.execute("DROP TABLE IF EXISTS transaction_reserve_clearing_state_" + suffix);
             template.execute("DROP TABLE IF EXISTS transaction_reserve_clearing_detail_" + suffix);
             template.execute("""

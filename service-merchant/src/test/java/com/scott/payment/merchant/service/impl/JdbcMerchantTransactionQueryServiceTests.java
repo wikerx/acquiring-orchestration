@@ -146,8 +146,8 @@ class JdbcMerchantTransactionQueryServiceTests {
         verify(jdbcTemplate, atLeast(2)).query(
                 sqlCaptor.capture(), any(MapSqlParameterSource.class), any(RowMapper.class));
         assertThat(sqlCaptor.getAllValues()).allSatisfy(sql -> assertThat(sql)
-                .contains("o.label_currency", "o.label_amount")
-                .doesNotContain("o.transaction_currency", "o.transaction_amount", "o.currency_exponent"));
+                .contains("o.label_currency", "SUM(COALESCE(o.label_amount, 0)) AS amount")
+                .doesNotContain("COALESCE(SUM(", "o.transaction_currency", "o.transaction_amount", "o.currency_exponent"));
     }
 
     private ResultSet operationSummaryResultSet(String transactionStatus,

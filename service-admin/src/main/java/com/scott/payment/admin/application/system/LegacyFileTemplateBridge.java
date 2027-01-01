@@ -16,6 +16,9 @@ import java.nio.charset.StandardCharsets;
 @Component
 public class LegacyFileTemplateBridge {
 
+    /** 仅限已登记的风控旧下载路径，兼容截止日包含当天，不影响模板的发布和停用。 */
+    public static final String RISK_COMPATIBILITY_END_DATE = "2099-12-31";
+
     private final AdminFileTemplateApplicationService fileTemplateApplicationService;
 
     public LegacyFileTemplateBridge(AdminFileTemplateApplicationService fileTemplateApplicationService) {

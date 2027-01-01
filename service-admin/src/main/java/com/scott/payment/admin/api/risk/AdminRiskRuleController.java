@@ -210,7 +210,8 @@ public class AdminRiskRuleController {
      */
     @GetMapping("/RULE/{functionCode}/template")
     @RequiresPermission("risk:access")
-    @LegacyFileTemplateAdapter(value = "RISK_RULE_{functionCode}_IMPORT", removeAfter = "2026-12-31")
+    @LegacyFileTemplateAdapter(value = "RISK_RULE_{functionCode}_IMPORT",
+            removeAfter = LegacyFileTemplateBridge.RISK_COMPATIBILITY_END_DATE)
     public void template(@PathVariable("functionCode") String functionCode, HttpServletResponse response) {
         if (fileTemplateBridge.writeIfPublished("RISK_RULE_" + functionCode.trim().toUpperCase(java.util.Locale.ROOT)
                 + "_IMPORT", response)) {

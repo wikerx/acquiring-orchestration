@@ -9,8 +9,10 @@ import com.scott.payment.admin.service.AdminMerchantDataScope;
 import com.scott.payment.component.db.sharding.TransactionLogicalReadExecutor;
 import com.scott.payment.component.db.sharding.TransactionShardingProperties;
 import lombok.extern.slf4j.Slf4j;
+import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
@@ -160,7 +162,7 @@ class JdbcAdminRefundQueryServiceTests {
         ArgumentCaptor<String> summarySql = ArgumentCaptor.forClass(String.class);
         verify(jdbcTemplate).query(
                 summarySql.capture(), any(MapSqlParameterSource.class), any(RowMapper.class));
-        assertThat(summarySql.getValue()).contains(
+        assertThat(summarySql.getValue()).doesNotContain("COALESCE(SUM(").contains(
                 "o.currency_exponent",
                 "GROUP BY o.transaction_currency, o.currency_exponent");
         log.info("结果：管理端退款汇总按币种和精度分组，金额未经过浮点转换");
@@ -302,6 +304,65 @@ class JdbcAdminRefundQueryServiceTests {
         when(resultSet.getInt("currency_exponent")).thenReturn(currencyExponent);
         when(resultSet.getBigDecimal(anyString())).thenReturn(new BigDecimal(amount));
         return resultSet;
+    }
+
+    /** 跨年交易同号、关联重复和同额退款应各按动作计一次，下一日零点不得混入。 */
+    @Test
+    void shouldCountEachRefundOnceAtYearBoundary() {
+        JdbcDataSource dataSource = new JdbcDataSource();
+        dataSource.setURL("jdbc:h2:mem:refundAdmin;MODE=MySQL;DB_CLOSE_DELAY=-1");
+        JdbcTemplate db = new JdbcTemplate(dataSource);
+        db.execute("""
+                CREATE TABLE transaction_operation (
+                    id BIGINT, transaction_id VARCHAR(20), transaction_date_time TIMESTAMP(3), merchant_id VARCHAR(20),
+                    transaction_type VARCHAR(20), transaction_status VARCHAR(20), deleted INT,
+                    transaction_currency CHAR(3), currency_exponent INT, transaction_amount DECIMAL(20,6))
+                """);
+        db.execute("""
+                CREATE TABLE transaction_refund_approval (
+                    refund_transaction_id VARCHAR(20), merchant_id VARCHAR(20), approval_status VARCHAR(20))
+                """);
+        db.execute("""
+                CREATE TABLE transaction_payment_method_info (transaction_id VARCHAR(20), transaction_date_time TIMESTAMP(3))
+                """);
+        db.update("""
+                INSERT INTO transaction_operation VALUES
+                    (1,'A','2026-12-31 23:59:59.999','M','REFUND','SUCCESS',0,'USD',2,10.000001),
+                    (1,'B','2027-01-01 00:00:00.000','M','REFUND','PROCESSING',0,'USD',2,10.000001),
+                    (2,'C','2027-01-01 09:00:00.000','M','VOID','FAILED',0,'USD',2,3),
+                    (3,'D','2027-01-02 00:00:00.000','M','REFUND','SUCCESS',0,'USD',2,99),
+                    (4,'E','2027-01-01 01:00:00.000','X','REFUND','SUCCESS',0,'USD',2,99),
+                    (5,'F','2027-01-01 01:00:00.000','M','REFUND','SUCCESS',1,'USD',2,99)
+                """);
+        db.update("INSERT INTO transaction_refund_approval VALUES ('B','M','PENDING'), ('C','M','REJECTED')");
+        db.update("""
+                INSERT INTO transaction_payment_method_info VALUES
+                    ('A','2026-12-31 23:59:59.999'), ('A','2026-12-31 23:59:59.999')
+                """);
+        var service = new JdbcAdminRefundQueryService(new NamedParameterJdbcTemplate(db),
+                executingReadExecutor(), mock(AdminTransactionQueryService.class), new TransactionShardingProperties());
+        RefundQuery query = query();
+        query.setMerchantId("M");
+        query.setQueryTimeZone("Asia/Shanghai");
+        query.setBeginTime(LocalDateTime.parse("2026-12-31T23:59:59.999"));
+        query.setEndTime(LocalDateTime.parse("2027-01-01T23:59:59.999"));
+        // 越过末页，只检查实际分页总数与全量汇总，不使用列表明细填充统计。
+        query.setPageNo(2);
+        var result = service.search(query);
+        assertThat(result.getPage().getTotal()).isEqualTo(3);
+        var summary = result.getSummary();
+        assertThat(summary.getTotalCount()).isEqualTo(3);
+        assertThat(summary.getSuccessCount()).isEqualTo(1);
+        assertThat(summary.getFailedOrRejectedCount()).isEqualTo(1);
+        assertThat(summary.getPendingApprovalCount()).isEqualTo(1);
+        assertThat(summary.getProcessingCount()).isEqualTo(1);
+        assertThat(summary.getCurrencyAmounts()).singleElement().satisfies(amount -> {
+            assertThat(amount.getCurrency()).isEqualTo("USD");
+            assertThat(amount.getTotalAmount()).isEqualByComparingTo("23.000002");
+            assertThat(amount.getSuccessfulAmount()).isEqualByComparingTo("10.000001");
+            assertThat(amount.getPendingAmount()).isEqualByComparingTo("10.000001");
+            assertThat(amount.getPendingApprovalAmount()).isEqualByComparingTo("10.000001");
+        });
     }
 
     private RefundQuery query() {

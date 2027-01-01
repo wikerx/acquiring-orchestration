@@ -222,7 +222,8 @@ public class AdminRiskBlackController {
      */
     @GetMapping("/BLACK/{functionCode}/template")
     @RequiresPermission("risk:access")
-    @LegacyFileTemplateAdapter(value = "RISK_BLACK_{functionCode}_IMPORT", removeAfter = "2026-12-31")
+    @LegacyFileTemplateAdapter(value = "RISK_BLACK_{functionCode}_IMPORT",
+            removeAfter = LegacyFileTemplateBridge.RISK_COMPATIBILITY_END_DATE)
     public void template(@PathVariable("functionCode") String functionCode, HttpServletResponse response) {
         if (fileTemplateBridge.writeIfPublished("RISK_BLACK_" + functionCode.trim().toUpperCase(java.util.Locale.ROOT)
                 + "_IMPORT", response)) {

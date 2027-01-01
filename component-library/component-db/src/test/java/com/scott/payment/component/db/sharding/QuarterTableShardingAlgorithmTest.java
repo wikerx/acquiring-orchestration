@@ -70,6 +70,19 @@ class QuarterTableShardingAlgorithmTest {
         assertEquals(List.of("transaction_order_202604", "transaction_order_202701"), crossYear);
     }
 
+    /** DATETIME(3) 的年末尾毫秒和元旦零点仅属于各自的季度。 */
+    @Test
+    void shouldKeepMidnightInExactlyOneQuarter() {
+        QuarterTableShardingAlgorithm algorithm = algorithm();
+        LocalDateTime midnight = LocalDateTime.of(2027, 1, 1, 0, 0);
+        LocalDateTime lastMillis = midnight.minusNanos(1_000_000);
+        assertEquals(List.of("transaction_order_202604"), range(algorithm, Range.closedOpen(lastMillis, midnight)));
+        assertEquals(List.of("transaction_order_202701"), range(algorithm,
+                Range.closedOpen(midnight, midnight.plusNanos(1_000_000))));
+        assertEquals(List.of("transaction_order_202604", "transaction_order_202701"),
+                range(algorithm, Range.closed(lastMillis, midnight)));
+    }
+
     @Test
     void shouldRejectNullUnsupportedTypeAndMissingNode() {
         QuarterTableShardingAlgorithm algorithm = algorithm();

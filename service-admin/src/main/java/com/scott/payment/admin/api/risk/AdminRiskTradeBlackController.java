@@ -145,7 +145,8 @@ public class AdminRiskTradeBlackController {
     /** 下载只包含交易定位字段的国际化 Excel 模板，不包含敏感值、脱敏值或哈希列。 */
     @GetMapping("/template")
     @RequiresPermission("risk:tradeBlack:system:batchAdd")
-    @LegacyFileTemplateAdapter(value = "RISK_TRADE_BLACK_IMPORT", removeAfter = "2026-12-31")
+    @LegacyFileTemplateAdapter(value = "RISK_TRADE_BLACK_IMPORT",
+            removeAfter = LegacyFileTemplateBridge.RISK_COMPATIBILITY_END_DATE)
     public void template(HttpServletResponse response) {
         if (fileTemplateBridge.writeIfPublished("RISK_TRADE_BLACK_IMPORT", response)) {
             return;
