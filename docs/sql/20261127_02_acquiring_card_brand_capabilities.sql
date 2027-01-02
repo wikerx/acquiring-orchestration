@@ -13,6 +13,18 @@ BEGIN
         RESIGNAL;
     END;
 
+    -- 非空约束覆盖收单、代付及软删除历史行。缺失或不合规时，在首次 DDL 前停止。
+    -- 由渠道负责人按 id 核对原始开户资料和批准类别，另行审批修正，禁止从其他 MID 推断。
+    IF EXISTS (
+        SELECT 1 FROM channel_mid_config
+        WHERE mcc IS NULL OR CHAR_LENGTH(mcc) <> 4 OR mcc NOT REGEXP '^[0-9]{4}$'
+    ) THEN
+        SELECT id, business_type, deleted FROM channel_mid_config
+        WHERE mcc IS NULL OR CHAR_LENGTH(mcc) <> 4 OR mcc NOT REGEXP '^[0-9]{4}$'
+        ORDER BY id;
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Verify missing or invalid MID categories before migration';
+    END IF;
+
     IF NOT EXISTS (
         SELECT 1 FROM information_schema.columns
         WHERE table_schema = DATABASE() AND table_name = 'channel_payment_capability' AND column_name = 'card_brand'
@@ -86,9 +98,6 @@ BEGIN
     UPDATE channel_payment_capability
     SET deleted = id, update_time = update_time
     WHERE business_type = 'ACQUIRING' AND payment_method = 'BANK_CARD' AND card_brand = 'NONE' AND deleted = 0;
-
-    UPDATE channel_mid_config SET mcc = '5311', update_time = update_time
-    WHERE mcc IS NULL OR TRIM(mcc) = '';
 
     COMMIT;
 

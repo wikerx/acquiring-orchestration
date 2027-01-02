@@ -1,5 +1,6 @@
 package com.scott.payment.admin.service.impl;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.baomidou.mybatisplus.annotation.TableField;
 import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.core.MybatisSqlSessionFactoryBuilder;
@@ -41,6 +42,8 @@ import com.scott.payment.component.core.cache.PaymentCacheNames;
 import com.scott.payment.component.db.cache.service.ManagedCacheInvalidationCoordinator;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
@@ -995,6 +998,98 @@ class AdminChannelServiceImplTest {
         request.setSupportAcquiring(1);
         request.setSupportPayout(1);
         request.setSupport3ds(1);
+        return request;
+    }
+
+    @Test
+    void editingLegacyAllPreservesDisabledCapabilitiesAndOmittedScopes() {
+        var request = legacyMidUpdate();
+        var response = service.updateMid(501L, request);
+        assertThat(response.getPaymentMethodScope()).isEqualTo("ALL");
+        assertThat(response.getCardBrandScope()).isEqualTo("ALL");
+        assertThat(response.getAllowedCountryScope()).isEqualTo("USA");
+        assertThat(response.getCurrencyScope()).isEqualTo("USD,HKD");
+        assertThat(response.getDefaultTransactionCurrency()).isEqualTo("USD");
+        assertThat(response.getInheritTransactionCurrency()).isTrue();
+    }
+
+    @Test
+    void explicitLegacyScopesArePersistedAndOverrideInheritedDefault() {
+        var request = legacyMidUpdate();
+        request.setCurrencyScope("hkd");
+        request.setDefaultTransactionCurrency("hkd");
+        request.setAllowedCountryScope("gbr");
+        when(isoCountryMapper.selectCount(any())).thenReturn(1L);
+        when(capabilityCurrencyMapper.selectList(any())).thenReturn(List.of(currency(101L, "HKD")));
+        var response = service.updateMid(501L, request);
+        assertThat(response.getAllowedCountryScope()).isEqualTo("GBR");
+        assertThat(response.getCurrencyScope()).isEqualTo("HKD");
+        assertThat(response.getDefaultTransactionCurrency()).isEqualTo("HKD");
+        assertThat(response.getInheritTransactionCurrency()).isFalse();
+        verify(midConfigMapper).updateById(any(ChannelMidConfigDO.class));
+    }
+
+    @Test
+    void countryOnlyUpdatePreservesInheritedCurrency() {
+        var request = legacyMidUpdate();
+        request.setAllowedCountryScope("gbr");
+        when(isoCountryMapper.selectCount(any())).thenReturn(1L);
+        var response = service.updateMid(501L, request);
+        assertThat(response.getAllowedCountryScope()).isEqualTo("GBR");
+        assertThat(response.getInheritTransactionCurrency()).isTrue();
+        assertThat(response.getCurrencyScope()).isEqualTo("USD,HKD");
+    }
+
+    @ParameterizedTest
+    @CsvSource(value = {
+            "'  ',NULL,NULL,不能为空",
+            "HKD,NULL,NULL,继承",
+            "'ALL,USD',NULL,NULL,格式",
+            "ALL,' ',NULL,不能为空",
+            "ALL,ALL,'',默认交易币种",
+            "USD,NULL,HKD,默认交易币种"
+    }, nullValues = "NULL")
+    void blankOrConflictingMidScopesCannotBeSaved(String currencies, String countries, String defaultCurrency,
+                                                  String expected) {
+        var request = legacyMidUpdate();
+        request.setCurrencyScope(currencies);
+        request.setAllowedCountryScope(countries);
+        request.setDefaultTransactionCurrency(defaultCurrency);
+        assertThatThrownBy(() -> service.updateMid(501L, request))
+                .isInstanceOf(ServiceException.class).hasMessageContaining(expected);
+        verify(midConfigMapper, never()).updateById(any(ChannelMidConfigDO.class));
+    }
+
+    @Test
+    void omittedFieldsAndExplicitNullAreDistinctAtTheApiBoundary() throws Exception {
+        ObjectMapper mapper = new ObjectMapper();
+        var omitted = mapper.readValue("{}", ChannelMidConfigSaveRequest.class);
+        assertThat(omitted.getCurrencyScope()).isNull();
+        var cleared = mapper.readValue("""
+                {"currencyScope":null,"allowedCountryScope":null,"defaultTransactionCurrency":null}
+                """, ChannelMidConfigSaveRequest.class);
+        assertThat(cleared.getCurrencyScope()).isEmpty();
+        assertThat(cleared.getAllowedCountryScope()).isEmpty();
+        assertThat(cleared.getDefaultTransactionCurrency()).isEmpty();
+    }
+
+    private ChannelMidConfigSaveRequest legacyMidUpdate() {
+        var existing = enabledMid();
+        existing.setPaymentMethodScope("ALL");
+        existing.setCardBrandScope("ALL");
+        existing.setAllowedCountryScope("USA");
+        existing.setCurrencyScope("USD,HKD");
+        existing.setInheritTransactionCurrency(1);
+        existing.setDefaultTransactionCurrency("USD");
+        when(midConfigMapper.selectOne(any())).thenReturn(existing);
+        when(channelInfoMapper.selectOne(any())).thenReturn(enabledChannel());
+        when(capabilityMapper.selectList(any())).thenReturn(List.of(enabledCapability()));
+        var request = midRequest();
+        request.setPaymentMethodScope("ALL");
+        request.setCardBrandScope("ALL");
+        request.setCurrencyScope(null);
+        request.setDefaultTransactionCurrency(null);
+        request.setAllowedCountryScope(null);
         return request;
     }
 

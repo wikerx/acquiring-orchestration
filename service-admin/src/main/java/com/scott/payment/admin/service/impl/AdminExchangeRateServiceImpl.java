@@ -35,6 +35,7 @@ import com.scott.payment.component.core.auth.InternalAuthAccount;
 import com.scott.payment.component.core.auth.InternalAuthContextHolder;
 import com.scott.payment.component.core.enums.ApiResultEnum;
 import com.scott.payment.component.core.exception.ServiceException;
+import com.scott.payment.component.core.security.ExchangeRateEndpoint;
 import com.scott.payment.component.core.model.PageResult;
 import com.scott.payment.component.db.constant.DataSourceName;
 import org.springframework.stereotype.Service;
@@ -216,6 +217,9 @@ public class AdminExchangeRateServiceImpl implements AdminExchangeRateService {
     public SourceResponse updateSourceStatus(Long id, Integer status) {
         ExchangeRateSourceDO entity = findSource(id);
         validateStatus(status);
+        if (Integer.valueOf(1).equals(status)) {
+            requireApprovedSource(entity.getSourceCode(), entity.getSourceType(), entity.getRequestUrl());
+        }
         entity.setSourceStatus(status);
         entity.setUpdateTime(LocalDateTime.now());
         sourceMapper.updateById(entity);
@@ -709,6 +713,7 @@ public class AdminExchangeRateServiceImpl implements AdminExchangeRateService {
         if (!SOURCE_TYPES.contains(trimUpper(request.getSourceType()))) {
             throw badRequest("汇率源类型必须为 WEB、API、MANUAL 或 IMPORT");
         }
+        requireApprovedSource(sourceCode, trimUpper(request.getSourceType()), trim(request.getRequestUrl()));
         validateStatus(request.getSourceStatus());
         if (request.getTimeoutSeconds() != null && request.getTimeoutSeconds() <= 0) {
             throw badRequest("超时时间必须大于0");
@@ -719,6 +724,13 @@ public class AdminExchangeRateServiceImpl implements AdminExchangeRateService {
                 .ne(excludeId != null, ExchangeRateSourceDO::getId, excludeId));
         if (count > 0) {
             throw badRequest("汇率源编码已存在");
+        }
+    }
+
+    /** 保存和重新启用时使用与采集端相同的来源登记，保留停用旧配置的能力。 */
+    private void requireApprovedSource(String code, String type, String url) {
+        if (!ExchangeRateEndpoint.permits(code, type, url)) {
+            throw badRequest("汇率源编码、类型与批准的采集地址不一致");
         }
     }
 

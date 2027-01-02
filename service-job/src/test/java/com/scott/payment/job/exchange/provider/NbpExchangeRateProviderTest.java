@@ -5,6 +5,10 @@ import com.scott.payment.job.dto.exchange.ExchangeRateFetchDTOs.RawRateItem;
 import com.scott.payment.job.entity.exchange.ExchangeJobEntities.ExchangeRateSourceDO;
 import com.scott.payment.job.exchange.parser.NbpExchangeRateJsonParser;
 import com.sun.net.httpserver.HttpServer;
+import org.apache.hc.client5.http.classic.methods.HttpGet;
+import org.apache.hc.client5.http.impl.classic.CloseableHttpClient;
+import org.apache.hc.client5.http.impl.classic.HttpClients;
+import org.apache.hc.core5.util.Timeout;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
@@ -60,10 +64,11 @@ class NbpExchangeRateProviderTest {
         server.start();
 
         ExchangeRateSourceDO source = new ExchangeRateSourceDO();
-        source.setRequestUrl("http://127.0.0.1:" + server.getAddress().getPort()
-                + "/api/exchangerates/tables/C?format=json");
+        source.setSourceCode("NBP");
+        source.setSourceType("API");
+        source.setRequestUrl("https://api.nbp.pl/api/exchangerates/tables/C?format=json");
         source.setTimeoutSeconds(2);
-        NbpExchangeRateProvider provider = new NbpExchangeRateProvider(new NbpExchangeRateJsonParser());
+        NbpExchangeRateProvider provider = new NbpExchangeRateProvider(new NbpExchangeRateJsonParser(), localClient());
 
         List<RawRateItem> items = provider.fetch(source);
 
@@ -91,10 +96,11 @@ class NbpExchangeRateProviderTest {
         });
         server.start();
         ExchangeRateSourceDO source = new ExchangeRateSourceDO();
-        source.setRequestUrl("http://127.0.0.1:" + server.getAddress().getPort()
-                + "/api/exchangerates/tables/C?format=json");
+        source.setSourceCode("NBP");
+        source.setSourceType("API");
+        source.setRequestUrl("https://api.nbp.pl/api/exchangerates/tables/C?format=json");
         source.setTimeoutSeconds(2);
-        NbpExchangeRateProvider provider = new NbpExchangeRateProvider(new NbpExchangeRateJsonParser());
+        NbpExchangeRateProvider provider = new NbpExchangeRateProvider(new NbpExchangeRateJsonParser(), localClient());
 
         assertThatThrownBy(() -> provider.fetch(source))
                 .isInstanceOf(ServiceException.class)
@@ -118,13 +124,41 @@ class NbpExchangeRateProviderTest {
         });
         server.start();
         ExchangeRateSourceDO source = new ExchangeRateSourceDO();
-        source.setRequestUrl("http://127.0.0.1:" + server.getAddress().getPort()
-                + "/api/exchangerates/tables/C?format=json");
+        source.setSourceCode("NBP");
+        source.setSourceType("API");
+        source.setRequestUrl("https://api.nbp.pl/api/exchangerates/tables/C?format=json");
         source.setTimeoutSeconds(2);
-        NbpExchangeRateProvider provider = new NbpExchangeRateProvider(new NbpExchangeRateJsonParser());
+        NbpExchangeRateProvider provider = new NbpExchangeRateProvider(new NbpExchangeRateJsonParser(), localClient());
 
         assertThatThrownBy(() -> provider.fetch(source))
                 .isInstanceOf(ServiceException.class)
                 .hasMessageContaining("no valid Table C rates");
+    }
+
+    @Test
+    void rejectsWrongOriginBeforeOpeningConnection() {
+        ExchangeRateSourceDO source = new ExchangeRateSourceDO();
+        source.setSourceCode("NBP");
+        source.setSourceType("API");
+        source.setRequestUrl("https://www.boc.cn/sourcedb/whpj/");
+        var provider = new NbpExchangeRateProvider(new NbpExchangeRateJsonParser(), localClient());
+        assertThatThrownBy(() -> provider.fetch(source)).isInstanceOf(ServiceException.class)
+                .hasMessageContaining("批准").hasMessageNotContaining("https://");
+    }
+
+    /** 仅测试替换传输目的地，模拟响应仍通过正式状态码检查及解析器。 */
+    private ExchangeRateHttpClient localClient() {
+        return new ExchangeRateHttpClient() {
+            @Override
+            CloseableHttpClient openClient(Timeout timeout) {
+                return HttpClients.custom().disableRedirectHandling().build();
+            }
+
+            @Override
+            HttpGet request(String url) {
+                return new HttpGet(
+                        "http://127.0.0.1:" + server.getAddress().getPort() + "/api/exchangerates/tables/C?format=json");
+            }
+        };
     }
 }

@@ -113,7 +113,7 @@ class DefaultPaymentTransactionPreparationServiceTests {
         PreparationFixture fixture = new PreparationFixture(limits);
         fixture.allowFreshRequest();
         var rules = mock(ChannelSingleAmountLimits.Rules.class);
-        when(limits.load(java.util.List.of(101L), "USD")).thenReturn(rules);
+        when(limits.load(eq(java.util.List.of(101L)), eq("USD"), any())).thenReturn(rules);
         when(rules.rejects(eq(101L), eq("BANK_CARD"), eq("VISA"),
                 org.mockito.ArgumentMatchers.<BigDecimal>argThat(amount -> amount != null
                         && amount.compareTo(new BigDecimal("11.00")) == 0))).thenReturn(true);

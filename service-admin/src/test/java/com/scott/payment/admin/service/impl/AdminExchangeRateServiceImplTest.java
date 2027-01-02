@@ -6,6 +6,9 @@ import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
 import com.scott.payment.admin.dto.exchange.ExchangeRateDTOs.BusinessRateQuery;
 import com.scott.payment.admin.dto.exchange.ExchangeRateDTOs.BusinessRateResponse;
 import com.scott.payment.admin.dto.exchange.ExchangeRateDTOs.RawRateQuery;
+import com.scott.payment.admin.dto.exchange.ExchangeRateDTOs.SourceSaveRequest;
+import com.scott.payment.component.core.exception.ServiceException;
+import com.scott.payment.component.core.security.ExchangeRateEndpoint;
 import com.scott.payment.admin.entity.exchange.ExchangeRateEntities.ExchangeBusinessRateDO;
 import com.scott.payment.admin.entity.exchange.ExchangeRateEntities.ExchangeRawRateDO;
 import com.scott.payment.admin.entity.exchange.ExchangeRateEntities.ExchangeRateRuleDO;
@@ -21,6 +24,7 @@ import java.time.LocalDateTime;
 import java.util.Locale;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * 管理端汇率领域服务单元测试，覆盖汇率精度、时间查询条件、排序和审计字段映射。
@@ -153,6 +157,23 @@ class AdminExchangeRateServiceImplTest {
 
         assertThat(response.getUpdateBy()).isEqualTo("admin-user");
         log.info("业务汇率更新人响应映射验证完成，更新人={}", response.getUpdateBy());
+    }
+
+    @Test
+    void networkSourceRequiresApprovedCodeTypeAndExactUrl() {
+        SourceSaveRequest request = new SourceSaveRequest();
+        request.setSourceCode("BOC");
+        request.setSourceType("WEB");
+        request.setSourceStatus(1);
+        request.setRequestUrl("https://api.nbp.pl/api/exchangerates/tables/C?format=json");
+        assertThatThrownBy(() -> newService().createSource(request))
+                .isInstanceOf(ServiceException.class).hasMessageContaining("批准").hasMessageNotContaining("https");
+        assertThat(ExchangeRateEndpoint.permits("BOC", "WEB", "https://www.boc.cn/sourcedb/whpj/")).isTrue();
+        assertThat(ExchangeRateEndpoint.permits("BOC", "MANUAL", null)).isFalse();
+        assertThat(ExchangeRateEndpoint.permits("OFFLINE", "MANUAL", null)).isTrue();
+        assertThat(ExchangeRateEndpoint.permits("OFFLINE", "IMPORT", null)).isTrue();
+        assertThat(ExchangeRateEndpoint.permits("OTHER", "WEB", "https://www.boc.cn/sourcedb/whpj/")).isFalse();
+        assertThat(ExchangeRateEndpoint.permits("BOC", "WEB", "https://www.boc.cn/sourcedb/whpj/?q=1")).isFalse();
     }
 
     private AdminExchangeRateServiceImpl newService() {

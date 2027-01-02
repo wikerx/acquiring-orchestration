@@ -1,5 +1,7 @@
 package com.scott.payment.admin.dto.channel;
 
+import com.fasterxml.jackson.annotation.JsonSetter;
+import com.fasterxml.jackson.annotation.Nulls;
 import com.scott.payment.component.core.model.PageRequest;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.Valid;
@@ -260,14 +262,17 @@ public final class ChannelDTOs {
         /**
          * 支持交易币种，ALL 或 ISO 4217 三位币种逗号分隔。
          */
+        @JsonSetter(nulls = Nulls.AS_EMPTY)
         private String currencyScope;
         /**
          * 允许交易国家，ALL 或 ISO 国家码逗号分隔。
          */
+        @JsonSetter(nulls = Nulls.AS_EMPTY)
         private String allowedCountryScope;
         /**
          * 默认交易币种；必须属于 MID 允许交易币种并被所选渠道能力支持。
          */
+        @JsonSetter(nulls = Nulls.AS_EMPTY)
         private String defaultTransactionCurrency;
         /**
          * 默认结算币种。

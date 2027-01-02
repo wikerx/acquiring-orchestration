@@ -390,7 +390,7 @@ public class CheckoutWalletSimulationService {
         attempt.setDeleted(0);
         attempt.setCreateTime(now);
         attempt.setUpdateTime(now);
-        if (rejectsAmount(route, method, amountPlan)) {
+        if (rejectsAmount(route, method, amountPlan, now)) {
             recordAmountRejection(session, attempt, route, amountPlan.quote(), linked, billing, now);
         } else {
             attempts.insert(attempt);
@@ -398,10 +398,11 @@ public class CheckoutWalletSimulationService {
         return attempt;
     }
 
-    private boolean rejectsAmount(PaymentRouteResultDTO route, String method, ChannelAmountPlan plan) {
+    private boolean rejectsAmount(PaymentRouteResultDTO route, String method, ChannelAmountPlan plan,
+                                  LocalDateTime rateTime) {
         return ChannelSingleAmountLimits.exceedsDevelopmentWalletMaximum(plan.amount())
                 || (singleAmountLimits != null && route.getChannelId() != null
-                && singleAmountLimits.load(List.of(route.getChannelId()), plan.currency())
+                && singleAmountLimits.load(List.of(route.getChannelId()), plan.currency(), rateTime)
                         .rejects(route.getChannelId(), method, null, plan.amount()));
     }
 

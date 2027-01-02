@@ -2,19 +2,12 @@ package com.scott.payment.job.exchange.provider;
 
 import com.scott.payment.component.core.enums.ApiResultEnum;
 import com.scott.payment.component.core.exception.ServiceException;
+import com.scott.payment.component.core.security.ExchangeRateEndpoint;
 import com.scott.payment.job.dto.exchange.ExchangeRateFetchDTOs.RawRateItem;
 import com.scott.payment.job.entity.exchange.ExchangeJobEntities.ExchangeRateSourceDO;
 import com.scott.payment.job.exchange.parser.NbpExchangeRateJsonParser;
 import org.springframework.stereotype.Component;
-import org.springframework.util.StringUtils;
 
-import java.io.IOException;
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
-import java.nio.charset.StandardCharsets;
-import java.time.Duration;
 import java.util.List;
 
 /**
@@ -27,19 +20,12 @@ public class NbpExchangeRateProvider implements ExchangeRateProvider {
      * NBP 汇率源稳定编码，用于 Provider 注册和规则来源匹配。
      */
     public static final String SOURCE_CODE = "NBP";
-    /**
-     * 数据源未配置超时时使用的请求超时秒数。
-     */
-    private static final int DEFAULT_TIMEOUT_SECONDS = 10;
-
     private final NbpExchangeRateJsonParser parser;
+    private final ExchangeRateHttpClient client;
 
-    /**
-     * 创建 NBP 汇率源适配器。
-     *
-     * @param parser NBP Table C JSON 解析器
-     */
-    public NbpExchangeRateProvider(NbpExchangeRateJsonParser parser) {
+    /** 每个采集器固定使用本机构的解析器和受控传输。 */
+    public NbpExchangeRateProvider(NbpExchangeRateJsonParser parser, ExchangeRateHttpClient client) {
+        this.client = client;
         this.parser = parser;
     }
 
@@ -61,42 +47,10 @@ public class NbpExchangeRateProvider implements ExchangeRateProvider {
      */
     @Override
     public List<RawRateItem> fetch(ExchangeRateSourceDO source) {
-        if (source == null || !StringUtils.hasText(source.getRequestUrl())) {
-            throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(), "NBP request url is required");
+        List<RawRateItem> items = parser.parse(client.fetch(ExchangeRateEndpoint.NBP, source));
+        if (items.isEmpty()) {
+            throw new ServiceException(ApiResultEnum.INTERNAL_SERVER_ERROR.getCode(), "NBP exchange rate API returned no valid Table C rates");
         }
-        int timeoutSeconds = source.getTimeoutSeconds() != null && source.getTimeoutSeconds() > 0
-                ? source.getTimeoutSeconds()
-                : DEFAULT_TIMEOUT_SECONDS;
-        Duration timeout = Duration.ofSeconds(timeoutSeconds);
-        HttpClient client = HttpClient.newBuilder()
-                .connectTimeout(timeout)
-                .build();
-        HttpRequest request = HttpRequest.newBuilder()
-                .uri(URI.create(source.getRequestUrl()))
-                .timeout(timeout)
-                .header("Accept", "application/json")
-                .GET()
-                .build();
-        try {
-            HttpResponse<String> response = client.send(request,
-                    HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-            if (response.statusCode() < 200 || response.statusCode() >= 300) {
-                throw new ServiceException(ApiResultEnum.INTERNAL_SERVER_ERROR.getCode(),
-                        "NBP exchange rate API returned status: " + response.statusCode());
-            }
-            List<RawRateItem> items = parser.parse(response.body());
-            if (items.isEmpty()) {
-                throw new ServiceException(ApiResultEnum.INTERNAL_SERVER_ERROR.getCode(),
-                        "NBP exchange rate API returned no valid Table C rates");
-            }
-            return items;
-        } catch (IOException exception) {
-            throw new ServiceException(ApiResultEnum.INTERNAL_SERVER_ERROR.getCode(),
-                    "NBP exchange rate API request failed: " + exception.getClass().getSimpleName());
-        } catch (InterruptedException exception) {
-            Thread.currentThread().interrupt();
-            throw new ServiceException(ApiResultEnum.INTERNAL_SERVER_ERROR.getCode(),
-                    "NBP exchange rate API request interrupted: " + exception.getClass().getSimpleName());
-        }
+        return items;
     }
 }

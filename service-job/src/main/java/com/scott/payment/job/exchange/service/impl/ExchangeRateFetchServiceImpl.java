@@ -3,6 +3,7 @@ package com.scott.payment.job.exchange.service.impl;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.scott.payment.component.core.enums.ApiResultEnum;
 import com.scott.payment.component.core.exception.ServiceException;
+import com.scott.payment.component.core.security.ExchangeRateEndpoint;
 import com.scott.payment.component.job.executor.JobExecuteContext;
 import com.scott.payment.job.dto.exchange.ExchangeRateFetchDTOs.ExchangeRateFetchRequest;
 import com.scott.payment.job.dto.exchange.ExchangeRateFetchDTOs.ExchangeRateFetchResult;
@@ -21,7 +22,9 @@ import com.scott.payment.job.mapper.ExchangeJobRateSourceMapper;
 import com.scott.payment.job.mapper.ExchangeJobRawRateMapper;
 import com.scott.payment.job.mapper.ExchangeRateFetchLogMapper;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.util.StringUtils;
 
 import java.math.BigDecimal;
@@ -31,6 +34,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -96,6 +100,7 @@ public class ExchangeRateFetchServiceImpl implements ExchangeRateFetchService {
     private final ExchangeJobBusinessRateMapper businessRateMapper;
     private final ExchangeRateFetchLogMapper fetchLogMapper;
     private final ExchangeRateProviderRegistry providerRegistry;
+    private final TransactionTemplate batchTransaction;
 
     /**
      * 构造汇率拉取服务实现。
@@ -106,13 +111,17 @@ public class ExchangeRateFetchServiceImpl implements ExchangeRateFetchService {
      * @param businessRateMapper    业务汇率 Mapper
      * @param fetchLogMapper        拉取日志 Mapper
      * @param providerRegistry      汇率源 Provider 注册表
+     * @param transactionManager    隔离正式报价写入与失败审计
      */
     public ExchangeRateFetchServiceImpl(ExchangeJobRateSourceMapper sourceMapper,
                                         ExchangeJobRawRateMapper rawRateMapper,
                                         ExchangeJobRateRuleMapper ruleMapper,
                                         ExchangeJobBusinessRateMapper businessRateMapper,
                                         ExchangeRateFetchLogMapper fetchLogMapper,
-                                        ExchangeRateProviderRegistry providerRegistry) {
+                                        ExchangeRateProviderRegistry providerRegistry,
+                                        PlatformTransactionManager transactionManager) {
+        this.batchTransaction = new TransactionTemplate(transactionManager);
+        this.batchTransaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         this.sourceMapper = sourceMapper;
         this.rawRateMapper = rawRateMapper;
         this.ruleMapper = ruleMapper;
@@ -124,7 +133,7 @@ public class ExchangeRateFetchServiceImpl implements ExchangeRateFetchService {
     /**
      * 执行汇率源拉取任务。
      *
-     * <p>本方法在一个事务中完成 Provider 拉取、原始汇率去重入库、业务汇率自动生成、拉取日志记录和汇率源最近拉取状态更新。
+     * <p>网络采集在事务外完成，正式报价、旧价失效和成功记录整批提交。失败时先回滚再独立登记。
      * dryRun 模式只执行解析和校验，不写入原始汇率和业务汇率记录。</p>
      *
      * @param request 拉取请求，允许为空，默认使用 BOC
@@ -132,7 +141,6 @@ public class ExchangeRateFetchServiceImpl implements ExchangeRateFetchService {
      * @return 拉取结果统计
      */
     @Override
-    @Transactional(rollbackFor = Exception.class)
     public ExchangeRateFetchResult fetch(ExchangeRateFetchRequest request, JobExecuteContext context) {
         ExchangeRateFetchRequest actualRequest = request == null ? new ExchangeRateFetchRequest() : request;
         String sourceCode = StringUtils.hasText(actualRequest.getSourceCode())
@@ -147,26 +155,49 @@ public class ExchangeRateFetchServiceImpl implements ExchangeRateFetchService {
         result.setSourceCode(sourceCode);
         ExchangeRateSourceDO source = null;
         try {
-            source = findEnabledSource(sourceCode);
+            source = findEnabledSource(sourceCode, false);
             ExchangeRateProvider provider = providerRegistry.getRequiredProvider(sourceCode);
             List<RawRateItem> items = provider.fetch(source);
             result.setTotalCount(items.size());
+            ExchangeRateSourceDO fetched = source;
             boolean dryRun = Boolean.TRUE.equals(actualRequest.getDryRun());
-            for (RawRateItem item : items) {
-                processItem(source, item, batchNo, dryRun, result);
-            }
-            result.setFetchStatus(result.getSkipCount() > 0 ? PARTIAL_SUCCESS : SUCCESS);
-        } catch (Exception ex) {
+            batchTransaction.executeWithoutResult(status -> {
+                // 同源并发串行发布，采集期间停用或更换的配置不得用于本批入库。
+                ExchangeRateSourceDO current = findEnabledSource(sourceCode, true);
+                if (!Objects.equals(current.getId(), fetched.getId())
+                        || !Objects.equals(current.getUpdateTime(), fetched.getUpdateTime())) {
+                    throw new IllegalStateException("汇率源已变更");
+                }
+                for (RawRateItem item : items) {
+                    processItem(current, item, batchNo, dryRun, result);
+                }
+                result.setFetchStatus(result.getSkipCount() > 0 ? PARTIAL_SUCCESS : SUCCESS);
+                recordOutcome(result, current, startTime);
+            });
+        } catch (RuntimeException ex) {
+            result.setSuccessCount(0);
             result.setFetchStatus(FAILED);
             result.setErrorMessage(ex.getClass().getSimpleName());
-        } finally {
-            LocalDateTime endTime = LocalDateTime.now();
-            insertFetchLog(result, source, startTime, endTime);
-            if (source != null) {
-                updateSourceFetchStatus(source, result.getFetchStatus(), endTime);
-            }
+            ExchangeRateSourceDO failed = source;
+            batchTransaction.executeWithoutResult(status -> recordOutcome(result, failed, startTime));
         }
         return result;
+    }
+
+    /** 未命中旧报价或未新增报价也属于失败，不能仅靠 SQL 异常触发回滚。 */
+    private void requireSingleWrite(int affected) {
+        if (affected != 1) {
+            throw new IllegalStateException("汇率批次写入行数异常");
+        }
+    }
+
+    /** 成功随报价提交，失败在原批次回滚后单独保存，避免失败任务留下已发布的部分报价。 */
+    private void recordOutcome(ExchangeRateFetchResult result, ExchangeRateSourceDO source, LocalDateTime startTime) {
+        LocalDateTime endTime = LocalDateTime.now();
+        insertFetchLog(result, source, startTime, endTime);
+        if (source != null) {
+            updateSourceFetchStatus(source, result.getFetchStatus(), endTime);
+        }
     }
 
     /**
@@ -203,7 +234,10 @@ public class ExchangeRateFetchServiceImpl implements ExchangeRateFetchService {
         }
         if (existsRawRate(source.getSourceCode(), baseCurrency, item.getQuoteCurrency(), item.getPublishTime())) {
             result.setDuplicateCount(result.getDuplicateCount() + 1);
-            backfillMissingBusinessRates(source.getSourceCode(), baseCurrency, item.getQuoteCurrency(), item.getPublishTime(), result);
+            if (!dryRun) {
+                backfillMissingBusinessRates(source.getSourceCode(), baseCurrency, item.getQuoteCurrency(),
+                        item.getPublishTime(), result);
+            }
             return;
         }
         if (!dryRun) {
@@ -227,7 +261,7 @@ public class ExchangeRateFetchServiceImpl implements ExchangeRateFetchService {
             entity.setUpdateBy("system");
             entity.setUpdateTime(entity.getFetchTime());
             entity.setDeleted(NOT_DELETED);
-            rawRateMapper.insert(entity);
+            requireSingleWrite(rawRateMapper.insert(entity));
             generateBusinessRates(entity, result);
         }
         result.setSuccessCount(result.getSuccessCount() + 1);
@@ -404,7 +438,7 @@ public class ExchangeRateFetchServiceImpl implements ExchangeRateFetchService {
         entity.setUpdateBy("system");
         entity.setUpdateTime(generateTime);
         entity.setDeleted(NOT_DELETED);
-        businessRateMapper.insert(entity);
+        requireSingleWrite(businessRateMapper.insert(entity));
     }
 
     /**
@@ -430,7 +464,7 @@ public class ExchangeRateFetchServiceImpl implements ExchangeRateFetchService {
                     existing.setExpireTime(expireTime);
                     existing.setUpdateBy("system");
                     existing.setUpdateTime(expireTime);
-                    businessRateMapper.updateById(existing);
+                    requireSingleWrite(businessRateMapper.updateById(existing));
                 });
     }
 
@@ -472,15 +506,21 @@ public class ExchangeRateFetchServiceImpl implements ExchangeRateFetchService {
      * 获取指定编码的启用汇率源，缺失时明确终止本批拉取。
      *
      * @param sourceCode 汇率源编码
+     * @param lock 发布前锁定来源，串行处理同源批次
      * @return 启用的汇率源配置
      */
-    private ExchangeRateSourceDO findEnabledSource(String sourceCode) {
+    private ExchangeRateSourceDO findEnabledSource(String sourceCode, boolean lock) {
         ExchangeRateSourceDO source = sourceMapper.selectOne(Wrappers.<ExchangeRateSourceDO>lambdaQuery()
                 .eq(ExchangeRateSourceDO::getSourceCode, sourceCode)
                 .eq(ExchangeRateSourceDO::getSourceStatus, ENABLED)
-                .eq(ExchangeRateSourceDO::getDeleted, NOT_DELETED));
+                .eq(ExchangeRateSourceDO::getDeleted, NOT_DELETED)
+                .last(lock, "FOR UPDATE"));
         if (source == null) {
             throw new ServiceException(ApiResultEnum.NOT_FOUND.getCode(), "enabled exchange rate source not found: " + sourceCode);
+        }
+        if (!ExchangeRateEndpoint.valueOf(sourceCode).matches(
+                source.getSourceCode(), source.getSourceType(), source.getRequestUrl())) {
+            throw new IllegalArgumentException("汇率机构与采集端点不一致");
         }
         return source;
     }
@@ -527,7 +567,7 @@ public class ExchangeRateFetchServiceImpl implements ExchangeRateFetchService {
         log.setSkipCount(result.getSkipCount());
         log.setErrorMessage(result.getErrorMessage());
         log.setCreateTime(LocalDateTime.now());
-        fetchLogMapper.insert(log);
+        requireSingleWrite(fetchLogMapper.insert(log));
     }
 
     /**
@@ -538,11 +578,16 @@ public class ExchangeRateFetchServiceImpl implements ExchangeRateFetchService {
      * @param endTime 拉取结束时刻
      */
     private void updateSourceFetchStatus(ExchangeRateSourceDO source, String fetchStatus, LocalDateTime endTime) {
-        source.setLastFetchTime(endTime);
-        source.setLastFetchStatus(fetchStatus);
-        source.setUpdateBy("system");
-        source.setUpdateTime(endTime);
-        sourceMapper.updateById(source);
+        // 失败审计不能用采集前的完整对象覆盖管理员在请求期间保存的配置。
+        ExchangeRateSourceDO patch = new ExchangeRateSourceDO();
+        patch.setLastFetchTime(endTime);
+        patch.setLastFetchStatus(fetchStatus);
+        patch.setUpdateBy("system");
+        patch.setUpdateTime(endTime);
+        sourceMapper.update(patch, Wrappers.<ExchangeRateSourceDO>lambdaUpdate()
+                .eq(ExchangeRateSourceDO::getId, source.getId())
+                .eq(ExchangeRateSourceDO::getDeleted, NOT_DELETED)
+                .eq(ExchangeRateSourceDO::getUpdateTime, source.getUpdateTime()));
     }
 
     /**

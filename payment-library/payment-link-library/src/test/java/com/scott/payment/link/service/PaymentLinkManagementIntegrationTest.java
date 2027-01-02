@@ -192,6 +192,38 @@ class PaymentLinkManagementIntegrationTest {
     }
 
     @Test
+    void nonUsdLimitsRequireAnEffectiveTransactionRateOnlyForMatchingRules() throws Exception {
+        db.update("""
+                INSERT INTO channel_limit_rule (channel_id, channel_code, business_type, payment_method,
+                    card_brand, limit_type, limit_currency, limit_amount, rule_status, deleted)
+                VALUES (101, 'SCOTT_CHANNEL_A', 'ACQUIRING', 'BANK_CARD', 'VISA', 'SINGLE_MAX', 'USD', 20, 1, 0)
+                """);
+        ddl(Files.readString(schemaPath()), "exchange_business_rate");
+        var limits = new ChannelSingleAmountLimits(db);
+        var missing = limits.load(List.of(101L), "HKD");
+        assertThat(missing.rejects(101L, "BANK_CARD", "VISA", BigDecimal.ONE)).isTrue();
+        assertThat(missing.rejects(101L, "BANK_CARD", "MASTERCARD", BigDecimal.ONE)).isFalse();
+        db.update("""
+                INSERT INTO exchange_business_rate (id,base_currency,quote_currency,rate_type,rate_status,
+                    effective_time,expire_time,final_rate,deleted,source_code,original_rate,generate_method) VALUES
+                (1,'HKD','USD','TRANSACTION_RATE','ENABLED','2020-01-01',NULL,0.125,0,'BOC',1,'MANUAL'),
+                (2,'HKD','USD','SETTLEMENT_RATE','ENABLED','2021-01-01',NULL,1,0,'BOC',1,'MANUAL'),
+                (3,'HKD','USD','TRANSACTION_RATE','ENABLED','2022-01-01','2023-01-01',2,0,'BOC',1,'MANUAL'),
+                (4,'HKD','USD','TRANSACTION_RATE','ENABLED','2099-01-01',NULL,3,0,'BOC',1,'MANUAL'),
+                (5,'USD','HKD','TRANSACTION_RATE','ENABLED','2024-01-01',NULL,8,0,'BOC',1,'MANUAL')
+                """);
+        LocalDateTime expires = LocalDateTime.of(2023, 1, 1, 0, 0);
+        assertThat(limits.load(List.of(101L), "HKD", expires.minusSeconds(1))
+                .rejects(101L, "BANK_CARD", "VISA", new BigDecimal("160"))).isTrue();
+        var rules = limits.load(List.of(101L), "HKD", expires);
+        assertThat(rules.rejects(101L, "BANK_CARD", "VISA", new BigDecimal("160"))).isFalse();
+        assertThat(rules.rejects(101L, "BANK_CARD", "VISA", new BigDecimal("160.01"))).isTrue();
+        db.update("UPDATE exchange_business_rate SET final_rate=0 WHERE id=1");
+        assertThat(limits.load(List.of(101L), "HKD", expires)
+                .rejects(101L, "BANK_CARD", "VISA", BigDecimal.ONE)).isTrue();
+    }
+
+    @Test
     void createOptionsShareAndDisableWorkLocallyAndKeepOnlyLinkFacts() {
         var choices = policy.options(admin, "m1", Options::new);
         assertThat(choices.getCardBrandsByCurrency()).containsEntry("USD", List.of("VISA"));

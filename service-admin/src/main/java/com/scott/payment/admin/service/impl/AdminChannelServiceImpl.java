@@ -847,7 +847,13 @@ public class AdminChannelServiceImpl implements AdminChannelService {
                 || !Objects.equals(entity.getBusinessType(), normalizeCode(request.getBusinessType())))) {
             throw badRequest("渠道和业务类型在创建 MID 后不可修改");
         }
+        boolean explicitDefault = BUSINESS_ACQUIRING.equals(entity.getBusinessType())
+                && request.getDefaultTransactionCurrency() != null;
         ChannelInfoDO channel = validateMidRequest(request, entity);
+        if (explicitDefault) {
+            // 路由按该标记选择能力或 MID 默认币种，显式保存后应使用 MID 值。
+            entity.setInheritTransactionCurrency(DISABLED);
+        }
         prepareRouteInvalidationByMid(entity.getId());
         fillMid(entity, request, channel, LocalDateTime.now());
         midConfigMapper.updateById(entity);
@@ -1116,16 +1122,19 @@ public class AdminChannelServiceImpl implements AdminChannelService {
                 throw badRequest("该渠道支付方式不存在启用中的支付能力：" + method);
             }
         }
-        request.setPaymentMethodScope(String.join(TRANSACTION_TYPE_SEPARATOR, selected));
+        // 旧 MID 的 ALL 是长期范围，临时停用某项能力不能改变恢复启用后的准入。
+        boolean keepAllMethods = existing != null && ALL.equals(existing.getPaymentMethodScope())
+                && ALL.equals(request.getPaymentMethodScope());
+        if (!keepAllMethods) {
+            request.setPaymentMethodScope(String.join(TRANSACTION_TYPE_SEPARATOR, selected));
+        }
         request.setCardBrandScope(resolveAcquiringMidBrands(request, existing, enabled));
         List<ChannelPaymentCapabilityDO> selectedEnabled = selectMidCapabilities(
                 enabled, request.getPaymentMethodScope(), request.getCardBrandScope());
         request.setTransactionTypeScope(deriveTransactionTypeScope(BUSINESS_ACQUIRING, selectedEnabled));
 
         if (existing != null) {
-            request.setCurrencyScope(existing.getCurrencyScope());
-            request.setAllowedCountryScope(existing.getAllowedCountryScope());
-            request.setDefaultTransactionCurrency(existing.getDefaultTransactionCurrency());
+            mergeAcquiringMidScopes(request, existing, selectedEnabled);
             return;
         }
         if (StringUtils.hasText(request.getAllowedCountryScope())
@@ -1145,12 +1154,68 @@ public class AdminChannelServiceImpl implements AdminChannelService {
         request.setDefaultTransactionCurrency(selectedEnabled.get(0).getDefaultTransactionCurrency());
     }
 
+    /** 现管理端省略三项旧字段。仅校验显式变更及其关联约束，不重新推断历史国家和币种。 */
+    private void mergeAcquiringMidScopes(ChannelMidConfigSaveRequest request, ChannelMidConfigDO existing,
+                                         List<ChannelPaymentCapabilityDO> selected) {
+        if (request.getAllowedCountryScope() == null) {
+            request.setAllowedCountryScope(existing.getAllowedCountryScope());
+        } else {
+            String countries = normalizeMidScope(request.getAllowedCountryScope(), "允许交易国家");
+            if (!ALL.equals(countries)) {
+                List<String> codes = splitScope(countries);
+                if (isoCountryMapper.selectCount(Wrappers.<IsoCountryDO>lambdaQuery()
+                        .in(IsoCountryDO::getAlpha3Code, codes)
+                        .eq(IsoCountryDO::getDeleted, 0)
+                        .eq(IsoCountryDO::getStatus, ENABLED)) != codes.size()) {
+                    throw badRequest("允许交易国家必须为启用的三位国家码");
+                }
+            }
+            request.setAllowedCountryScope(countries);
+        }
+        boolean changeScope = request.getCurrencyScope() != null;
+        boolean changeDefault = request.getDefaultTransactionCurrency() != null;
+        String scope = changeScope ? normalizeMidScope(request.getCurrencyScope(), "交易币种范围")
+                : existing.getCurrencyScope();
+        request.setCurrencyScope(scope);
+        if (!changeDefault) {
+            request.setDefaultTransactionCurrency(existing.getDefaultTransactionCurrency());
+        } else if (!StringUtils.hasText(request.getDefaultTransactionCurrency())) {
+            throw badRequest("默认交易币种不能为空");
+        }
+        if (!changeScope && !changeDefault) {
+            return;
+        }
+        if (!changeDefault && Integer.valueOf(ENABLED).equals(existing.getInheritTransactionCurrency())) {
+            List<String> allowed = splitScope(scope);
+            if (!ALL.equals(scope) && (selected.isEmpty() || selected.stream()
+                    .anyMatch(item -> !allowed.contains(item.getDefaultTransactionCurrency())))) {
+                throw badRequest("交易币种范围必须包含渠道能力继承的默认币种");
+            }
+            return;
+        }
+        validateLegacyMidCurrency(request);
+    }
+
+    /** 显式空项、混用 ALL 和无效三位编码不能被归一化成放宽后的范围。 */
+    private String normalizeMidScope(String value, String fieldName) {
+        String scope = normalizeScope(value, fieldName);
+        if (scope.length() > 512 || !value.matches("(?i)\\s*[a-z]{3}(?:\\s*,\\s*[a-z]{3})*\\s*")
+                || (!ALL.equals(scope) && splitScope(scope).contains(ALL))) {
+            throw badRequest(fieldName + "格式不正确");
+        }
+        return scope;
+    }
+
     private String resolveAcquiringMidBrands(ChannelMidConfigSaveRequest request, ChannelMidConfigDO existing,
                                              List<ChannelPaymentCapabilityDO> capabilities) {
-        if (!splitScope(request.getPaymentMethodScope()).contains(PAYMENT_BANK_CARD)) {
+        if (!allowsMidValue(request.getPaymentMethodScope(), PAYMENT_BANK_CARD)) {
             return NONE;
         }
         String scope = normalizeScope(request.getCardBrandScope(), "卡品牌范围");
+        if (existing != null && scope.equals(existing.getCardBrandScope())
+                && (ALL.equals(scope) || (NONE.equals(scope) && ALL.equals(request.getPaymentMethodScope())))) {
+            return scope;
+        }
         List<String> enabled = enabledCardBrands(capabilities);
         List<String> selected = ALL.equals(scope) ? enabled : splitScope(scope);
         if (selected.isEmpty() || selected.contains(NONE)) {

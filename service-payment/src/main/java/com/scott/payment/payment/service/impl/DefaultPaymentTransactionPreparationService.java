@@ -906,7 +906,8 @@ public class DefaultPaymentTransactionPreparationService implements PaymentTrans
             return false;
         }
         String brand = command.getTransactionInfo() == null ? null : command.getTransactionInfo().getCardBrand();
-        return singleAmountLimits.load(java.util.List.of(route.getChannelId()), command.getTransactionCurrency())
+        return singleAmountLimits.load(java.util.List.of(route.getChannelId()),
+                        command.getTransactionCurrency(), command.getTransactionDateTime())
                 .rejects(route.getChannelId(), command.getPaymentMethod(), brand, command.getTransactionAmount());
     }
 

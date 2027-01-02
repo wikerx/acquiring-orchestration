@@ -10,7 +10,9 @@ import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
+import java.time.LocalDateTime;
 import java.util.Collection;
+import java.util.Locale;
 import java.util.List;
 
 /** 对已换算的渠道金额应用启用的单笔限额，限额数值仅在服务端使用。 */
@@ -39,39 +41,56 @@ public class ChannelSingleAmountLimits {
         return amount.compareTo(DEVELOPMENT_WALLET_MAX) > 0;
     }
 
-    /**
-     * 在独立主库只读事务中读取指定渠道和币种已启用的收单单笔限额。
-     * 渠道集合为空或币种未指定时返回空规则集，由调用方处理其他准入条件。
-     */
+    /** 支付链接预检以当前时间估算，实际付款重新按交易时间检查。 */
     @DS(DataSourceName.MASTER)
     @Transactional(readOnly = true, propagation = Propagation.REQUIRES_NEW)
     public Rules load(Collection<Long> channelIds, String currency) {
-        if (channelIds.isEmpty() || currency == null) {
-            return new Rules(List.of());
+        return load(channelIds, currency, LocalDateTime.now());
+    }
+
+    /** 在同一主库快照读取 USD 限额和对应时点的交易汇率，不改变渠道执行金额。 */
+    @DS(DataSourceName.MASTER)
+    @Transactional(readOnly = true, propagation = Propagation.REQUIRES_NEW)
+    public Rules load(Collection<Long> channelIds, String currency, LocalDateTime atTime) {
+        List<Rule> enabled = channelIds.isEmpty() ? List.of() : repository.findEnabled(channelIds, "USD");
+        String base = currency == null ? "" : currency.trim().toUpperCase(Locale.ROOT);
+        if (enabled.isEmpty() || "USD".equals(base)) {
+            return new Rules(enabled, BigDecimal.ONE);
         }
-        return new Rules(repository.findEnabled(channelIds, currency));
+        BigDecimal rate = base.isEmpty() || atTime == null ? null : repository.findUsdTransactionRate(base, atTime);
+        return new Rules(enabled, rate);
     }
 
     /** 一次查询得到的不可变限额集合，可在同币种的候选渠道间复用。 */
     public static final class Rules {
 
         private final List<Rule> rules;
+        private final BigDecimal usdRate;
 
-        private Rules(List<Rule> rules) {
+        private Rules(List<Rule> rules, BigDecimal usdRate) {
+            this.usdRate = usdRate;
             this.rules = List.copyOf(rules);
         }
 
         /**
          * 按渠道、支付方式和品牌匹配规则，其中 ALL 覆盖该维度的任意取值。
-         * 已换算的渠道金额低于下限或高于上限时拒绝，边界值和未提供金额均不触发本项拒绝。
+         * 渠道金额按 USD 等值比较，边界可通过。仅命中规则才要求有效报价。
          */
         public boolean rejects(Long channelId, String method, String brand, BigDecimal amount) {
-            if (amount == null || channelId == null) {
+            if (channelId == null) {
                 return false;
             }
+            // 保留完整乘积，不能将略超上限的金额提前舍入到边界。
+            BigDecimal usd = amount == null || usdRate == null || usdRate.signum() <= 0
+                    ? null : amount.multiply(usdRate);
             return rules.stream().anyMatch(rule -> rule.channelId() == channelId
                     && matches(rule.method(), method) && matches(rule.brand(), brand)
-                    && (rule.minimum() ? amount.compareTo(rule.amount()) < 0 : amount.compareTo(rule.amount()) > 0));
+                    && (usd == null || outsideBound(rule, usd)));
+        }
+
+        private static boolean outsideBound(Rule rule, BigDecimal usd) {
+            int comparison = usd.compareTo(rule.amount());
+            return rule.minimum() ? comparison < 0 : comparison > 0;
         }
 
         private static boolean matches(String scope, String value) {

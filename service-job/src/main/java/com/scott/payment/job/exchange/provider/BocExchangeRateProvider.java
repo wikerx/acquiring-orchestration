@@ -2,18 +2,12 @@ package com.scott.payment.job.exchange.provider;
 
 import com.scott.payment.component.core.enums.ApiResultEnum;
 import com.scott.payment.component.core.exception.ServiceException;
+import com.scott.payment.component.core.security.ExchangeRateEndpoint;
 import com.scott.payment.job.dto.exchange.ExchangeRateFetchDTOs.RawRateItem;
 import com.scott.payment.job.entity.exchange.ExchangeJobEntities.ExchangeRateSourceDO;
 import com.scott.payment.job.exchange.parser.BocExchangeRateHtmlParser;
 import org.springframework.stereotype.Component;
-import org.springframework.util.StringUtils;
 
-import java.io.IOException;
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
-import java.time.Duration;
 import java.util.List;
 
 /**
@@ -28,13 +22,11 @@ public class BocExchangeRateProvider implements ExchangeRateProvider {
     public static final String SOURCE_CODE = "BOC";
 
     private final BocExchangeRateHtmlParser parser;
+    private final ExchangeRateHttpClient client;
 
-    /**
-     * 构造中国银行汇率 Provider。
-     *
-     * @param parser 中行页面解析器
-     */
-    public BocExchangeRateProvider(BocExchangeRateHtmlParser parser) {
+    /** 每个采集器固定使用本机构的解析器和受控传输。 */
+    public BocExchangeRateProvider(BocExchangeRateHtmlParser parser, ExchangeRateHttpClient client) {
+        this.client = client;
         this.parser = parser;
     }
 
@@ -56,31 +48,10 @@ public class BocExchangeRateProvider implements ExchangeRateProvider {
      */
     @Override
     public List<RawRateItem> fetch(ExchangeRateSourceDO source) {
-        if (source == null || !StringUtils.hasText(source.getRequestUrl())) {
-            throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(), "BOC request url is required");
+        List<RawRateItem> items = parser.parse(client.fetch(ExchangeRateEndpoint.BOC, source));
+        if (items.isEmpty()) {
+            throw new ServiceException(ApiResultEnum.INTERNAL_SERVER_ERROR.getCode(), "中行未返回可用报价");
         }
-        HttpClient client = HttpClient.newBuilder()
-                .connectTimeout(Duration.ofSeconds(source.getTimeoutSeconds() == null ? 10 : source.getTimeoutSeconds()))
-                .build();
-        HttpRequest request = HttpRequest.newBuilder()
-                .uri(URI.create(source.getRequestUrl()))
-                .timeout(Duration.ofSeconds(source.getTimeoutSeconds() == null ? 10 : source.getTimeoutSeconds()))
-                .GET()
-                .build();
-        try {
-            HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
-            if (response.statusCode() < 200 || response.statusCode() >= 300) {
-                throw new ServiceException(ApiResultEnum.INTERNAL_SERVER_ERROR.getCode(),
-                        "BOC exchange rate page returned status: " + response.statusCode());
-            }
-            return parser.parse(response.body());
-        } catch (IOException e) {
-            throw new ServiceException(ApiResultEnum.INTERNAL_SERVER_ERROR.getCode(),
-                    "BOC exchange rate page request failed: " + e.getClass().getSimpleName());
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new ServiceException(ApiResultEnum.INTERNAL_SERVER_ERROR.getCode(),
-                    "BOC exchange rate page request interrupted: " + e.getClass().getSimpleName());
-        }
+        return items;
     }
 }
