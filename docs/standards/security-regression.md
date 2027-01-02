@@ -17,6 +17,8 @@ python3 -B scripts/verify-security-regression.py --with-docker
 
 | 登记项 | 必查行为 |
 |---|---|
+| U14 | 提交与审核分权，主档锁定后校验本轮提交账号和用户。覆盖补件重提、历史证据、旧页面、状态写入失败及资金账户准备顺序。 |
+| U42 | 三组只读任务共享截止时间。专用队列满时立即拒绝，过期任务不再启动查询。检查限额和频控未执行、Payment 拒绝及串行短路。 |
 | U38 | 任务编辑保留当前状态，处理过期版本、冲突状态及停用后的触发时间。 |
 | U43、U33 | 角色授权、人员分配和保留权限边界，商户同一会话撤空和恢复。历史授权迁移另行验收。 |
 | U44、U20、U32 | 订单、操作、商户通知、渠道回调和分析按账号商户范围查询。留空沿用当前范围，指定商户与其取交集，空范围不能扩大。关联回归核对跨季度订单和操作汇总、跨年退款状态及金额，管理端退款使用交易币种，商户端使用标签币种。统计先按分片时间和动作主键去重，再按状态累计，禁止对跨分片条件使用 `COUNT(DISTINCT CASE ...)`。 |
@@ -95,3 +97,12 @@ python3 -B -m unittest discover -s scripts/tests -p test_security_regression.py 
 - U21 统一切换 `service-clearing-transaction-terminal` 同组所有实例，核验两个标签、原 FIFO Topic 和消费积压。回退也要同组一致。新增订阅不自动补发历史回调。
 - U22 先更新 Clearing 再更新 Job。确认任务表的检查点与运行日志租约列已存在。核对截断、部分失败和最后成功位置，回退时暂停补偿调度并保留检查点和异常案件。不得直接重放历史任务。
 - U27 在独立 MySQL 验证旧结构升级、新结构、重复执行、非法组合及冲突存量拦截。业务库发布前暂停冲正写入、备份并执行 [迁移](../sql/20270102_01_settlement_zero_net_reversal.sql)，再更新 Settlement。检查 [冲正后检](../sql/20260831_06_settlement_reversal_projection_postcheck.sql) 的零净额与非零流水异常数。旧版注释迁移仅作历史记录，不可在新结构上重跑。回退保留可空列和检查约束，不删除申请、不伪造资金流水。
+
+## 开户制审分离与风控只读池发布
+
+1. 在受控窗口暂停开户提交和审核。核对 `merchant_review_record` 已具备应用、用户、命令编号及唯一索引 `uk_mrr_scope_merchant_cmd`，来源见[支付能力迁移](../sql/20261120_05_merchant_payment_admission_migration.sql)。先导出原管理端权限和角色关系，再执行[开户权限脚本](../sql/20270102_02_admin_onboarding_permissions.sql)。使用单独连接，遇错回滚并断开。脚本沿用商户信息菜单，首次为原编辑角色补提交权，重跑不会恢复后续撤权。
+2. 通过[人工核对清单](../sql/20270102_03_admin_onboarding_manual_check.sql)查询待审异常，仅供授权人员比对原始审计。主档与轨迹不一致、无法确认提交人或提交记录冲突时保持阻断，不能猜测、代填或删除历史审计。
+3. 协同更新 Admin 服务及管理前端。由有权管理员在角色授权页单独分配 `merchant:info:review`，核对该角色拥有相应商户详情访问权限。仅有编辑、提交或通配权限不能审核。刷新角色会话和已打开的页面。使用不同主体的测试账号验证流程后再开放入口。
+4. `POST /admin/merchants/{id}/submit-review` 要求 `merchant:info:submit-review`。从商户详情读取字符串 `reviewSubmissionId` 和布尔值 `currentReviewSubmitter`。审核请求 `POST /admin/merchants/{id}/review` 携带打开窗口时的提交编号、原决定和意见。补件重提生成新编号，旧请求须重新读取详情。决定以 `ONBOARDING_DECISION:<提交编号>` 关联唯一记录。激活及资料变更沿用各自权限。
+5. 异常时先保持开户写入口关闭，保留全部轨迹，按发布前导出结果核查新增授权。不要恢复允许同人提交和审核的旧路径。无需回滚或重算资金。
+6. Risk 可独立发布。观察 `RISK_READ_ONLY_EVALUATION_FAILED` 中的提交失败、超时分类及 Payment 不可用处理。超时会放弃结果，已发出的底层读取仍由依赖自身的超时机制收尾。异常时先限制流量、核对依赖容量，保持失败关闭。

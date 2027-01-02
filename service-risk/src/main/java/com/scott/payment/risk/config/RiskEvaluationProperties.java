@@ -23,7 +23,7 @@ public class RiskEvaluationProperties {
     private int readOnlyParallelism = 4;
 
     /**
-     * 只读风控专用线程池等待队列容量；队列满时由提交线程执行以形成背压。
+     * 只读风控专用线程池等待队列容量。队列满时拒绝提交并返回风控不可用。
      */
     private int readOnlyQueueCapacity = 64;
 

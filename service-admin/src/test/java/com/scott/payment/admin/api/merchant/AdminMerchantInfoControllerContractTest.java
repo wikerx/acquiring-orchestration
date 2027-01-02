@@ -1,6 +1,7 @@
 package com.scott.payment.admin.api.merchant;
 
 import com.scott.payment.admin.application.merchant.AdminMerchantInfoApplicationService;
+import com.scott.payment.admin.dto.merchant.MerchantOnboardingDTOs;
 import com.scott.payment.component.core.auth.InternalAuthChecker;
 import com.scott.payment.component.core.enums.ApiResultEnum;
 import com.scott.payment.component.core.exception.ServiceException;
@@ -59,5 +60,15 @@ class AdminMerchantInfoControllerContractTest {
                 .isEqualTo("merchant:info:activate");
         assertThat(updateStatus.getAnnotation(RequiresPermission.class).value())
                 .isEqualTo("merchant:info:changeStatus");
+    }
+
+    /** 提交、审核必须分别经过独立权限校验。 */
+    @Test
+    void onboardingUsesSeparatePermissions() throws Exception {
+        Method submit = AdminMerchantInfoController.class.getMethod("submitReview", Long.class);
+        Method review = AdminMerchantInfoController.class.getMethod("review", Long.class,
+                MerchantOnboardingDTOs.ReviewRequest.class);
+        assertThat(submit.getAnnotation(RequiresPermission.class).value()).isEqualTo("merchant:info:submit-review");
+        assertThat(review.getAnnotation(RequiresPermission.class).value()).isEqualTo("merchant:info:review");
     }
 }

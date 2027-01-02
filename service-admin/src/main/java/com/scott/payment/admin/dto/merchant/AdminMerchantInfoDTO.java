@@ -412,6 +412,12 @@ public class AdminMerchantInfoDTO {
      */
     private Boolean reviewSubmittable;
 
+    /** 可核实的本轮开户提交编号，仅待审详情返回。 */
+    private String reviewSubmissionId;
+
+    /** 当前账号或自然人是否提交了本轮资料，供详情页提示换人审核。 */
+    private Boolean currentReviewSubmitter;
+
     /**
      * 当前配置能否激活。
      */

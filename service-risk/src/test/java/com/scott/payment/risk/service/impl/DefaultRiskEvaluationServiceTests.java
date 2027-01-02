@@ -9,6 +9,7 @@ import com.scott.payment.component.mq.message.RiskEvaluationAuditMessage;
 import com.scott.payment.component.redis.support.RedisKeyDigest;
 import com.scott.payment.risk.api.internal.dto.RiskPaymentEvaluateRequestDTO;
 import com.scott.payment.risk.api.internal.dto.RiskPaymentEvaluateResultDTO;
+import com.scott.payment.risk.config.RiskEvaluationConfig;
 import com.scott.payment.risk.config.RiskEvaluationProperties;
 import com.scott.payment.risk.domain.FrequencyRuleEvaluation;
 import com.scott.payment.risk.domain.MerchantLimitEvaluation;
@@ -25,7 +26,9 @@ import com.scott.payment.risk.repository.RiskListRuntimeRepository;
 import com.scott.payment.risk.service.RiskRuntimeValueNormalizer;
 import org.junit.jupiter.api.Test;
 import org.slf4j.LoggerFactory;
+import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
+import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor;
 
 import java.math.BigDecimal;
 import java.util.ArrayList;
@@ -36,12 +39,15 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.BrokenBarrierException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -2078,5 +2084,79 @@ class DefaultRiskEvaluationServiceTests {
         public void publish(RiskEvaluationAuditMessage message) {
             messages.add(message);
         }
+    }
+
+    /**
+     * 三个工作线程和仅剩的一个排队位置均占用后，第二组提交必须立即失败。
+     * 第一组即使出队也不得再进入仓库，调用线程不能承担任何只读查询。
+     */
+    @Test
+    void saturatedExecutorRejectsBeforeAnyReservation() {
+        new ApplicationContextRunner().withUserConfiguration(RiskEvaluationConfig.class)
+                .withPropertyValues("risk.evaluation.read-only-parallelism=3",
+                        "risk.evaluation.read-only-queue-capacity=1")
+                .run(context -> {
+                    var pool = context.getBean("riskReadOnlyEvaluationExecutor", ThreadPoolTaskExecutor.class);
+                    CountDownLatch occupied = new CountDownLatch(3);
+                    CountDownLatch release = new CountDownLatch(1);
+                    FakeRiskListRuntimeRepository repository = new FakeRiskListRuntimeRepository();
+                    RecordingRiskAuditRecordPublisher publisher = new RecordingRiskAuditRecordPublisher();
+                    var properties = runtimeProperties();
+                    properties.setReadOnlyParallelEnabled(true);
+                    var service = new DefaultRiskEvaluationService(repository, publisher, properties, pool);
+                    try {
+                        for (int i = 0; i < 3; i++) {
+                            pool.execute(() -> {
+                                occupied.countDown();
+                                try {
+                                    release.await(5, TimeUnit.SECONDS);
+                                } catch (InterruptedException interrupted) {
+                                    Thread.currentThread().interrupt();
+                                }
+                            });
+                        }
+                        assertThat(occupied.await(2, TimeUnit.SECONDS)).isTrue();
+                        assertThatThrownBy(() -> service.evaluatePayment(fullyPopulatedRequest()))
+                                .isInstanceOf(ServiceException.class)
+                                .hasMessage("risk read-only evaluation is unavailable")
+                                .hasRootCauseInstanceOf(RejectedExecutionException.class);
+                    } finally {
+                        release.countDown();
+                        pool.getThreadPoolExecutor().shutdown();
+                        assertThat(pool.getThreadPoolExecutor().awaitTermination(3, TimeUnit.SECONDS)).isTrue();
+                    }
+                    assertThat(repository.readOnlyThreadNames).isEmpty();
+                    assertThat(repository.cumulativeReservationCount).isZero();
+                    assertThat(repository.frequencyEvaluationCount).isZero();
+                    assertThat(publisher.messages).isEmpty();
+                });
+    }
+
+    /**
+     * 模拟排队耗尽整段预算。过期任务不能启动查询，调用方也不能继续提交其他规则组。
+     */
+    @Test
+    void expiredReadCannotStartOrSubmitAdditionalGroups() {
+        AtomicInteger submissions = new AtomicInteger();
+        Executor delayed = command -> {
+            submissions.incrementAndGet();
+            try {
+                Thread.sleep(150);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
+            command.run();
+        };
+        var properties = runtimeProperties();
+        properties.setReadOnlyParallelEnabled(true);
+        properties.setReadOnlyTimeoutMillis(100);
+        FakeRiskListRuntimeRepository repository = new FakeRiskListRuntimeRepository();
+        var service = new DefaultRiskEvaluationService(repository, new RecordingRiskAuditRecordPublisher(),
+                properties, delayed);
+        assertThatThrownBy(() -> service.evaluatePayment(fullyPopulatedRequest()))
+                .isInstanceOf(ServiceException.class).hasRootCauseInstanceOf(TimeoutException.class);
+        assertThat(submissions.get()).isEqualTo(1);
+        assertThat(repository.readOnlyThreadNames).isEmpty();
+        assertThat(repository.cumulativeReservationCount).isZero();
     }
 }

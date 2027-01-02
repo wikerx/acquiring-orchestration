@@ -39,11 +39,13 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Supplier;
 
 /**
  * 默认实时风控评估实现，按固定阶段编排名单、AML、累计限额、频率和 3DS 规则，
@@ -846,17 +848,14 @@ public class DefaultRiskEvaluationService implements RiskEvaluationService {
         long deadlineNanos = System.nanoTime()
                 + TimeUnit.MILLISECONDS.toNanos(properties.getReadOnlyTimeoutMillis());
         try {
-            CompletableFuture<List<RiskListMatch>> amlFuture = CompletableFuture.supplyAsync(
-                    () -> List.copyOf(evaluateAmlChecks(requestDTO, context)),
-                    readOnlyEvaluationExecutor);
+            CompletableFuture<List<RiskListMatch>> amlFuture = submitReadOnly(deadlineNanos,
+                    () -> List.copyOf(evaluateAmlChecks(requestDTO, context)));
             futures.add(amlFuture);
-            CompletableFuture<BlackWhiteEvaluation> blackWhiteFuture = CompletableFuture.supplyAsync(
-                    () -> evaluateBlackWhiteChecks(requestDTO, context),
-                    readOnlyEvaluationExecutor);
+            CompletableFuture<BlackWhiteEvaluation> blackWhiteFuture = submitReadOnly(deadlineNanos,
+                    () -> evaluateBlackWhiteChecks(requestDTO, context));
             futures.add(blackWhiteFuture);
-            CompletableFuture<MerchantLimitReadEvaluation> merchantLimitFuture = CompletableFuture.supplyAsync(
-                    () -> evaluateMerchantLimitReadOnly(requestDTO),
-                    readOnlyEvaluationExecutor);
+            CompletableFuture<MerchantLimitReadEvaluation> merchantLimitFuture = submitReadOnly(deadlineNanos,
+                    () -> evaluateMerchantLimitReadOnly(requestDTO));
             futures.add(merchantLimitFuture);
 
             long remainingNanos = deadlineNanos - System.nanoTime();
@@ -879,11 +878,32 @@ public class DefaultRiskEvaluationService implements RiskEvaluationService {
         } catch (ExecutionException exception) {
             cancelReadOnlyFutures(futures);
             Throwable cause = exception.getCause() == null ? exception : exception.getCause();
-            throw readOnlyEvaluationUnavailable("EXECUTION_ERROR", cause);
+            throw readOnlyEvaluationUnavailable(cause instanceof TimeoutException ? "TIMEOUT" : "EXECUTION_ERROR", cause);
         } catch (RuntimeException exception) {
             cancelReadOnlyFutures(futures);
             throw readOnlyEvaluationUnavailable("SUBMISSION_ERROR", exception);
         }
+    }
+
+    /**
+     * 提交前及出队时检查同一截止时间，避免过期请求继续占用只读依赖。
+     *
+     * @param deadlineNanos 本次评估的单调时钟截止时间
+     * @param query 无预占和写操作的规则组
+     * @param <T> 规则组结果类型
+     * @return 由专用线程池调度的只读任务
+     * @throws TimeoutException 提交前等待预算已耗尽
+     */
+    private <T> CompletableFuture<T> submitReadOnly(long deadlineNanos, Supplier<T> query) throws TimeoutException {
+        if (deadlineNanos - System.nanoTime() <= 0) {
+            throw new TimeoutException("read-only risk deadline exceeded before submission");
+        }
+        return CompletableFuture.supplyAsync(() -> {
+            if (deadlineNanos - System.nanoTime() <= 0) {
+                throw new CompletionException(new TimeoutException("read-only risk deadline exceeded in queue"));
+            }
+            return query.get();
+        }, readOnlyEvaluationExecutor);
     }
 
     /**

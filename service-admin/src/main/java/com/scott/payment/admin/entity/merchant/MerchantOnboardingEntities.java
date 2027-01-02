@@ -281,6 +281,15 @@ public final class MerchantOnboardingEntities {
          */
         private String operatorId;
 
+        /** 开户操作来源应用，历史记录可为空。 */
+        private String operatorAppCode;
+
+        /** 提交或审核时的自然人主体，历史记录仅保存账号。 */
+        private Long operatorUserId;
+
+        /** 开户决定以提交编号作为幂等依据，提交及激活动作留空。 */
+        private String commandRequestId;
+
         /**
          * 操作人显示名称；系统操作时为 system。
          */

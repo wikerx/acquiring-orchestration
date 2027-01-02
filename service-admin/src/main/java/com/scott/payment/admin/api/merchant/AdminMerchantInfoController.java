@@ -122,7 +122,7 @@ public class AdminMerchantInfoController {
      * @return 更新后的商户详情
      */
     @PostMapping("/{id}/submit-review")
-    @RequiresPermission("merchant:info:edit")
+    @RequiresPermission("merchant:info:submit-review")
     @OperationLog(moduleName = "商户信息管理", businessType = OperationTypeConstants.UPDATE, operation = "提交商户审核")
     public CommonResult<AdminMerchantInfoDTO> submitReview(@PathVariable("id") Long id) {
         return success(adminMerchantInfoApplicationService.submitReview(id));
@@ -136,7 +136,7 @@ public class AdminMerchantInfoController {
      * @return 更新后的商户详情
      */
     @PostMapping("/{id}/review")
-    @RequiresPermission("merchant:info:edit")
+    @RequiresPermission("merchant:info:review")
     @OperationLog(moduleName = "商户信息管理", businessType = OperationTypeConstants.UPDATE, operation = "审核商户资料")
     public CommonResult<AdminMerchantInfoDTO> review(@PathVariable("id") Long id,
                                                      @Valid @RequestBody MerchantOnboardingDTOs.ReviewRequest request) {

@@ -387,7 +387,7 @@ public class AdminMerchantInfoServiceImpl implements AdminMerchantInfoService {
     @DS(DataSourceName.MASTER)
     @Transactional(rollbackFor = Exception.class)
     public AdminMerchantInfoDTO updateMerchant(Long id, AdminMerchantSaveRequest request) {
-        BaseMerchantInfoDO row = requireMerchantById(id);
+        BaseMerchantInfoDO row = lockMerchantById(id);
         String requestedMerchantId = trimToNull(request.getMerchantId());
         if (requestedMerchantId != null && !row.getMerchantId().equals(requestedMerchantId)) {
             throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(), "商户号创建后不允许修改");
@@ -427,7 +427,7 @@ public class AdminMerchantInfoServiceImpl implements AdminMerchantInfoService {
     @DS(DataSourceName.MASTER)
     @Transactional(rollbackFor = Exception.class)
     public AdminMerchantInfoDTO submitReview(Long id) {
-        BaseMerchantInfoDO row = requireMerchantById(id);
+        BaseMerchantInfoDO row = lockMerchantById(id);
         merchantOnboardingService.submitForReview(row);
         return persistOnboardingState(row, null);
     }
@@ -443,7 +443,7 @@ public class AdminMerchantInfoServiceImpl implements AdminMerchantInfoService {
     @DS(DataSourceName.MASTER)
     @Transactional(rollbackFor = Exception.class)
     public AdminMerchantInfoDTO review(Long id, MerchantOnboardingDTOs.ReviewRequest request) {
-        BaseMerchantInfoDO row = requireMerchantById(id);
+        BaseMerchantInfoDO row = lockMerchantById(id);
         merchantOnboardingService.review(row, request);
         return persistOnboardingState(row, null);
     }
@@ -458,7 +458,7 @@ public class AdminMerchantInfoServiceImpl implements AdminMerchantInfoService {
     @DS(DataSourceName.MASTER)
     @Transactional(rollbackFor = Exception.class)
     public AdminMerchantInfoDTO activate(Long id) {
-        BaseMerchantInfoDO row = requireMerchantById(id);
+        BaseMerchantInfoDO row = lockMerchantById(id);
         Integer previousStatus = row.getMerchantStatus();
         merchantOnboardingService.activate(row);
         return persistOnboardingState(row, previousStatus);
@@ -475,7 +475,9 @@ public class AdminMerchantInfoServiceImpl implements AdminMerchantInfoService {
         LocalDateTime now = LocalDateTime.now();
         row.setGmtModified(now);
         prepareRuntimeProfileInvalidation(row.getMerchantId());
-        merchantInfoMapper.updateById(row);
+        if (merchantInfoMapper.updateById(row) != 1) {
+            throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(), "商户开户状态已变化，请刷新详情");
+        }
         merchantRuntimeProfileCacheService.putRuntimeProfile(toRuntimeProfile(row));
         if (previousStatus != null && !Objects.equals(previousStatus, row.getMerchantStatus())) {
             statusLifecycleService.onStatusChanged(row, row.getMerchantStatus(), now);
@@ -507,7 +509,7 @@ public class AdminMerchantInfoServiceImpl implements AdminMerchantInfoService {
     @DS(DataSourceName.MASTER)
     @Transactional(rollbackFor = Exception.class)
     public AdminMerchantInfoDTO updateStatus(Long id, Integer merchantStatus) {
-        BaseMerchantInfoDO row = requireMerchantById(id);
+        BaseMerchantInfoDO row = lockMerchantById(id);
         validateStatus(merchantStatus);
         validateStatusTransition(row.getMerchantStatus(), merchantStatus);
         validateUnfreezeEligibility(row, merchantStatus);
@@ -555,7 +557,7 @@ public class AdminMerchantInfoServiceImpl implements AdminMerchantInfoService {
     @DS(DataSourceName.MASTER)
     @Transactional(rollbackFor = Exception.class)
     public void deleteMerchant(Long id) {
-        BaseMerchantInfoDO merchant = requireMerchantById(id);
+        BaseMerchantInfoDO merchant = lockMerchantById(id);
         prepareRuntimeProfileInvalidation(merchant.getMerchantId());
         prepareKeyMetadataInvalidation(merchant.getMerchantId());
         cacheInvalidationCoordinator.prepare(PaymentCacheNames.MERCHANT_ROUTE, merchant.getMerchantId());
@@ -1369,10 +1371,31 @@ public class AdminMerchantInfoServiceImpl implements AdminMerchantInfoService {
      * 按数据库主键查询未删除商户，不存在时返回业务错误。
      */
     private BaseMerchantInfoDO requireMerchantById(Long id) {
+        return loadMerchantById(id, false);
+    }
+
+    /**
+     * 写主档前先锁定同一商户，避免并发编辑把过期的审核状态写回。
+     *
+     * @param id 商户主键
+     * @return 主库当前商户记录
+     */
+    private BaseMerchantInfoDO lockMerchantById(Long id) {
+        return loadMerchantById(id, true);
+    }
+
+    /**
+     * 查询未删除的商户，只有写事务需要当前读。
+     *
+     * @param id 商户主键
+     * @param lock 是否加行锁
+     * @return 商户主档
+     */
+    private BaseMerchantInfoDO loadMerchantById(Long id, boolean lock) {
         BaseMerchantInfoDO row = merchantInfoMapper.selectOne(Wrappers.<BaseMerchantInfoDO>lambdaQuery()
                 .eq(BaseMerchantInfoDO::getId, id)
                 .eq(BaseMerchantInfoDO::getDeleted, NOT_DELETED)
-                .last("LIMIT 1"));
+                .last(lock ? "LIMIT 1 FOR UPDATE" : "LIMIT 1"));
         if (row == null) {
             throw new ServiceException(ApiResultEnum.NOT_FOUND.getCode(), "商户不存在");
         }

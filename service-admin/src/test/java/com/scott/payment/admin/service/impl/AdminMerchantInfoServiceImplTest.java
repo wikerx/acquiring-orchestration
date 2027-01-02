@@ -7,6 +7,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.scott.payment.admin.dto.merchant.AdminMerchantFormOptionsDTO;
 import com.scott.payment.admin.dto.merchant.AdminMerchantInfoDTO;
 import com.scott.payment.admin.dto.merchant.AdminMerchantSaveRequest;
+import com.scott.payment.admin.dto.merchant.MerchantOnboardingDTOs;
 import com.scott.payment.admin.entity.base.MccEntities;
 import com.scott.payment.admin.entity.fee.FeeEntities.FeePlanDO;
 import com.scott.payment.admin.entity.fund.FundAccountEntities.MerchantFundAccountDO;
@@ -625,5 +626,24 @@ class AdminMerchantInfoServiceImplTest {
         row.setContactEmail("merchant@example.com");
         row.setDeleted(0);
         return row;
+    }
+
+    /** 两个写入口都要先锁主档，状态写入失败不能发布新缓存。 */
+    @Test
+    void submitAndReviewLockMerchantBeforeStateChange() {
+        BaseMerchantInfoDO row = existingMerchant();
+        when(merchantInfoMapper.selectOne(any())).thenReturn(row);
+        MerchantOnboardingDTOs.ReviewRequest request = new MerchantOnboardingDTOs.ReviewRequest();
+        assertThatThrownBy(() -> service.submitReview(1L)).hasMessageContaining("开户状态已变化");
+        assertThatThrownBy(() -> service.review(1L, request)).hasMessageContaining("开户状态已变化");
+
+        InOrder calls = inOrder(merchantInfoMapper, merchantOnboardingService);
+        calls.verify(merchantInfoMapper).selectOne(argThat(query -> query.getSqlSegment().endsWith("FOR UPDATE")));
+        calls.verify(merchantOnboardingService).submitForReview(row);
+        calls.verify(merchantInfoMapper).updateById(row);
+        calls.verify(merchantInfoMapper).selectOne(argThat(query -> query.getSqlSegment().endsWith("FOR UPDATE")));
+        calls.verify(merchantOnboardingService).review(row, request);
+        calls.verify(merchantInfoMapper).updateById(row);
+        verify(merchantRuntimeProfileCacheService, org.mockito.Mockito.never()).putRuntimeProfile(any());
     }
 }

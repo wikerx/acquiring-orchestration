@@ -82,7 +82,7 @@ public class RiskEvaluationConfig {
     /**
      * 创建风控只读规则专用的固定有界线程池。
      *
-     * <p>队列满时由请求线程执行任务以提供背压，不把任务提交到公共线程池；任务装饰器负责
+     * <p>队列满时立即拒绝，避免请求线程执行慢查询而突破共享等待预算。任务装饰器负责
      * 在工作线程恢复并清理链路上下文。累计限额、频控和 3DS 不得使用该执行器。</p>
      *
      * @param properties 风控并发容量配置
@@ -97,7 +97,7 @@ public class RiskEvaluationConfig {
         executor.setQueueCapacity(properties.getReadOnlyQueueCapacity());
         executor.setThreadNamePrefix("risk-read-only-");
         executor.setTaskDecorator(new RiskTraceContextTaskDecorator());
-        executor.setRejectedExecutionHandler(new ThreadPoolExecutor.CallerRunsPolicy());
+        executor.setRejectedExecutionHandler(new ThreadPoolExecutor.AbortPolicy());
         executor.setWaitForTasksToCompleteOnShutdown(true);
         executor.setAwaitTerminationSeconds(10);
         return executor;

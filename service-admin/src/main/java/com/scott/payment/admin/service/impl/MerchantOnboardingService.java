@@ -428,6 +428,13 @@ public class MerchantOnboardingService {
         dto.setRelatedPersons(loadRelatedPersons(merchant.getMerchantId()));
         dto.setDocuments(loadDocuments(merchant.getMerchantId()));
         dto.setReviewRecords(loadReviewRecords(merchant.getMerchantId()));
+        if (REVIEW_PENDING.equals(merchant.getReviewStatus())) {
+            Submission submission = currentSubmission(merchant, false);
+            if (submission != null) {
+                dto.setReviewSubmissionId(String.valueOf(submission.id()));
+                dto.setCurrentReviewSubmitter(submission.isSubmitter(InternalAuthContextHolder.get()));
+            }
+        }
         List<String> submitIssues = reviewSubmissionIssues(merchant, dto.getRelatedPersons(), dto.getDocuments());
         dto.setReviewSubmittable(canSubmit(merchant) && submitIssues.isEmpty());
         if (ACTIVATION_ACTIVE.equals(merchant.getActivationStatus())) {
@@ -472,11 +479,12 @@ public class MerchantOnboardingService {
         List<String> issues = reviewSubmissionIssues(
                 merchant, loadRelatedPersons(merchant.getMerchantId()), loadDocuments(merchant.getMerchantId()));
         requireNoIssues(issues, "资料未满足提交审核要求：");
+        requireAdminOperator();
         String fromStatus = defaultReviewStatus(merchant.getReviewStatus());
         merchant.setOnboardingStatus(ONBOARDING_PENDING_REVIEW);
         merchant.setReviewStatus(REVIEW_PENDING);
         merchant.setActivationStatus(ACTIVATION_NOT_READY);
-        appendReviewRecord(merchant.getMerchantId(), "SUBMIT", fromStatus, REVIEW_PENDING, null);
+        appendReviewRecord(merchant.getMerchantId(), "SUBMIT", fromStatus, REVIEW_PENDING, null, null);
     }
 
     /**
@@ -491,12 +499,27 @@ public class MerchantOnboardingService {
             throw invalid("只有待审核商户可以执行审核操作");
         }
         String decision = request == null ? null : upper(request.getDecision());
-        if (!REVIEW_DECISIONS.contains(decision)) {
+        if (decision == null || !REVIEW_DECISIONS.contains(decision)) {
             throw invalid("审核决定仅支持 PASS、SUPPLEMENT 或 REJECT");
         }
         String comment = trimToNull(request.getComment());
         if (!"PASS".equals(decision) && comment == null) {
             throw invalid("要求补件或驳回时必须填写审核意见");
+        }
+        InternalAuthAccount reviewer = requireAdminOperator();
+        // 开户审核必须单独授权，通配权限不能替代审核授权。
+        if (reviewer.getPermissions() == null || !reviewer.getPermissions().contains("merchant:info:review")) {
+            throw new ServiceException(ApiResultEnum.FORBIDDEN);
+        }
+        Submission submission = currentSubmission(merchant, true);
+        if (submission == null) {
+            throw invalid("无法核实本轮开户提交人，请联系管理员人工核对");
+        }
+        if (!String.valueOf(submission.id()).equals(request.getReviewSubmissionId())) {
+            throw invalid("开户审核轮次已变化，请刷新商户详情后重新审核");
+        }
+        if (submission.isSubmitter(reviewer)) {
+            throw invalid("提交人不能审核本轮开户资料，请由其他审核人处理");
         }
         String targetReviewStatus;
         if ("PASS".equals(decision)) {
@@ -518,7 +541,8 @@ public class MerchantOnboardingService {
             merchant.setActivationStatus(ACTIVATION_NOT_READY);
         }
         merchant.setReviewStatus(targetReviewStatus);
-        appendReviewRecord(merchant.getMerchantId(), decision, REVIEW_PENDING, targetReviewStatus, comment);
+        appendReviewRecord(merchant.getMerchantId(), decision, REVIEW_PENDING, targetReviewStatus, comment,
+                submission.id());
     }
 
     /**
@@ -535,7 +559,7 @@ public class MerchantOnboardingService {
         merchant.setMerchantStatus(1);
         merchant.setOnboardingStatus(ONBOARDING_ACTIVE);
         merchant.setActivationStatus(ACTIVATION_ACTIVE);
-        appendReviewRecord(merchant.getMerchantId(), "ACTIVATE", REVIEW_PASSED, REVIEW_PASSED, null);
+        appendReviewRecord(merchant.getMerchantId(), "ACTIVATE", REVIEW_PASSED, REVIEW_PASSED, null, null);
     }
 
     /**
@@ -1047,16 +1071,26 @@ public class MerchantOnboardingService {
      * @param fromStatus 动作前审核状态，不允许为空
      * @param toStatus 动作后审核状态，不允许为空
      * @param comment 审核意见或补件说明，可为空
+     * @param submissionId 审核决定对应的开户提交编号，其他动作为空
      */
     private void appendReviewRecord(String merchantId,
                                     String action,
                                     String fromStatus,
                                     String toStatus,
-                                    String comment) {
+                                    String comment,
+                                    Long submissionId) {
         InternalAuthAccount operator = InternalAuthContextHolder.get();
         MerchantReviewRecordDO record = new MerchantReviewRecordDO();
         record.setMerchantId(merchantId);
+        record.setReviewScope("ONBOARDING");
         record.setReviewAction(action);
+        if (submissionId != null) {
+            record.setCommandRequestId("ONBOARDING_DECISION:" + submissionId);
+        }
+        if (operator != null) {
+            record.setOperatorAppCode(operator.getAppCode());
+            record.setOperatorUserId(operator.getUserId());
+        }
         record.setFromStatus(fromStatus);
         record.setToStatus(toStatus);
         record.setReviewComment(comment);
@@ -1064,7 +1098,9 @@ public class MerchantOnboardingService {
                 ? null : String.valueOf(operator.getAccountId()));
         record.setOperatorName(operatorName(operator));
         record.setGmtCreate(LocalDateTime.now());
-        reviewRecordMapper.insert(record);
+        if (reviewRecordMapper.insert(record) != 1) {
+            throw invalid("开户审核记录保存失败，请刷新后重试");
+        }
     }
 
     /**
@@ -1170,5 +1206,81 @@ public class MerchantOnboardingService {
      */
     private ServiceException invalid(String message) {
         return new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(), message);
+    }
+
+    /**
+     * 用提交记录主键标识轮次，账号或用户主体任一相同均禁止自审。
+     *
+     * @param id 开户提交记录主键
+     * @param accountId 提交账号主键
+     * @param userId 提交自然人主体
+     */
+    private record Submission(long id, long accountId, long userId) {
+
+        /** 判断当前操作人是否提交了这一轮资料。 */
+        private boolean isSubmitter(InternalAuthAccount operator) {
+            return operator != null && (Long.valueOf(accountId).equals(operator.getAccountId())
+                    || Long.valueOf(userId).equals(operator.getUserId()));
+        }
+    }
+
+    /** 提交与决定只能使用服务端认证上下文中的管理端账号及主体。 */
+    private InternalAuthAccount requireAdminOperator() {
+        InternalAuthAccount operator = InternalAuthContextHolder.get();
+        if (operator == null || !"ADMIN".equals(operator.getAppCode())
+                || operator.getAccountId() == null || operator.getAccountId() <= 0
+                || operator.getUserId() == null || operator.getUserId() <= 0) {
+            throw invalid("无法确认开户操作人，请重新登录管理端");
+        }
+        return operator;
+    }
+
+    /**
+     * 按不可变记录主键检查最近两次开户动作，拒绝连续提交或已结束的轮次。
+     * 审核事务先锁商户，再锁开户轨迹。详情查询只读，不加锁。
+     *
+     * @param merchant 待审主档
+     * @param lock 是否在审核事务内锁定轨迹
+     * @return 本轮提交证据，缺失或冲突时为空
+     */
+    private Submission currentSubmission(BaseMerchantInfoDO merchant, boolean lock) {
+        if (!ONBOARDING_PENDING_REVIEW.equals(merchant.getOnboardingStatus())) {
+            return null;
+        }
+        List<MerchantReviewRecordDO> actions = reviewRecordMapper.selectList(
+                Wrappers.<MerchantReviewRecordDO>lambdaQuery()
+                        .eq(MerchantReviewRecordDO::getMerchantId, merchant.getMerchantId())
+                        .eq(MerchantReviewRecordDO::getReviewScope, "ONBOARDING")
+                        .orderByDesc(MerchantReviewRecordDO::getId)
+                        .last(lock ? "LIMIT 2 FOR UPDATE" : "LIMIT 2"));
+        if (actions.isEmpty()) {
+            return null;
+        }
+        MerchantReviewRecordDO row = actions.get(0);
+        if (row.getId() == null || row.getId() <= 0 || !"SUBMIT".equals(row.getReviewAction())
+                || !REVIEW_PENDING.equals(row.getToStatus())
+                || !(REVIEW_NOT_SUBMITTED.equals(row.getFromStatus()) || REVIEW_SUPPLEMENT.equals(row.getFromStatus()))
+                || (actions.size() > 1 && (!"SUPPLEMENT".equals(actions.get(1).getReviewAction())
+                || !REVIEW_SUPPLEMENT.equals(row.getFromStatus())
+                || !REVIEW_SUPPLEMENT.equals(actions.get(1).getToStatus())))) {
+            return null;
+        }
+        String account = row.getOperatorId();
+        if (account == null || !account.matches("[1-9][0-9]{0,18}")) {
+            return null;
+        }
+        long accountId;
+        try {
+            accountId = Long.parseLong(account);
+        } catch (NumberFormatException overflow) {
+            return null;
+        }
+        Long userId = row.getOperatorUserId();
+        if (row.getOperatorAppCode() == null && userId == null) {
+            userId = reviewRecordMapper.findHistoricalAdminUserId(accountId);
+        } else if (!"ADMIN".equals(row.getOperatorAppCode())) {
+            return null;
+        }
+        return userId == null || userId <= 0 ? null : new Submission(row.getId(), accountId, userId);
     }
 }

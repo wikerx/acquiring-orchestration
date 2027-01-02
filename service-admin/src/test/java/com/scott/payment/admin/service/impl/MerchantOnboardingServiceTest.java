@@ -20,9 +20,13 @@ import com.scott.payment.admin.mapper.FeePlanVersionMapper;
 import com.scott.payment.admin.mapper.MerchantChannelMidBindingMapper;
 import com.scott.payment.admin.mapper.MerchantRelatedPersonMapper;
 import com.scott.payment.admin.mapper.MerchantReviewRecordMapper;
+import com.scott.payment.component.core.auth.InternalAuthAccount;
+import com.scott.payment.component.core.auth.InternalAuthContextHolder;
+import com.scott.payment.component.core.exception.ServiceException;
 import com.scott.payment.component.db.auth.entity.BaseMerchantInfoDO;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.ibatis.builder.MapperBuilderAssistant;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -31,6 +35,8 @@ import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
+import java.math.BigDecimal;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.List;
 
@@ -220,12 +226,17 @@ class MerchantOnboardingServiceTest {
         MerchantOnboardingDTOs.ReviewRequest request = new MerchantOnboardingDTOs.ReviewRequest();
         request.setDecision("PASS");
 
+        login(9, 19);
+        request.setReviewSubmissionId("42");
+        when(reviewRecordMapper.selectList(any())).thenReturn(List.of(submission()));
+        when(reviewRecordMapper.insert(any(MerchantReviewRecordDO.class))).thenReturn(1);
         service.review(merchant, request);
 
         assertThat(merchant.getOnboardingStatus()).isEqualTo(MerchantOnboardingService.ONBOARDING_APPROVED);
         assertThat(merchant.getReviewStatus()).isEqualTo(MerchantOnboardingService.REVIEW_PASSED);
         assertThat(merchant.getActivationStatus()).isEqualTo(MerchantOnboardingService.ACTIVATION_NOT_READY);
-        verify(reviewRecordMapper).insert(any(MerchantReviewRecordDO.class));
+        verify(reviewRecordMapper).insert(org.mockito.ArgumentMatchers.argThat((MerchantReviewRecordDO row) ->
+                "ONBOARDING_DECISION:42".equals(row.getCommandRequestId()) && "9".equals(row.getOperatorId())));
         verify(primaryAccountProvisioningService, never()).activateFullAccess(any());
         verify(fundAccountProvisioningService, never()).provision(any());
         log.info("商户审核通过状态完成，结果: 审核通过但激活仍被内部配置门禁阻止");
@@ -272,6 +283,7 @@ class MerchantOnboardingServiceTest {
         when(settlementInternalClient.getProfileReadiness(merchant.getMerchantId())).thenReturn(readiness);
         when(technicalAccessReadinessService.evaluate(any(), any())).thenReturn(List.of());
 
+        when(reviewRecordMapper.insert(any(MerchantReviewRecordDO.class))).thenReturn(1);
         service.activate(merchant);
 
         InOrder order = inOrder(primaryAccountProvisioningService, fundAccountProvisioningService, reviewRecordMapper);
@@ -477,5 +489,172 @@ class MerchantOnboardingServiceTest {
         version.setSettlementFrequency("DAILY");
         version.setFrequencyDay(null);
         return version;
+    }
+
+    /** 清理当前用例的认证上下文。 */
+    @AfterEach
+    void clearOperator() {
+        InternalAuthContextHolder.clear();
+    }
+
+    /** 构造持有审核权的管理端操作者。 */
+    private void login(long accountId, long userId) {
+        InternalAuthAccount operator = new InternalAuthAccount();
+        operator.setAppCode("ADMIN");
+        operator.setAccountId(accountId);
+        operator.setUserId(userId);
+        operator.setPermissions(List.of("merchant:info:review"));
+        InternalAuthContextHolder.set(operator);
+    }
+
+    /** 第一次提交的不可变开户轨迹。 */
+    private MerchantReviewRecordDO submission() {
+        MerchantReviewRecordDO record = new MerchantReviewRecordDO();
+        record.setId(42L);
+        record.setReviewScope("ONBOARDING");
+        record.setReviewAction("SUBMIT");
+        record.setFromStatus("NOT_SUBMITTED");
+        record.setToStatus("PENDING");
+        record.setOperatorAppCode("ADMIN");
+        record.setOperatorId("8");
+        record.setOperatorUserId(18L);
+        return record;
+    }
+
+    /** 构造从详情取得指定提交编号的审核请求。 */
+    private MerchantOnboardingDTOs.ReviewRequest decision(String id, String action) {
+        MerchantOnboardingDTOs.ReviewRequest request = new MerchantOnboardingDTOs.ReviewRequest();
+        request.setReviewSubmissionId(id);
+        request.setDecision(action);
+        request.setComment("资料核对");
+        return request;
+    }
+
+    /** 同账号、同自然人以及未独立授权的账号均不能改变状态或准备资金账户。 */
+    @Test
+    void blocksMakerAndUnassignedReviewerBeforeProvisioning() {
+        BaseMerchantInfoDO merchant = pendingMerchant();
+        merchant.setSettlementCurrency("USD");
+        when(reviewRecordMapper.selectList(any())).thenReturn(List.of(submission()));
+        for (String action : List.of("PASS", "REJECT", "SUPPLEMENT")) {
+            login(8, 18);
+            assertThatThrownBy(() -> service.review(merchant, decision("42", action))).hasMessageContaining("提交人不能");
+            login(9, 18);
+            assertThatThrownBy(() -> service.review(merchant, decision("42", action))).hasMessageContaining("提交人不能");
+        }
+        login(9, 19);
+        InternalAuthContextHolder.get().setPermissions(List.of("merchant:info:edit", "*:*:*"));
+        assertThatThrownBy(() -> service.review(merchant, decision("42", "PASS"))).isInstanceOf(ServiceException.class);
+        InternalAuthContextHolder.clear();
+        assertThatThrownBy(() -> service.review(merchant, decision("42", "PASS"))).hasMessageContaining("操作人");
+        assertThat(merchant.getReviewStatus()).isEqualTo("PENDING");
+        verify(reviewRecordMapper, never()).insert(any(MerchantReviewRecordDO.class));
+        verify(fundAccountProvisioningService, never()).provision(any());
+    }
+
+    /** 旧页面不能决定新轮次，无法核实的历史账号仅进入核对流程。 */
+    @Test
+    void verifiesHistoricalMakerAndRefusesStaleDecisions() {
+        login(9, 19);
+        BaseMerchantInfoDO merchant = pendingMerchant();
+        MerchantReviewRecordDO historic = submission();
+        historic.setOperatorAppCode(null);
+        historic.setOperatorUserId(null);
+        when(reviewRecordMapper.selectList(any())).thenReturn(List.of(historic));
+        when(reviewRecordMapper.findHistoricalAdminUserId(8L)).thenReturn(null, 19L, 18L);
+        assertThatThrownBy(() -> service.review(merchant, decision("42", "PASS"))).hasMessageContaining("人工核对");
+        assertThatThrownBy(() -> service.review(merchant, decision("42", "PASS"))).hasMessageContaining("提交人不能");
+        assertThatThrownBy(() -> service.review(merchant, decision(null, "PASS"))).hasMessageContaining("刷新");
+        assertThatThrownBy(() -> service.review(merchant, decision("41", "PASS"))).hasMessageContaining("刷新");
+        when(reviewRecordMapper.insert(any(MerchantReviewRecordDO.class))).thenReturn(1);
+        service.review(merchant, decision("42", "SUPPLEMENT"));
+        assertThat(merchant.getReviewStatus()).isEqualTo("SUPPLEMENT");
+        assertThat(historic.getOperatorUserId()).isNull();
+        assertThatThrownBy(() -> service.review(merchant, decision("42", "PASS"))).hasMessageContaining("待审核");
+        verify(reviewRecordMapper).insert(any(MerchantReviewRecordDO.class));
+    }
+
+    /** 重复提交、轨迹缺失和非管理端身份都不能被解释为有效提交。 */
+    @Test
+    void refusesAmbiguousHistory() {
+        login(9, 19);
+        BaseMerchantInfoDO merchant = pendingMerchant();
+        MerchantReviewRecordDO malformed = submission();
+        malformed.setOperatorId("9999999999999999999");
+        MerchantReviewRecordDO foreign = submission();
+        foreign.setOperatorAppCode("MERCHANT");
+        for (List<MerchantReviewRecordDO> rows : List.of(List.<MerchantReviewRecordDO>of(),
+                List.of(malformed), List.of(foreign), List.of(submission(), submission()))) {
+            when(reviewRecordMapper.selectList(any())).thenReturn(rows);
+            assertThatThrownBy(() -> service.review(merchant, decision("42", "PASS"))).hasMessageContaining("人工核对");
+        }
+        verify(reviewRecordMapper, never()).insert(any(MerchantReviewRecordDO.class));
+    }
+
+    /** 补件重提保存新提交人，上一轮提交人可在单独获权后审核新轮次。 */
+    @Test
+    void resubmissionBindsDecisionToNewMaker() {
+        login(9, 19);
+        BaseMerchantInfoDO merchant = pendingMerchant();
+        merchant.setReviewStatus("SUPPLEMENT");
+        merchant.setOnboardingStatus("SUPPLEMENT_REQUIRED");
+        merchant.setMerchantType("SOLE_TRADER");
+        merchant.setIncorporationDate(LocalDate.of(2020, 1, 1));
+        merchant.setExpectedMonthlyVolume(BigDecimal.TEN);
+        merchant.setAverageTicket(BigDecimal.ONE);
+        merchant.setRecurringPaymentFlag(0);
+        merchant.setPresaleFlag(0);
+        merchant.setDigitalGoodsFlag(0);
+        merchant.setRestrictedBusinessFlag(0);
+        merchant.setWebsiteLiveFlag(0);
+        merchant.setOtherSalesUrl("https://example.test");
+        merchant.setOperatingCountry("QA");
+        merchant.setMerchantDescription("QA");
+        merchant.setRegistrationNumber("QA");
+        merchant.setLegalEntityType("QA");
+        merchant.setIncorporationCountry("QA");
+        merchant.setRegisteredCity("QA");
+        merchant.setRegisteredAddress("QA");
+        merchant.setContactName("QA");
+        merchant.setContactEmail("QA");
+        merchant.setContactPhone("QA");
+        merchant.setBusinessModel("QA");
+        merchant.setSalesChannels("QA");
+        merchant.setProductsServices("QA");
+        merchant.setTargetMarkets("QA");
+        merchant.setCustomerType("QA");
+        merchant.setTransactionCurrencies("QA");
+        merchant.setExpectedVolumeCurrency("QA");
+        MerchantRelatedPersonDO person = new MerchantRelatedPersonDO();
+        person.setPersonRoles("LEGAL_REPRESENTATIVE");
+        person.setIdNumberMasked("***");
+        BizDocumentDO license = new BizDocumentDO();
+        license.setDocumentType("BUSINESS_LICENSE");
+        BizDocumentDO identity = new BizDocumentDO();
+        identity.setDocumentType("LEGAL_REPRESENTATIVE_ID");
+        when(relatedPersonMapper.selectList(any())).thenReturn(List.of(person));
+        when(documentMapper.selectList(any())).thenReturn(List.of(license, identity));
+        when(reviewRecordMapper.insert(any(MerchantReviewRecordDO.class))).thenReturn(1);
+        service.submitForReview(merchant);
+        ArgumentCaptor<MerchantReviewRecordDO> captor = ArgumentCaptor.forClass(MerchantReviewRecordDO.class);
+        verify(reviewRecordMapper).insert(captor.capture());
+        MerchantReviewRecordDO current = captor.getValue();
+        assertThat(current.getOperatorId()).isEqualTo("9");
+        assertThat(current.getOperatorUserId()).isEqualTo(19L);
+        assertThat(current.getOperatorAppCode()).isEqualTo("ADMIN");
+        current.setId(44L);
+        MerchantReviewRecordDO previous = submission();
+        previous.setReviewAction("SUPPLEMENT");
+        previous.setToStatus("SUPPLEMENT");
+        when(reviewRecordMapper.selectList(any())).thenReturn(List.of(current, previous));
+        AdminMerchantInfoDTO dto = new AdminMerchantInfoDTO();
+        service.enrich(merchant, dto);
+        assertThat(dto.getReviewSubmissionId()).isEqualTo("44");
+        assertThat(dto.getCurrentReviewSubmitter()).isTrue();
+        assertThatThrownBy(() -> service.review(merchant, decision("44", "PASS"))).hasMessageContaining("提交人不能");
+        login(8, 18);
+        assertThatThrownBy(() -> service.review(merchant, decision("42", "PASS"))).hasMessageContaining("刷新");
+        service.review(merchant, decision("44", "REJECT"));
+        assertThat(merchant.getReviewStatus()).isEqualTo("REJECTED");
     }
 }

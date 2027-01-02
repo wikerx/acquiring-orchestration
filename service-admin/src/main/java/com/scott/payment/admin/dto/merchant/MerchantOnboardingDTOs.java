@@ -122,6 +122,10 @@ public final class MerchantOnboardingDTOs {
     @Data
     public static class ReviewRequest {
 
+        /** 打开审核窗口时的开户提交记录编号，按字符串传递以保留长整型精度。 */
+        @NotBlank(message = "请刷新商户详情后审核当前提交")
+        private String reviewSubmissionId;
+
         /**
          * 审核决定编码；不允许为空。
          */
