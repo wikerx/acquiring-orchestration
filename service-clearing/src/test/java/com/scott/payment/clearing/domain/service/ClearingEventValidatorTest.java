@@ -77,4 +77,12 @@ class ClearingEventValidatorTest {
         message.setDeliverAt(LocalDateTime.of(2026, 8, 26, 8, 21).toInstant(ZoneOffset.UTC));
         return message;
     }
+
+    @Test
+    void callbackRequiresTheSameShardAndOperationIdentity() {
+        PaymentTransactionEventMessage callback = message(MqTag.TRANSACTION_CALLBACK_PROCESSED);
+        validator.validate(callback);
+        callback.setOperationId(null);
+        assertThatThrownBy(() -> validator.validate(callback)).hasMessageContaining("operationId");
+    }
 }

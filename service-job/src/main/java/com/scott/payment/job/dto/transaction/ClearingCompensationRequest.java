@@ -25,4 +25,10 @@ public class ClearingCompensationRequest {
     private Integer limit;
 
     private Integer maxPages;
+
+    /** 人工续扫必须显式指定原季度窗口及完整复合游标。 */
+    private LocalDateTime cursorTransactionDateTime;
+
+    /** 同一交易时间内的最后已确认动作主键，须与时间一起传入。 */
+    private Long cursorId;
 }

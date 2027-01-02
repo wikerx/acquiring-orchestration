@@ -320,8 +320,72 @@ class SettlementBatchCommandApplicationServiceTest {
     }
 
     /**
-     * 已入账批次通过独立 REVERSAL 批次冲正资金，但交易投影必须保留原结算事实。
+     * 净额为零时仍要冲回保证金动作和交易投影，不能虚构余额变动。
      */
+    @Test
+    void zeroNetReversesProjectionWithoutBalanceMutation() {
+        LocalDateTime now = LocalDateTime.of(2026, 8, 26, 16, 0);
+        SettlementBatchDO original = originalBatch("POSTED");
+        SettlementBatchDO reversal = reversalBatch();
+        SettlementProjectionTaskDO originalTask = originalProjectionTask(original);
+        SettlementResultItemDO originalNet = originalNet(original);
+        MerchantFundAccountDO account = account(original);
+        MerchantReserveActionDO originalAction = new MerchantReserveActionDO();
+        originalAction.setId(801L);
+        originalAction.setReserveActionNo("RA-ADJUSTMENT-1");
+        originalAction.setReserveItemId(31L);
+        originalAction.setReserveNo("RS-1");
+        originalAction.setCandidateId(101L);
+        originalAction.setActionType("ADJUSTMENT");
+        originalAction.setDirection("DEBIT");
+        originalAction.setCurrency("USD");
+        originalAction.setAmount(new BigDecimal("10.00"));
+        MerchantReserveItemDO reserveItem = new MerchantReserveItemDO();
+        reserveItem.setId(31L);
+        reserveItem.setReserveNo("RS-1");
+        reserveItem.setCurrency("USD");
+        reserveItem.setVersion(2L);
+
+        originalNet.setTargetAmount(BigDecimal.ZERO);
+        when(fundMapper.selectLedgerIdByBatchForUpdate(any())).thenReturn(null);
+
+        when(batchMapper.selectByBatchNoForUpdate(original.getSettlementBatchNo())).thenReturn(original);
+        when(batchMapper.selectReversalByOriginalForUpdate(original.getSettlementBatchNo())).thenReturn(null);
+        when(projectionMapper.selectTasksByBatch(original.getSettlementBatchNo()))
+                .thenReturn(List.of(originalTask));
+        when(relationMapper.countProjectableCandidates(original.getSettlementBatchNo())).thenReturn(1);
+        when(creationService.create(any())).thenReturn(new SettlementBatchCreateResult(
+                reversal.getId(), reversal.getSettlementBatchNo(), "2026-08-26 00000002", false));
+        when(batchMapper.selectByBatchNoForUpdate(reversal.getSettlementBatchNo())).thenReturn(reversal);
+        when(batchMapper.markReversing(original.getSettlementBatchNo(), 0L, now)).thenReturn(1);
+        when(batchMapper.prepareReversalPosting(reversal.getSettlementBatchNo(), 1, 0L, now)).thenReturn(1);
+        when(resultMapper.selectNetPostingForUpdate(original.getSettlementBatchNo())).thenReturn(originalNet);
+        when(resultMapper.insertItemsIdempotent(anyList())).thenReturn(1);
+        when(resultMapper.countLedgerPostingByBatch(reversal.getSettlementBatchNo())).thenReturn(1);
+        when(fundMapper.selectAccountForUpdate(original.getSettlementAccountId())).thenReturn(account);
+        when(reserveMapper.selectActionsByBatchForUpdate(original.getSettlementBatchNo()))
+                .thenReturn(List.of(originalAction));
+        when(reserveMapper.selectItemByIdForUpdate(31L)).thenReturn(reserveItem);
+        when(reserveMapper.insertActionIdempotent(any())).thenReturn(1);
+        when(reserveMapper.reverseDebitAdjustment(31L, new BigDecimal("10.00"), 2L, now)).thenReturn(1);
+        when(projectionMapper.insertTasksIdempotent(anyList())).thenReturn(1);
+        when(batchMapper.markReversalPosted(reversal.getSettlementBatchNo(), 1L, now)).thenReturn(1);
+        when(batchMapper.markReversed(original.getSettlementBatchNo(), 1L, now)).thenReturn(1);
+
+        assertThat(service.reversePostedBatch(
+                original.getSettlementBatchNo(), "SRO20260831-00000001", 0L, manualAudit(now), now))
+                .isEqualTo(reversal.getSettlementBatchNo());
+
+        verify(fundMapper, never()).insertLedger(any());
+        verify(fundMapper, never()).updateAccountBalance(any(), any(), any(), any(Long.class), any());
+        verify(reserveMapper).reverseDebitAdjustment(31L, new BigDecimal("10.00"), 2L, now);
+        verify(reserveMapper).insertActionIdempotent(org.mockito.ArgumentMatchers.argThat(action ->
+                "REVERSAL_ADJUSTMENT".equals(action.getActionType()) && action.getReversalOfActionId().equals(801L)));
+        verify(projectionMapper).insertTasksIdempotent(anyList());
+        verify(batchMapper).markReversed(original.getSettlementBatchNo(), 1L, now);
+    }
+
+    /** 非零批次须产生关联原流水的反向余额变动，并保留原交易投影事实。 */
     @Test
     void shouldReversePostedBatchWithOppositeLedgerAndProjection() {
         LocalDateTime now = LocalDateTime.of(2026, 8, 26, 16, 0);
@@ -330,7 +394,7 @@ class SettlementBatchCommandApplicationServiceTest {
         SettlementProjectionTaskDO originalTask = originalProjectionTask(original);
         SettlementResultItemDO originalNet = originalNet(original);
         MerchantFundAccountDO account = account(original);
-        MerchantFundLedgerDO originalLedger = originalLedger(original);
+        MerchantFundLedgerDO originalLedger = originalLedger(original, originalNet);
 
         when(batchMapper.selectByBatchNoForUpdate(original.getSettlementBatchNo())).thenReturn(original);
         when(batchMapper.selectReversalByOriginalForUpdate(original.getSettlementBatchNo())).thenReturn(null);
@@ -453,7 +517,7 @@ class SettlementBatchCommandApplicationServiceTest {
         originalNet.setDirection(originalDirection);
         originalNet.setTargetAmount(new BigDecimal("10.00"));
         MerchantFundAccountDO account = account(original);
-        MerchantFundLedgerDO originalLedger = originalLedger(original);
+        MerchantFundLedgerDO originalLedger = originalLedger(original, originalNet);
         originalLedger.setBusinessType("RESERVE_SETTLEMENT");
         MerchantReserveActionDO originalAction = new MerchantReserveActionDO();
         originalAction.setId(801L);
@@ -644,6 +708,8 @@ class SettlementBatchCommandApplicationServiceTest {
     private SettlementResultItemDO originalNet(SettlementBatchDO original) {
         SettlementResultItemDO row = new SettlementResultItemDO();
         row.setId(501L);
+        row.setMerchantId(original.getMerchantId());
+        row.setSettlementAccountId(original.getSettlementAccountId());
         row.setSettlementBatchNo(original.getSettlementBatchNo());
         row.setDirection("CREDIT");
         row.setTargetAmount(new BigDecimal("80.00"));
@@ -665,9 +731,15 @@ class SettlementBatchCommandApplicationServiceTest {
         return row;
     }
 
-    private MerchantFundLedgerDO originalLedger(SettlementBatchDO original) {
+    private MerchantFundLedgerDO originalLedger(SettlementBatchDO original, SettlementResultItemDO net) {
         MerchantFundLedgerDO row = new MerchantFundLedgerDO();
         row.setId(701L);
+        row.setMerchantId(original.getMerchantId());
+        row.setAccountId(original.getSettlementAccountId());
+        row.setCurrency(original.getTargetCurrency());
+        row.setAmount(net.getTargetAmount());
+        row.setDirection(net.getDirection());
+        row.setIdempotencyKey(net.getLedgerIdempotencyKey());
         row.setBusinessType("TRANSACTION_SETTLEMENT");
         row.setSettlementBatchNo(original.getSettlementBatchNo());
         return row;

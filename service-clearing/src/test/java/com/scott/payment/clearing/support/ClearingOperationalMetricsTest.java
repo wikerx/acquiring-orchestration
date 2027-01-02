@@ -22,7 +22,7 @@ class ClearingOperationalMetricsTest {
         metrics.recordProcessing(ClearingProcessingResult.COMPLETED);
         metrics.recordTechnicalFailure();
         metrics.recordMessageRejected("TERMINAL", "DESERIALIZATION");
-        metrics.recordCompensation("SHADOW_WRITE", 12, 4, 8);
+        metrics.recordCompensation("SHADOW_WRITE", 12, 4, 8, 0);
         metrics.recordCompensationFailure("SHADOW_WRITE");
         metrics.recordCommand("RETRY", "SCHEDULED");
 

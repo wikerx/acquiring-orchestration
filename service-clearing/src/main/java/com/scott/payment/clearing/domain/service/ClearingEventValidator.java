@@ -17,6 +17,8 @@ public class ClearingEventValidator {
 
     private static final Set<String> INPUT_EVENTS = Set.of(
             MqTag.TRANSACTION_STATUS_CHANGED,
+            // 回调先完成时仅产生这一类事件，原动作分片和终态仍由持久层复核。
+            MqTag.TRANSACTION_CALLBACK_PROCESSED,
             MqTag.TRANSACTION_CLEARING_RETRY_DUE);
 
     /**

@@ -60,7 +60,8 @@ class TransactionTerminalClearingConsumerTest {
                 .getAnnotation(RocketMQMessageListener.class);
 
         assertThat(listener.topic()).isEqualTo(MqTopic.PAYMENT_TRANSACTION_FIFO);
-        assertThat(listener.selectorExpression()).isEqualTo(MqTag.TRANSACTION_STATUS_CHANGED);
+        assertThat(listener.selectorExpression()).isEqualTo(
+                MqTag.TRANSACTION_STATUS_CHANGED + " || " + MqTag.TRANSACTION_CALLBACK_PROCESSED);
         assertThat(listener.consumeMode()).isEqualTo(ConsumeMode.ORDERLY);
     }
 
@@ -97,5 +98,27 @@ class TransactionTerminalClearingConsumerTest {
         message.setEventType(MqTag.TRANSACTION_STATUS_CHANGED);
         message.setTransactionDateTime(TRANSACTION_TIME);
         return message;
+    }
+
+    @Test
+    void lateCallbackUsesOriginalQuarterAndOperationIdentity() {
+        ClearingProcessingApplicationService application = mock(ClearingProcessingApplicationService.class);
+        GlobalIdGenerator ids = mock(GlobalIdGenerator.class);
+        when(ids.nextId()).thenReturn("1002");
+        TransactionTerminalClearingConsumer consumer = new TransactionTerminalClearingConsumer(
+                application, ids, new ClearingProperties(), mock(ClearingOperationalMetrics.class),
+                Clock.fixed(Instant.parse("2027-01-02T03:00:00Z"), ZoneOffset.UTC));
+        PaymentTransactionEventMessage callback = message();
+        callback.setEventType(MqTag.TRANSACTION_CALLBACK_PROCESSED);
+        callback.setMessageId("CALLBACK-1");
+        callback.setOperationId("OP-1");
+        callback.setTransactionStatus("FAILED");
+
+        consumer.onMessage(JsonUtils.toJsonString(callback));
+
+        verify(application).process(org.mockito.ArgumentMatchers.argThat(event ->
+                MqTag.TRANSACTION_CALLBACK_PROCESSED.equals(event.getEventType())
+                        && "CALLBACK-1".equals(event.getMessageId()) && "OP-1".equals(event.getOperationId())
+                        && TRANSACTION_TIME.equals(event.getTransactionDateTime())), any(), any());
     }
 }

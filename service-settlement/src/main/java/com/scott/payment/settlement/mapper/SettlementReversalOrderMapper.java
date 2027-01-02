@@ -28,7 +28,7 @@ public interface SettlementReversalOrderMapper {
             VALUES
             (#{row.reversalOrderNo}, #{row.createRequestKey}, #{row.originalBatchNo}, #{row.merchantId},
              #{row.settlementAccountId}, #{row.targetCurrency}, #{row.targetCurrencyExponent},
-             #{row.originalBatchVersion}, #{row.originalNetResultItemId}, #{row.originalFundLedgerId},
+             #{row.originalBatchVersion}, #{row.originalNetResultItemId}, #{row.originalFundLedgerId,jdbcType=BIGINT},
              #{row.netDirection}, #{row.netAmount}, #{row.sourceFingerprint}, #{row.reversalStatus},
              #{row.submittedByAccountId}, #{row.submittedByAccountName}, #{row.submittedRoleSnapshot},
              #{row.submitClientIp}, #{row.submitUserAgent}, #{row.submitReason}, #{row.submittedTime},

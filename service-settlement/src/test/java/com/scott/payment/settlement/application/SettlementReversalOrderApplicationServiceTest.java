@@ -95,6 +95,72 @@ class SettlementReversalOrderApplicationServiceTest {
                 .hasMessageContaining("projectable candidate identity");
     }
 
+    @Test
+    void zeroNetApprovalAndReplayRequireNoLedger() {
+        Fixture fixture = new Fixture();
+        fixture.stubOriginalBatch();
+        fixture.net.setTargetAmount(BigDecimal.ZERO);
+        when(fixture.fundMapper.selectLedgerByIdempotencyForUpdate(any())).thenReturn(null);
+        when(fixture.orderMapper.approve(any(), any(Long.class))).thenReturn(1);
+        when(fixture.commandService.reversePostedBatch(any(), any(), any(Long.class), any(), any()))
+                .thenReturn("SB20260831-00000002");
+
+        var submitted = fixture.service.submit(createCommand());
+        assertThat(fixture.pending.getOriginalFundLedgerId()).isNull();
+        assertThat(fixture.pending.getOriginalNetResultItemId()).isEqualTo(501L);
+        when(fixture.orderMapper.selectByCreateRequestKeyForUpdate("REV-ZERO")).thenReturn(fixture.pending);
+        assertThat(fixture.service.submit(createCommand())).isEqualTo(submitted);
+        fixture.capturePendingOrderForDecision();
+        var decision = new SettlementReversalDecisionCommand("REV-APPROVE", 0L, "APPROVE",
+                "checked", operator(99L, NOW.plusMinutes(5)));
+        var approved = fixture.service.decide(submitted.reversalOrderNo(), decision);
+        assertThat(approved.reversalStatus()).isEqualTo("APPROVED");
+        when(fixture.orderMapper.selectByDecisionRequestKeyForUpdate("REV-APPROVE")).thenReturn(fixture.pending);
+        assertThat(fixture.service.decide(submitted.reversalOrderNo(), decision)).isEqualTo(approved);
+        verify(fixture.commandService).reversePostedBatch(any(), any(), any(Long.class), any(), any());
+    }
+
+    @Test
+    void zeroNetRejectsLedgerAtSubmissionAndApproval() {
+        Fixture fixture = new Fixture();
+        fixture.stubOriginalBatch();
+        fixture.net.setTargetAmount(BigDecimal.ZERO);
+        assertThatThrownBy(() -> fixture.service.submit(createCommand()))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("ledger");
+        when(fixture.fundMapper.selectLedgerByIdempotencyForUpdate(any())).thenReturn(null);
+        when(fixture.fundMapper.selectLedgerIdByBatchForUpdate(any())).thenReturn(601L, null, null);
+        assertThatThrownBy(() -> fixture.service.submit(createCommand()))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("ledger");
+        when(fixture.fundMapper.selectLedgerByIdempotencyForUpdate(any())).thenReturn(null, fixture.ledger);
+        var submitted = fixture.service.submit(createCommand());
+        fixture.capturePendingOrderForDecision();
+        assertThatThrownBy(() -> fixture.service.decide(submitted.reversalOrderNo(),
+                new SettlementReversalDecisionCommand("REV-APPROVE", 0L, "APPROVE",
+                        "checked", operator(99L, NOW.plusMinutes(5)))))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("ledger");
+    }
+
+    @Test
+    void positiveNetRequiresMatchingOriginalLedger() {
+        Fixture fixture = new Fixture();
+        fixture.stubOriginalBatch();
+        fixture.ledger.setAmount(new BigDecimal("79.99"));
+        assertThatThrownBy(() -> fixture.service.submit(createCommand()))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("ledger");
+        fixture.ledger.setAmount(fixture.net.getTargetAmount());
+        fixture.ledger.setAccountId(22L);
+        assertThatThrownBy(() -> fixture.service.submit(createCommand()))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("ledger");
+        when(fixture.fundMapper.selectLedgerByIdempotencyForUpdate(any())).thenReturn(null);
+        assertThatThrownBy(() -> fixture.service.submit(createCommand()))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("ledger");
+    }
+
+    private SettlementReversalCreateCommand createCommand() {
+        return new SettlementReversalCreateCommand("REV-ZERO", "SB20260830-00000001", 7L,
+                "posting correction", operator(88L, NOW));
+    }
+
     private static SettlementOperatorSnapshot operator(long accountId, LocalDateTime time) {
         return new SettlementOperatorSnapshot(accountId, "Admin " + accountId,
                 "SUPER_ADMIN", "127.0.0.1", "JUnit", time);
@@ -120,7 +186,11 @@ class SettlementReversalOrderApplicationServiceTest {
                         Clock.fixed(Instant.parse("2026-08-31T02:00:00Z"), ZoneOffset.UTC));
         private com.scott.payment.settlement.entity.SettlementReversalOrderDO pending;
 
+        private final SettlementResultItemDO net = new SettlementResultItemDO();
+        private final MerchantFundLedgerDO ledger = new MerchantFundLedgerDO();
+
         void stubOriginalBatch() {
+            when(fundMapper.selectLedgerIdByBatchForUpdate(any())).thenReturn(null);
             var sequence = new com.scott.payment.settlement.entity.SettlementReversalDailySequenceDO();
             sequence.setBusinessDate(LocalDate.of(2026, 8, 31));
             sequence.setCurrentSequence(0);
@@ -140,14 +210,22 @@ class SettlementReversalOrderApplicationServiceTest {
             batch.setVersion(7L);
             when(batchMapper.selectByBatchNoForUpdate(batch.getSettlementBatchNo())).thenReturn(batch);
 
-            SettlementResultItemDO net = new SettlementResultItemDO();
+            net.setMerchantId(batch.getMerchantId());
+            net.setSettlementAccountId(batch.getSettlementAccountId());
+            net.setSettlementBatchNo(batch.getSettlementBatchNo());
+            net.setTargetCurrencyExponent(batch.getTargetCurrencyExponent());
             net.setId(501L);
             net.setDirection("CREDIT");
             net.setTargetCurrency("USD");
             net.setTargetAmount(new BigDecimal("80.00"));
             net.setLedgerIdempotencyKey("SETTLEMENT:" + batch.getSettlementBatchNo());
             when(resultMapper.selectNetPostingForUpdate(batch.getSettlementBatchNo())).thenReturn(net);
-            MerchantFundLedgerDO ledger = new MerchantFundLedgerDO();
+            ledger.setAccountId(batch.getSettlementAccountId());
+            ledger.setMerchantId(batch.getMerchantId());
+            ledger.setSettlementBatchNo(batch.getSettlementBatchNo());
+            ledger.setCurrency(net.getTargetCurrency());
+            ledger.setAmount(net.getTargetAmount());
+            ledger.setDirection(net.getDirection());
             ledger.setId(601L);
             ledger.setIdempotencyKey(net.getLedgerIdempotencyKey());
             when(fundMapper.selectLedgerByIdempotencyForUpdate(net.getLedgerIdempotencyKey()))

@@ -363,4 +363,20 @@ class DefaultClearingPersistenceServiceTest {
         state.setTransactionTimeZone("Asia/Shanghai");
         return state;
     }
+
+    @Test
+    void callbackCannotOverridePendingOrReclaimCompletedOperation() {
+        PaymentTransactionEventMessage callback = message();
+        callback.setEventType(MqTag.TRANSACTION_CALLBACK_PROCESSED);
+        callback.setMessageId("CALLBACK-2");
+        when(operationMapper.selectByTransaction("TX-1", TRANSACTION_TIME))
+                .thenReturn(operation("PROCESSING"), operation("SUCCESS"));
+        when(financeStateMapper.selectByTransaction("TX-1", TRANSACTION_TIME))
+                .thenReturn(financeState("CLEARED", 7, 2));
+
+        assertThatThrownBy(() -> service.claim(callback, "worker-1", NOW))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("terminal");
+        assertThat(service.claim(callback, "worker-2", NOW).outcome())
+                .isEqualTo(ClearingClaimResult.Outcome.ALREADY_COMPLETED);
+    }
 }

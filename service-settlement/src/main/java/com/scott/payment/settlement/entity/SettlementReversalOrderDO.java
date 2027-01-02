@@ -60,7 +60,7 @@ public class SettlementReversalOrderDO {
      */
     private Long originalNetResultItemId;
     /**
-     * 提交时冻结的原资金流水主键。
+     * 提交时冻结的原资金流水主键，仅零净额且无余额流水时为空。
      */
     private Long originalFundLedgerId;
     /**

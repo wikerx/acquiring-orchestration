@@ -4,10 +4,11 @@ import com.scott.payment.clearing.config.ClearingProperties;
 import com.scott.payment.clearing.entity.ClearingCompensationCandidateDO;
 import com.scott.payment.clearing.entity.ClearingTransactionEventOutboxDO;
 import com.scott.payment.clearing.entity.ClearingTransactionFinanceStateDO;
+import com.scott.payment.clearing.exception.ClearingRecoveryConflictException;
 import com.scott.payment.clearing.mapper.ClearingTransactionEventOutboxMapper;
 import com.scott.payment.clearing.mapper.ClearingTransactionFinanceStateMapper;
-import com.scott.payment.clearing.service.ClearingProjectionService;
 import com.scott.payment.clearing.service.ClearingAnomalyService;
+import com.scott.payment.clearing.service.ClearingProjectionService;
 import com.scott.payment.clearing.support.ClearingTimeSupport;
 import com.scott.payment.component.core.id.GlobalIdGenerator;
 import com.scott.payment.component.core.json.JsonUtils;
@@ -166,7 +167,7 @@ class DefaultClearingRecoveryServiceTest {
         assertThat(service.recover(candidate, NOW)).isEqualTo("RETRY_SCHEDULED");
         persisted.get().setMerchantId("M-OTHER");
 
-        assertThatExceptionOfType(IllegalStateException.class)
+        assertThatExceptionOfType(ClearingRecoveryConflictException.class)
                 .isThrownBy(() -> service.recover(candidate, NOW))
                 .withMessageContaining("identity");
         verify(outboxMapper, times(1)).insertLogical(any());
@@ -278,5 +279,20 @@ class DefaultClearingRecoveryServiceTest {
         row.setTransactionDateTime(TX_TIME);
         row.setVersion(version);
         return row;
+    }
+
+    @Test
+    void invalidVersionCannotBeMistakenForAStaleCandidate() {
+        var candidate = candidate("PENDING_TIMEOUT", "PENDING", 0, 4);
+        var locked = state("PENDING", 0, 4);
+        when(financeStateMapper.selectForUpdate("TX-1", TX_TIME)).thenReturn(locked);
+        for (Integer version : new Integer[]{null, -1}) {
+            locked.setVersion(version);
+            assertThatExceptionOfType(ClearingRecoveryConflictException.class)
+                    .isThrownBy(() -> service.recover(candidate, NOW))
+                    .satisfies(error -> assertThat(error.reason())
+                            .isEqualTo(ClearingRecoveryConflictException.Reason.INVALID_FINANCE_VERSION));
+        }
+        verify(outboxMapper, times(0)).insertLogical(any());
     }
 }

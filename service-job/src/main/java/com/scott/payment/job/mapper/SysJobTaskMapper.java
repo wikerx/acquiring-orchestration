@@ -272,4 +272,22 @@ public interface SysJobTaskMapper extends BaseMapper<SysJobTaskDO> {
                       @Param("nodeId") String nodeId,
                       @Param("lastRunStatus") String lastRunStatus,
                       @Param("now") LocalDateTime now);
+
+    /** 同一 SQL 同时校验运行日志、租约和版本，防止超时与保存分页位置之间的竞态。 */
+    @Update("""
+            UPDATE sys_job_task
+            SET checkpoint_json = #{checkpointJson}, checkpoint_version = checkpoint_version + 1, update_time = NOW()
+            WHERE id = #{taskId} AND deleted = 0 AND status = 'ENABLED'
+              AND lock_owner = #{nodeId} AND lease_epoch = #{epoch} AND lock_until > NOW()
+              AND handler_code = 'clearingCompensation' AND checkpoint_version = #{expectedVersion}
+              AND EXISTS (SELECT 1 FROM sys_job_run_log
+                          WHERE job_id = #{taskId} AND run_id = #{runId} AND executor_node = #{nodeId}
+                            AND lease_epoch = #{epoch} AND run_status = 'RUNNING')
+            """)
+    int advanceClearingCheckpoint(@Param("taskId") Long taskId,
+                                  @Param("nodeId") String nodeId,
+                                  @Param("epoch") long epoch,
+                                  @Param("expectedVersion") long expectedVersion,
+                                  @Param("checkpointJson") String checkpointJson,
+                                  @Param("runId") String runId);
 }

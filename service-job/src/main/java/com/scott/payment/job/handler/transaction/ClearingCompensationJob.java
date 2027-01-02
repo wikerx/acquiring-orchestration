@@ -1,7 +1,10 @@
 package com.scott.payment.job.handler.transaction;
 
+import com.baomidou.dynamic.datasource.annotation.DS;
 import com.scott.payment.component.core.enums.ApiResultEnum;
 import com.scott.payment.component.core.exception.ServiceException;
+import com.scott.payment.component.db.constant.DataSourceName;
+import com.scott.payment.component.db.sharding.TransactionShardingProperties;
 import com.scott.payment.component.job.executor.JobExecuteContext;
 import com.scott.payment.component.job.executor.JobHandler;
 import com.scott.payment.component.job.executor.JobHandlerDescriptor;
@@ -10,6 +13,9 @@ import com.scott.payment.job.client.clearing.ClearingInternalClient;
 import com.scott.payment.job.client.clearing.dto.ClearingCompensationClientDTOs.Request;
 import com.scott.payment.job.client.clearing.dto.ClearingCompensationClientDTOs.Response;
 import com.scott.payment.job.dto.transaction.ClearingCompensationRequest;
+import com.scott.payment.job.handler.transaction.ClearingScanProgress.Position;
+import com.scott.payment.job.mapper.SysJobRunLogMapper;
+import com.scott.payment.job.mapper.SysJobTaskMapper;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 import org.springframework.util.StringUtils;
@@ -17,13 +23,15 @@ import org.springframework.util.StringUtils;
 import java.time.Clock;
 import java.time.LocalDateTime;
 import java.time.Month;
+import java.time.ZoneId;
+import java.time.temporal.ChronoUnit;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
 /**
- * 按单季度复合游标分页触发清分补偿；Job 只限制范围和页数，不访问交易库、不覆盖清分终态也不依赖业务开关。
+ * 按单季度复合游标分页触发清分补偿；Job 在任务主库保存分页进度，交易状态由清分服务维护。
  */
 @Component
 public class ClearingCompensationJob implements JobHandler {
@@ -50,24 +58,19 @@ public class ClearingCompensationJob implements JobHandler {
     private final ClearingInternalClient client;
     private final Clock clock;
 
-    /**
-     * 创建清分补偿任务，并使用 UTC 系统时钟计算默认扫描窗口。
-     *
-     * @param client 清分服务内部客户端
-     */
+    private final SysJobRunLogMapper runs;
+    private final SysJobTaskMapper tasks;
+
+    /** 默认窗口以交易分片时区解释当前时刻，检查点写入 Job 主库。 */
     @Autowired
-    public ClearingCompensationJob(ClearingInternalClient client) {
-        this(client, Clock.systemUTC());
+    public ClearingCompensationJob(ClearingInternalClient client, SysJobRunLogMapper runs, SysJobTaskMapper tasks) {
+        this(client, runs, tasks, Clock.systemUTC());
     }
 
-    /**
-     * 创建可注入时钟的清分补偿任务，供时间边界测试稳定复现。
-     *
-     * @param client 清分服务内部客户端
-     * @param clock  默认扫描窗口使用的时钟
-     */
-    ClearingCompensationJob(ClearingInternalClient client, Clock clock) {
+    ClearingCompensationJob(ClearingInternalClient client, SysJobRunLogMapper runs, SysJobTaskMapper tasks, Clock clock) {
         this.client = client;
+        this.runs = runs;
+        this.tasks = tasks;
         this.clock = clock;
     }
 
@@ -90,24 +93,60 @@ public class ClearingCompensationJob implements JobHandler {
      * @throws ServiceException 参数越界或清分服务返回不完整游标时抛出
      */
     @Override
+    @DS(DataSourceName.MASTER)
     public JobExecuteResult execute(JobExecuteContext context) {
-        ClearingCompensationRequest input = context == null ? null
-                : context.parseParams(ClearingCompensationRequest.class);
+        ClearingCompensationRequest input = context.parseParams(ClearingCompensationRequest.class);
         if (input == null) {
             input = new ClearingCompensationRequest();
         }
-        LocalDateTime now = LocalDateTime.now(clock);
+        String mode = normalizeMode(input.getMode());
+        ClearingScanProgress progress = new ClearingScanProgress(runs, tasks, context, input, mode);
+        int limit = normalize(input.getLimit(), DEFAULT_LIMIT, MAX_LIMIT, "limit");
+        int maxPages = normalize(input.getMaxPages(), DEFAULT_MAX_PAGES, MAX_PAGES, "maxPages");
+
+        Position start = startPosition(input, progress);
+        return scan(progress, start, mode, limit, maxPages);
+    }
+
+    /** 先保存完整窗口，首个请求超时后也可按原范围重试。 */
+    private Position startPosition(ClearingCompensationRequest input, ClearingScanProgress progress) {
+        Position previous = progress.resume();
+        LocalDateTime now = LocalDateTime.ofInstant(clock.instant(),
+                ZoneId.of(TransactionShardingProperties.REQUIRED_ZONE_ID)).truncatedTo(ChronoUnit.MILLIS);
         LocalDateTime quarterStart = quarterStart(now);
         LocalDateTime begin = input.getBeginTime() == null
                 ? later(quarterStart, now.minusMinutes(15)) : input.getBeginTime();
         LocalDateTime end = input.getEndTime() == null ? now : input.getEndTime();
+        if (previous != null) {
+            begin = previous.begin();
+            end = previous.end();
+        }
         validateRange(begin, end);
-        String mode = normalizeMode(input.getMode());
-        int limit = normalize(input.getLimit(), DEFAULT_LIMIT, MAX_LIMIT, "limit");
-        int maxPages = normalize(input.getMaxPages(), DEFAULT_MAX_PAGES, MAX_PAGES, "maxPages");
+        LocalDateTime cursorTime = previous == null ? input.getCursorTransactionDateTime() : previous.time();
+        Long cursorId = previous == null ? input.getCursorId() : previous.id();
+        if ((input.getCursorId() != null || input.getCursorTransactionDateTime() != null)
+                && (input.getBeginTime() == null || input.getEndTime() == null || input.getCursorId() == null
+                || input.getCursorTransactionDateTime() == null)) {
+            throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(),
+                    "manual cursor requires a fixed range and both keys");
+        }
+        if ((cursorTime == null) != (cursorId == null)
+                || cursorTime != null && !inside(begin, end, cursorTime, cursorId)) {
+            throw new ServiceException(ApiResultEnum.PARAM_INVALID.getCode(), "invalid clearing cursor");
+        }
+        if (previous == null) {
+            progress.save(new Position(begin, end, cursorTime, cursorId));
+        }
+        return new Position(begin, end, cursorTime, cursorId);
+    }
 
-        LocalDateTime cursorTime = null;
-        Long cursorId = null;
+    /** 一页的所有结果必须核对完成，才能保存下一页起点。 */
+    private JobExecuteResult scan(ClearingScanProgress progress, Position start, String mode, int limit, int maxPages) {
+        LocalDateTime begin = start.begin();
+        LocalDateTime end = start.end();
+        LocalDateTime cursorTime = start.time();
+        Long cursorId = start.id();
+        int conflicts = 0;
         int pages = 0;
         int scanned = 0;
         int writes = 0;
@@ -122,17 +161,23 @@ public class ClearingCompensationJob implements JobHandler {
             request.setCursorId(cursorId);
             request.setLimit(limit);
             Response response = client.scan(request);
+            conflicts += validatePage(response, mode, limit);
             pages++;
             scanned += response.getScannedCount();
             writes += response.getWriteCount();
             skipped += response.getSkippedCount();
             hasMore = response.isHasMore();
-            cursorTime = response.getNextCursorTransactionDateTime();
-            cursorId = response.getNextCursorId();
-            if (hasMore && (cursorTime == null || cursorId == null)) {
+            LocalDateTime nextTime = response.getNextCursorTransactionDateTime();
+            Long nextId = response.getNextCursorId();
+            if (hasMore && (response.getScannedCount() == 0 || !inside(begin, end, nextTime, nextId)
+                    || cursorTime != null && (nextTime.isBefore(cursorTime)
+                    || nextTime.equals(cursorTime) && nextId <= cursorId))) {
                 throw new ServiceException(ApiResultEnum.BAD_GATEWAY.getCode(),
-                        "service-clearing returned an incomplete compensation cursor");
+                        "invalid or non-advancing clearing cursor");
             }
+            cursorTime = nextTime;
+            cursorId = nextId;
+            progress.save(hasMore ? new Position(begin, end, cursorTime, cursorId) : null);
         } while (hasMore && pages < maxPages);
 
         Map<String, Object> result = new LinkedHashMap<>();
@@ -144,8 +189,51 @@ public class ClearingCompensationJob implements JobHandler {
         result.put("truncated", hasMore);
         result.put("nextCursorTransactionDateTime", hasMore ? cursorTime : null);
         result.put("nextCursorId", hasMore ? cursorId : null);
-        return JobExecuteResult.success("clearing compensation finished, scanned=" + scanned
-                + ", writes=" + writes + ", truncated=" + hasMore, result);
+        result.put("conflicts", conflicts);
+        String summary = "clearing compensation scanned=" + scanned + ", writes=" + writes
+                + ", conflicts=" + conflicts + ", truncated=" + hasMore;
+        if (conflicts > 0 || hasMore) {
+            JobExecuteResult incomplete = JobExecuteResult.failed(
+                    conflicts > 0 ? "CLEARING_RECOVERY_CONFLICT" : "CLEARING_SCAN_TRUNCATED", summary);
+            incomplete.setData(result);
+            return incomplete;
+        }
+        return JobExecuteResult.success(summary, result);
+    }
+
+    /** 已独立登记的冲突不计入写入或跳过。拒绝不完整响应，避免把调用异常标记为扫描完成。 */
+    private int validatePage(Response response, String mode, int limit) {
+        if (response == null || !mode.equals(response.getMode()) || response.getScannedCount() < 0
+                || response.getScannedCount() > limit || response.getRecords() == null
+                || response.getRecords().size() != response.getScannedCount()) {
+            throw new ServiceException(ApiResultEnum.BAD_GATEWAY.getCode(), "invalid clearing page");
+        }
+        int failed = 0;
+        int skipped = 0;
+        int written = 0;
+        for (var row : response.getRecords()) {
+            String result = row == null ? null : row.getResult();
+            if ("DRY_RUN".equals(mode) && "DRY_RUN".equals(result)) {
+                continue;
+            }
+            if (!"SHADOW_WRITE".equals(mode) || result == null) {
+                throw new ServiceException(ApiResultEnum.BAD_GATEWAY.getCode(), "invalid clearing result");
+            }
+            switch (result) {
+                case "RECOVERY_CONFLICT" -> failed++;
+                case "SKIPPED_STALE", "ALREADY_SCHEDULED" -> skipped++;
+                case "RETRY_SCHEDULED", "MANUAL_REVIEW", "ALREADY_COMPLETED", "PROJECTION_REPAIRED" -> written++;
+                default -> throw new ServiceException(ApiResultEnum.BAD_GATEWAY.getCode(), "unknown clearing result");
+            }
+        }
+        if (response.getWriteCount() != written || response.getSkippedCount() != skipped) {
+            throw new ServiceException(ApiResultEnum.BAD_GATEWAY.getCode(), "invalid clearing counts");
+        }
+        return failed;
+    }
+
+    private boolean inside(LocalDateTime begin, LocalDateTime end, LocalDateTime time, Long id) {
+        return time != null && id != null && id > 0 && !time.isBefore(begin) && time.isBefore(end);
     }
 
     /**

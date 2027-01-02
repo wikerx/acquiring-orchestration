@@ -24,7 +24,7 @@
 1. 交易事实表由 ShardingSphere-JDBC 逻辑表访问，按 `transaction_date_time` 和
    `Asia/Shanghai` 路由到 `yyyy0Q` 季度物理表。
 2. 当前正式交易拓扑包含 25 张逻辑表；启用交易清分明细、保证金清分明细和保证金清分状态后增加为 28 张。
-3. `service-payment` 已在交易终态 CAS 事务中写入 `TRANSACTION_STATUS_CHANGED` Outbox，事件使用
+3. `service-payment` 按终态来源在 CAS 事务中写入 `TRANSACTION_STATUS_CHANGED` 或 `TRANSACTION_CALLBACK_PROCESSED` Outbox，事件使用
    `operation_id` 作为 RocketMQ 顺序分组键。
 4. `service-payment` 已实现首次交易和后续动作的费用版本冻结，写入结构化版本字段及
    `fee_config_snapshot_json`；本地 `payment_acquiring` 已执行对应兼容字段和唯一索引迁移。
@@ -189,7 +189,7 @@ sequenceDiagram
 
     Channel->>Payment: 交易动作结果
     Payment->>DB: CAS 更新动作和生命周期状态
-    Payment->>DB: 同事务写 TRANSACTION_STATUS_CHANGED Outbox
+    Payment->>DB: 同事务写 TRANSACTION_STATUS_CHANGED 或 TRANSACTION_CALLBACK_PROCESSED Outbox
     DB-->>Payment: 提交
     Relay->>DB: CAS claim Outbox
     Relay->>MQ: 按 operationId 顺序发送
@@ -207,7 +207,7 @@ sequenceDiagram
 ```
 
 主触发不再新增一条语义重复的 `TRANSACTION_CLEARING_REQUESTED`。`service-clearing` 直接消费当前已经可靠
-存在的 `TRANSACTION_STATUS_CHANGED`，减少一次 Outbox 写入和一次 MQ 投递。业务等待、人工重试和补偿使用
+存在的 `TRANSACTION_STATUS_CHANGED` 和 `TRANSACTION_CALLBACK_PROCESSED`。回调先确认终态时沿用原动作及交易分片时间，重复消息复用原领取和幂等规则。业务等待、人工重试和补偿使用
 Delay Topic 的 `TRANSACTION_CLEARING_RETRY_DUE`，清分完成使用 `TRANSACTION_CLEARING_COMPLETED`。
 
 ## 6. 清分触发矩阵
@@ -232,7 +232,7 @@ Delay Topic 的 `TRANSACTION_CLEARING_RETRY_DUE`，清分完成使用 `TRANSACTI
 
 ### 6.2 触发规则
 
-1. `TRANSACTION_STATUS_CHANGED` 的数据库状态必须再次从主库读取，消息状态只用于路由和审计。
+1. `TRANSACTION_STATUS_CHANGED` 和 `TRANSACTION_CALLBACK_PROCESSED` 对应的动作状态必须再次从主库读取，消息状态只用于路由和审计。
 2. `SUCCESS` 动作按动作类型决定是否生成本金。
 3. `FAILED` 动作只有命中 `SUCCESS_OR_FAILURE` 或存在可验证的 `ON_CALL` 事实时才生成费用。
 4. 没有本金、费用、保证金和调整项时，清分结果为 `NOT_REQUIRED`，不能伪造零金额明细。
@@ -326,6 +326,7 @@ Delay Topic。定时消息不能伪装成 FIFO 消息，顺序和延时也不能
 | Topic | Tag | 生产者 | 消费者 | 消息类型 |
 |---|---|---|---|---|
 | `acquiring_payment_transaction_fifo_topic` | `TRANSACTION_STATUS_CHANGED` | `service-payment` | `service-clearing`、`service-risk` 等 | 顺序消息 |
+| `acquiring_payment_transaction_fifo_topic` | `TRANSACTION_CALLBACK_PROCESSED` | `service-payment` | `service-clearing` 等 | 顺序消息 |
 | `acquiring_payment_transaction_fifo_topic` | `TRANSACTION_CLEARING_COMPLETED` | `service-clearing` | `service-payment` 查询缓存等 | 顺序消息 |
 | `acquiring_payment_clearing_delay_topic` | `TRANSACTION_CLEARING_RETRY_DUE` | `service-clearing` | `service-clearing` | 定时/延时消息 |
 
@@ -1830,7 +1831,7 @@ Maven 最终退出码为 0，输出 `BUILD SUCCESS`，总耗时 1 分 55 秒。1
 ### 31.3 RocketMQ 和缓存联动
 
 1. `TransactionTerminalClearingConsumer` 以 `ORDERLY` 模式消费 `acquiring_payment_transaction_fifo_topic` 的
-   `TRANSACTION_STATUS_CHANGED`，按 `operation_id` 对应的既有消息组保持生命周期局部顺序。
+   `TRANSACTION_STATUS_CHANGED` 和 `TRANSACTION_CALLBACK_PROCESSED`，按 `operation_id` 对应的既有消息组保持生命周期局部顺序。
 2. `ClearingRetryDueConsumer` 以并发模式消费 Delay Topic
    `acquiring_payment_clearing_delay_topic` 的 `TRANSACTION_CLEARING_RETRY_DUE`，不把 Broker 消息视为
    财务权威事实；两个消费者线程上下限均来自 `ClearingProperties`。
@@ -1868,6 +1869,18 @@ finance/reserve/order/tier 行锁、交易和保证金明细分表、定时 Outb
 ## 32. 第五阶段补偿与管理实现记录（2026-08-26）
 
 ### 32.1 补偿、异常和受控人工命令
+
+清分补偿默认按上海时间扫描本季度内最近 15 分钟，区间左闭右开。首次请求前在
+`sys_job_task.checkpoint_json` 固定窗口，每页成功核对后按交易时间和动作行主键续扫。
+检查点按任务、定时或人工来源、模式、分片、指定范围和初始游标区分，每个任务最多保留 32 个未完成窗口。
+人工定位须同时提供 `beginTime`、`endTime`、`cursorTransactionDateTime` 和 `cursorId`，游标须在同季度窗口内。
+`DRY_RUN` 只记录调度进度，不修改交易和清分数据。
+
+达到页数上限返回 `CLEARING_SCAN_TRUNCATED`，下轮按原窗口续扫。确定性数据冲突先回滚当前动作，再独立登记
+`transaction_abnormal_event`，登记成功才继续处理下一条。含冲突的运行返回 `CLEARING_RECOVERY_CONFLICT`，
+同时保留截断标记。整窗完成后清除对应进度，冲突记录保留，修复后按原范围复扫。
+数据库错误、异常登记失败、返回结果不一致、游标不前进或运行租约失效时，当前页不得确认。
+重复执行依赖原动作、财务版本及重试事件幂等键，不覆盖已完成清分。
 
 1. `service-job` 新增清分补偿 Handler，只通过内部客户端调用 `service-clearing`，不直接更新交易、清分、
    保证金、余额或结算表。补偿扫描继续以数据库 finance state、状态、租约和版本为权威，Redis 不承担资金幂等。

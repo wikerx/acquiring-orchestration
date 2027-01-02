@@ -285,15 +285,17 @@ public class ClearingOperationalMetrics {
      * @param scanned 扫描数
      * @param written 恢复写入数
      * @param skipped 幂等、过期或灰度跳过数
+     * @param conflicts 已持久登记的单条数据冲突数
      */
-    public void recordCompensation(String mode, int scanned, int written, int skipped) {
+    public void recordCompensation(String mode, int scanned, int written, int skipped, int conflicts) {
         String safeMode = allowed(mode, MODES);
         increment("clearing.compensation.scanned", "Compensation candidates scanned", safeMode, scanned);
         increment("clearing.compensation.written", "Compensation recoveries written", safeMode, written);
         increment("clearing.compensation.skipped", "Compensation candidates skipped", safeMode, skipped);
+        increment("clearing.compensation.conflicts", "Compensation conflicts recorded", safeMode, conflicts);
         Counter.builder("clearing.compensation.batch")
                 .description("Clearing compensation batch outcomes")
-                .tag("outcome", "SUCCESS")
+                .tag("outcome", conflicts == 0 ? "SUCCESS" : "PARTIAL_FAILURE")
                 .tag("scan_type", safeMode)
                 .register(registry)
                 .increment();

@@ -67,4 +67,20 @@ class DefaultClearingAnomalyServiceTest {
                 "USD", new BigDecimal("100.00"), 2, transactionTime,
                 LocalDateTime.of(2026, 8, 26, 2, 0), "Asia/Shanghai", 1);
     }
+
+    @Test
+    void repeatedRecoveryConflictKeepsStableOriginalOperationKey() {
+        var mapper = mock(ClearingTransactionAbnormalEventMapper.class);
+        var service = new DefaultClearingAnomalyService(mapper, mock(ClearingOperationalMetrics.class));
+        when(mapper.upsertOccurrence(org.mockito.ArgumentMatchers.any())).thenReturn(1, 2);
+        var now = LocalDateTime.of(2026, 8, 26, 12, 0);
+        service.recordRecoveryConflict(operation(), "RETRY_OUTBOX_IDENTITY_CONFLICT", now);
+        service.recordRecoveryConflict(operation(), "RETRY_OUTBOX_IDENTITY_CONFLICT", now.plusMinutes(1));
+        var rows = ArgumentCaptor.forClass(ClearingTransactionAbnormalEventDO.class);
+        verify(mapper, org.mockito.Mockito.times(2)).upsertOccurrence(rows.capture());
+        assertThat(rows.getAllValues()).extracting(ClearingTransactionAbnormalEventDO::getDeduplicationKey)
+                .containsOnly(rows.getValue().getDeduplicationKey());
+        assertThat(rows.getValue().getSourceRecordId()).isEqualTo(operation().operationId());
+        assertThat(rows.getValue().getTransactionDateTime()).isEqualTo(operation().transactionDateTime());
+    }
 }

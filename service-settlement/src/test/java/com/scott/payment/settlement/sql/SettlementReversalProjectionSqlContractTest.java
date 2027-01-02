@@ -110,4 +110,19 @@ class SettlementReversalProjectionSqlContractTest {
         Path path = Files.exists(direct) ? direct : Path.of("..").resolve(relativePath).normalize();
         return Files.readString(path);
     }
+
+    @Test
+    void zeroNetMigrationAndBaselineEnforceLedgerPresenceTogether() throws IOException {
+        String migration = readRepositoryFile("docs/sql/20270102_01_settlement_zero_net_reversal.sql");
+        String baseline = readRepositoryFile("docs/sql/payment_acquiring_表结构.sql");
+        for (String sql : List.of(migration, baseline)) {
+            assertThat(sql).contains("chk_reversal_ledger_presence",
+                    "net_amount = 0 AND original_fund_ledger_id IS NULL",
+                    "net_amount > 0 AND original_fund_ledger_id IS NOT NULL AND original_fund_ledger_id > 0");
+        }
+        assertThat(migration).contains("SIGNAL SQLSTATE", "tc.enforced = 'YES'")
+                .doesNotContain("UPDATE settlement_reversal_order", "INSERT INTO merchant_fund_ledger");
+        assertThat(readRepositoryFile("docs/sql/20260831_06_settlement_reversal_projection_postcheck.sql"))
+                .contains("invalid_zero_net_reversal_ledger_count", "AND reversal_order.net_amount > 0");
+    }
 }

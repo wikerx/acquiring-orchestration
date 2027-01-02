@@ -55,6 +55,23 @@ public class DefaultClearingAnomalyService implements ClearingAnomalyService {
         requireRecord(operation, financeStateId, revision, anomalyType, failureCode, summary, now);
         String deduplicationKey = hash(financeStateId + "|" + revision + "|"
                 + anomalyType.name() + "|" + failureCode);
+        persist(operation, "CLEARING_FINANCE_STATE", financeStateId + ":" + revision, deduplicationKey,
+                anomalyType, failureCode, summary, now);
+    }
+
+    /** 以交易、动作及冲突类型去重，重扫只累加次数，保留原分片时间。 */
+    @Override
+    public void recordRecoveryConflict(ClearingOperationFacts operation, String failureCode, LocalDateTime now) {
+        String summary = "清分补偿数据冲突，需核对原动作后重新扫描";
+        ClearingAnomalyTypeEnum type = ClearingAnomalyTypeEnum.MANUAL_REVIEW;
+        requireRecord(operation, operation.operationId(), 0, type, failureCode, summary, now);
+        String key = hash("RECOVERY|" + operation.transactionId() + "|" + operation.operationId() + "|" + failureCode);
+        persist(operation, "TRANSACTION_OPERATION", operation.operationId(), key, type, failureCode, summary, now);
+    }
+
+    /** 使用原异常案件的分片、去重与重开规则。 */
+    private void persist(ClearingOperationFacts operation, String sourceType, String sourceId, String deduplicationKey,
+                         ClearingAnomalyTypeEnum anomalyType, String failureCode, String summary, LocalDateTime now) {
         ClearingTransactionAbnormalEventDO row = new ClearingTransactionAbnormalEventDO();
         row.setAbnormalEventId("CA" + deduplicationKey.substring(0, 32));
         row.setTransactionId(operation.transactionId());
@@ -62,8 +79,8 @@ public class DefaultClearingAnomalyService implements ClearingAnomalyService {
         row.setAbnormalType("CLEARING_" + anomalyType.name());
         row.setAbnormalLevel(level(anomalyType));
         row.setEventStatus("OPEN");
-        row.setSourceRecordType("CLEARING_FINANCE_STATE");
-        row.setSourceRecordId(financeStateId + ":" + revision);
+        row.setSourceRecordType(sourceType);
+        row.setSourceRecordId(sourceId);
         row.setAbnormalDescription(sanitize(summary));
         row.setRawReferenceJson(null);
         row.setFirstSeenTime(now);

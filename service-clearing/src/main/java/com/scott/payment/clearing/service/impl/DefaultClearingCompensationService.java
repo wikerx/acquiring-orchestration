@@ -5,6 +5,7 @@ import com.scott.payment.clearing.api.internal.dto.ClearingCompensationDTOs.Comp
 import com.scott.payment.clearing.api.internal.dto.ClearingCompensationDTOs.CompensationScanRequest;
 import com.scott.payment.clearing.api.internal.dto.ClearingCompensationDTOs.CompensationScanResponse;
 import com.scott.payment.clearing.entity.ClearingCompensationCandidateDO;
+import com.scott.payment.clearing.exception.ClearingRecoveryConflictException;
 import com.scott.payment.clearing.mapper.ClearingCompensationMapper;
 import com.scott.payment.clearing.service.ClearingCompensationService;
 import com.scott.payment.clearing.service.ClearingRecoveryService;
@@ -84,10 +85,19 @@ public class DefaultClearingCompensationService implements ClearingCompensationS
         List<CompensationRecord> records = new ArrayList<>(page.size());
         int writeCount = 0;
         int skippedCount = 0;
+        int conflicts = 0;
         for (ClearingCompensationCandidateDO row : page) {
             String result = "DRY_RUN";
             if ("SHADOW_WRITE".equals(mode)) {
-                result = recoveryService.recover(row, now);
+                try {
+                    result = recoveryService.recover(row, now);
+                } catch (ClearingRecoveryConflictException conflict) {
+                    // recover 的短事务已回滚。异常案件未成功提交时继续向外抛出，本页不得确认。
+                    recoveryService.recordConflict(row, conflict.reason(), now);
+                    records.add(toRecord(row, "RECOVERY_CONFLICT"));
+                    conflicts++;
+                    continue;
+                }
                 if ("SKIPPED_STALE".equals(result) || "ALREADY_SCHEDULED".equals(result)) {
                     skippedCount++;
                 } else {
@@ -108,7 +118,7 @@ public class DefaultClearingCompensationService implements ClearingCompensationS
             response.setNextCursorTransactionDateTime(last.getTransactionDateTime());
             response.setNextCursorId(last.getOperationRowId());
         }
-        metrics.recordCompensation(mode, page.size(), writeCount, skippedCount);
+        metrics.recordCompensation(mode, page.size(), writeCount, skippedCount, conflicts);
         return response;
     }
 
@@ -125,6 +135,11 @@ public class DefaultClearingCompensationService implements ClearingCompensationS
         }
         if ((request.getCursorTransactionDateTime() == null) != (request.getCursorId() == null)) {
             throw new IllegalArgumentException("compensation cursor time and id must be provided together");
+        }
+        if (request.getCursorId() != null && (request.getCursorId() <= 0
+                || request.getCursorTransactionDateTime().isBefore(request.getBeginTime())
+                || !request.getCursorTransactionDateTime().isBefore(request.getEndTime()))) {
+            throw new IllegalArgumentException("compensation cursor must identify a row inside the scan window");
         }
         if (request.getLimit() != null && (request.getLimit() < 1 || request.getLimit() > MAX_LIMIT)) {
             throw new IllegalArgumentException("compensation scan limit must be between 1 and 1000");

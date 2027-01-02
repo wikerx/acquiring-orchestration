@@ -115,6 +115,7 @@ LEFT JOIN merchant_fund_ledger ledger
   ON ledger.settlement_batch_no = reversal_order.reversal_batch_no
  AND ledger.reversal_of_ledger_id = reversal_order.original_fund_ledger_id
 WHERE reversal_order.reversal_status = 'APPROVED'
+  AND reversal_order.net_amount > 0
   AND (ledger.id IS NULL
        OR NOT (ledger.operation_mode <=> 'MANUAL')
        OR NOT (ledger.operator_id <=> reversal_order.submitted_by_account_id)
@@ -125,6 +126,15 @@ WHERE reversal_order.reversal_status = 'APPROVED'
        OR NOT (ledger.submit_time <=> reversal_order.submitted_time)
        OR NOT (ledger.review_time <=> reversal_order.decision_time)
        OR NOT (ledger.request_id <=> reversal_order.reversal_order_no));
+
+SELECT COUNT(*) AS invalid_zero_net_reversal_ledger_count
+FROM settlement_reversal_order reversal_order
+WHERE reversal_order.net_amount = 0
+  AND (reversal_order.original_fund_ledger_id IS NOT NULL
+       OR EXISTS (SELECT 1 FROM merchant_fund_ledger ledger
+                  WHERE ledger.settlement_batch_no IN (reversal_order.original_batch_no, reversal_order.reversal_batch_no)
+                     OR ledger.idempotency_key IN (CONCAT('SETTLEMENT:', reversal_order.original_batch_no),
+                                                  CONCAT('SETTLEMENT:', reversal_order.reversal_batch_no))));
 
 SELECT COUNT(*) AS non_transaction_candidate_projection_count
 FROM settlement_projection_task task

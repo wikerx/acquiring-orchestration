@@ -68,6 +68,7 @@ docs/sql/*
 !docs/sql/20261212_01_merchant_grant_state_migration.sql
 !docs/sql/20261222_01_merchant_grant_review.sql
 !docs/sql/20261222_02_merchant_grant_backfill.sql
+!docs/sql/20270102_01_settlement_zero_net_reversal.sql
 !docs/sql/20261117_01_payment_link_schema.sql
 !docs/sql/20261117_02_payment_link_mail.sql
 !docs/sql/20261117_03_payment_link_permissions.sql

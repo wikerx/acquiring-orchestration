@@ -161,7 +161,7 @@ public class SettlementReversalOrderApplicationService {
         order.setTargetCurrencyExponent(batch.getTargetCurrencyExponent());
         order.setOriginalBatchVersion(batch.getVersion());
         order.setOriginalNetResultItemId(source.net().getId());
-        order.setOriginalFundLedgerId(source.ledger().getId());
+        order.setOriginalFundLedgerId(source.ledgerId());
         order.setNetDirection(source.net().getDirection());
         order.setNetAmount(source.net().getTargetAmount());
         order.setSourceFingerprint(source.fingerprint());
@@ -228,7 +228,8 @@ public class SettlementReversalOrderApplicationService {
         FrozenSource current = freeze(original);
         if (!Objects.equals(order.getSourceFingerprint(), current.fingerprint())
                 || !Objects.equals(order.getOriginalNetResultItemId(), current.net().getId())
-                || !Objects.equals(order.getOriginalFundLedgerId(), current.ledger().getId())
+                || !Objects.equals(order.getOriginalFundLedgerId(), current.ledgerId())
+                || !Objects.equals(order.getNetDirection(), current.net().getDirection())
                 || order.getNetAmount().compareTo(current.net().getTargetAmount()) != 0) {
             throw new IllegalStateException("settlement reversal source changed after submission");
         }
@@ -268,17 +269,7 @@ public class SettlementReversalOrderApplicationService {
      */
     private FrozenSource freeze(SettlementBatchDO batch) {
         SettlementResultItemDO net = resultMapper.selectNetPostingForUpdate(batch.getSettlementBatchNo());
-        if (net == null || net.getId() == null || net.getTargetAmount() == null
-                || net.getTargetAmount().signum() < 0 || net.getDirection() == null
-                || !Objects.equals(batch.getTargetCurrency(), net.getTargetCurrency())
-                || net.getLedgerIdempotencyKey() == null) {
-            throw new IllegalStateException("settlement reversal original net result is invalid");
-        }
-        MerchantFundLedgerDO ledger = fundMapper.selectLedgerByIdempotencyForUpdate(net.getLedgerIdempotencyKey());
-        if (ledger == null || ledger.getId() == null
-                || !Objects.equals(net.getLedgerIdempotencyKey(), ledger.getIdempotencyKey())) {
-            throw new IllegalStateException("settlement reversal original fund ledger is invalid");
-        }
+        MerchantFundLedgerDO ledger = ReversalLedgerSource.lockOriginal(fundMapper, batch, net);
         List<SettlementProjectionTaskDO> tasks = safe(projectionMapper.selectTasksByBatch(batch.getSettlementBatchNo()))
                 .stream().sorted(Comparator.comparing(SettlementProjectionTaskDO::getCandidateId,
                         Comparator.nullsLast(Comparator.naturalOrder())).thenComparing(
@@ -312,8 +303,14 @@ public class SettlementReversalOrderApplicationService {
         append(canonical, batch.getSettlementBatchNo(), batch.getMerchantId(), batch.getSettlementAccountId(),
                 batch.getTargetCurrency(), batch.getTargetCurrencyExponent(), batch.getCandidateCount(),
                 net.getId(), net.getDirection(), net.getTargetAmount(), net.getTargetCurrency(),
-                net.getLedgerIdempotencyKey(), ledger.getId(), ledger.getDirection(), ledger.getAmount(),
-                ledger.getCurrency(), ledger.getIdempotencyKey());
+                net.getLedgerIdempotencyKey());
+        if (ledger == null) {
+            append(canonical, "ZERO_NET_NO_FUND_LEDGER");
+        } else {
+            // 保留非零批次原有的字段顺序，升级前提交的申请仍可复核。
+            append(canonical, ledger.getId(), ledger.getDirection(), ledger.getAmount(),
+                    ledger.getCurrency(), ledger.getIdempotencyKey());
+        }
         for (SettlementProjectionTaskDO task : tasks) {
             append(canonical, task.getTaskNo(), task.getCandidateId(), task.getTransactionId(),
                     task.getTransactionDateTime(), task.getClearingRevision(), task.getOperationId(),
@@ -422,5 +419,9 @@ public class SettlementReversalOrderApplicationService {
     private record FrozenSource(SettlementResultItemDO net,
                                 MerchantFundLedgerDO ledger,
                                 String fingerprint) {
+        /** 保留无流水这一事实，不使用虚构的主键占位。 */
+        Long ledgerId() {
+            return ledger == null ? null : ledger.getId();
+        }
     }
 }

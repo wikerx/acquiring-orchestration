@@ -3,18 +3,19 @@ package com.scott.payment.clearing.service.impl;
 import com.baomidou.dynamic.datasource.annotation.DS;
 import com.scott.payment.clearing.config.ClearingProperties;
 import com.scott.payment.clearing.domain.model.ClearingOperationFacts;
-import com.scott.payment.clearing.domain.state.ClearingFailureCodeEnum;
 import com.scott.payment.clearing.domain.state.ClearingAnomalyTypeEnum;
+import com.scott.payment.clearing.domain.state.ClearingFailureCodeEnum;
 import com.scott.payment.clearing.domain.state.ClearingStateEnum;
 import com.scott.payment.clearing.entity.ClearingCompensationCandidateDO;
 import com.scott.payment.clearing.entity.ClearingTransactionEventOutboxDO;
 import com.scott.payment.clearing.entity.ClearingTransactionFinanceStateDO;
 import com.scott.payment.clearing.entity.ClearingTransactionOperationDO;
 import com.scott.payment.clearing.exception.ClearingProcessingException;
+import com.scott.payment.clearing.exception.ClearingRecoveryConflictException;
 import com.scott.payment.clearing.mapper.ClearingTransactionEventOutboxMapper;
 import com.scott.payment.clearing.mapper.ClearingTransactionFinanceStateMapper;
-import com.scott.payment.clearing.service.ClearingProjectionService;
 import com.scott.payment.clearing.service.ClearingAnomalyService;
+import com.scott.payment.clearing.service.ClearingProjectionService;
 import com.scott.payment.clearing.service.ClearingRecoveryService;
 import com.scott.payment.clearing.support.ClearingTimeSupport;
 import com.scott.payment.component.core.id.GlobalIdGenerator;
@@ -107,6 +108,8 @@ public class DefaultClearingRecoveryService implements ClearingRecoveryService {
             return "SKIPPED_STALE";
         }
 
+        // 身份匹配后再区分版本损坏与正常并发更新，损坏记录必须留待人工核对。
+        int version = requiredVersion(state);
         ClearingStateEnum status = parseStatus(state.getClearingStatus());
         if (status.isCompletedTerminal()) {
             return repairCompletedProjection(candidate, state, status, now);
@@ -122,7 +125,7 @@ public class DefaultClearingRecoveryService implements ClearingRecoveryService {
         if (retryCount >= properties.getMaxRetryCount()) {
             int affected = financeStateMapper.escalateCompensationReview(
                     state.getTransactionId(), state.getTransactionDateTime(), status.name(),
-                    requiredVersion(state), expectedDeadline(status, state),
+                    version, expectedDeadline(status, state),
                     "clearing compensation exhausted after " + retryCount + " retries", now);
             if (affected != 1) {
                 return "SKIPPED_STALE";
@@ -144,7 +147,7 @@ public class DefaultClearingRecoveryService implements ClearingRecoveryService {
         String summary = "compensation retry for " + previousReason;
         int affected = financeStateMapper.scheduleCompensationRetry(
                 state.getTransactionId(), state.getTransactionDateTime(), status.name(),
-                requiredVersion(state), expectedDeadline(status, state), nextRetryCount, deliverAt,
+                version, expectedDeadline(status, state), nextRetryCount, deliverAt,
                 FAILURE_CODE, summary, now);
         if (affected != 1) {
             return "SKIPPED_STALE";
@@ -165,7 +168,9 @@ public class DefaultClearingRecoveryService implements ClearingRecoveryService {
                 expected.getEventNo(), expected.getTransactionDateTime());
         if (existing != null) {
             if (!sameOutboxIdentity(existing, expected)) {
-                throw new IllegalStateException("clearing retry outbox identity is inconsistent");
+                throw new ClearingRecoveryConflictException(
+                        ClearingRecoveryConflictException.Reason.RETRY_OUTBOX_IDENTITY_CONFLICT,
+                        "clearing retry outbox identity is inconsistent");
             }
             return false;
         }
@@ -355,7 +360,7 @@ public class DefaultClearingRecoveryService implements ClearingRecoveryService {
      *
      * @param candidate 补偿扫描候选
      * @param state 主库当前财务状态
-     * @return 身份和版本完整且完全一致时返回 true
+     * @return 动作身份一致时返回 true，版本有效性单独校验
      */
     private boolean validIdentity(ClearingCompensationCandidateDO candidate,
                                   ClearingTransactionFinanceStateDO state) {
@@ -364,8 +369,7 @@ public class DefaultClearingRecoveryService implements ClearingRecoveryService {
                 && Objects.equals(candidate.getTransactionId(), state.getTransactionId())
                 && Objects.equals(candidate.getOperationId(), state.getOperationId())
                 && Objects.equals(candidate.getMerchantId(), state.getMerchantId())
-                && Objects.equals(candidate.getTransactionDateTime(), state.getTransactionDateTime())
-                && state.getVersion() != null;
+                && Objects.equals(candidate.getTransactionDateTime(), state.getTransactionDateTime());
     }
 
     /**
@@ -376,9 +380,11 @@ public class DefaultClearingRecoveryService implements ClearingRecoveryService {
      */
     private ClearingStateEnum parseStatus(String value) {
         try {
-            return ClearingStateEnum.valueOf(value);
-        } catch (RuntimeException exception) {
-            throw new IllegalStateException("unsupported clearing state during compensation", exception);
+            return ClearingStateEnum.valueOf(Objects.requireNonNullElse(value, ""));
+        } catch (IllegalArgumentException exception) {
+            throw new ClearingRecoveryConflictException(
+                    ClearingRecoveryConflictException.Reason.INVALID_CLEARING_STATE,
+                    "unsupported clearing state during compensation");
         }
     }
 
@@ -426,7 +432,9 @@ public class DefaultClearingRecoveryService implements ClearingRecoveryService {
      */
     private int requiredVersion(ClearingTransactionFinanceStateDO state) {
         if (state.getVersion() == null || state.getVersion() < 0) {
-            throw new IllegalStateException("clearing finance state version is invalid");
+            throw new ClearingRecoveryConflictException(
+                    ClearingRecoveryConflictException.Reason.INVALID_FINANCE_VERSION,
+                    "clearing finance state version is invalid");
         }
         return state.getVersion();
     }
@@ -450,5 +458,14 @@ public class DefaultClearingRecoveryService implements ClearingRecoveryService {
                 || candidate.getTransactionDateTime() == null || !StringUtils.hasText(candidate.getReason())) {
             throw new IllegalArgumentException("clearing compensation candidate identity and time are required");
         }
+    }
+
+    /** 独立于已回滚的恢复事务，按原动作身份留档，不修改原清分状态。 */
+    @Override
+    @DS(DataSourceName.TRANSACTION)
+    @Transactional(propagation = Propagation.REQUIRES_NEW, rollbackFor = Exception.class)
+    public void recordConflict(ClearingCompensationCandidateDO candidate,
+                               ClearingRecoveryConflictException.Reason reason, LocalDateTime now) {
+        anomalyService.recordRecoveryConflict(toFacts(candidate), reason.name(), now);
     }
 }

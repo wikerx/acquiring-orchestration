@@ -95,4 +95,12 @@ public interface SettlementFundMapper {
                              @Param("balanceBefore") BigDecimal balanceBefore,
                              @Param("expectedVersion") long expectedVersion,
                              @Param("now") LocalDateTime now);
+
+    /** 零净额批次不应产生余额流水，按批次复核，避免遗漏幂等键异常的流水。 */
+    @Select("""
+            SELECT id FROM merchant_fund_ledger
+            WHERE settlement_batch_no = #{batchNo}
+            LIMIT 1 FOR UPDATE
+            """)
+    Long selectLedgerIdByBatchForUpdate(@Param("batchNo") String batchNo);
 }

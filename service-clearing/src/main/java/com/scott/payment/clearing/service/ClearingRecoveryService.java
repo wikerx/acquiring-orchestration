@@ -1,6 +1,7 @@
 package com.scott.payment.clearing.service;
 
 import com.scott.payment.clearing.entity.ClearingCompensationCandidateDO;
+import com.scott.payment.clearing.exception.ClearingRecoveryConflictException;
 
 import java.time.LocalDateTime;
 
@@ -18,4 +19,8 @@ public interface ClearingRecoveryService {
      * @throws IllegalStateException 唯一键身份冲突或持久化 CAS 异常时抛出
      */
     String recover(ClearingCompensationCandidateDO candidate, LocalDateTime now);
+
+    /** 恢复事务回滚后单独提交冲突案件，持久化失败时禁止推进扫描游标。 */
+    void recordConflict(ClearingCompensationCandidateDO candidate,
+                        ClearingRecoveryConflictException.Reason reason, LocalDateTime now);
 }

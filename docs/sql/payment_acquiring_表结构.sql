@@ -6291,7 +6291,7 @@ CREATE TABLE `settlement_reversal_order` (
   `target_currency_exponent` tinyint NOT NULL COMMENT '目标结算币种小数位',
   `original_batch_version` bigint NOT NULL COMMENT '提交时冻结的原批次版本',
   `original_net_result_item_id` bigint NOT NULL COMMENT '原净结算结果明细主键',
-  `original_fund_ledger_id` bigint NOT NULL COMMENT '原结算资金流水主键',
+  `original_fund_ledger_id` bigint DEFAULT NULL COMMENT '原结算资金流水主键，仅零净额冲正时为空',
   `net_direction` varchar(8) NOT NULL COMMENT '净结算收付方向',
   `net_amount` decimal(24,8) NOT NULL COMMENT '冻结净结算金额，以目标币种主单位计价',
   `source_fingerprint` char(64) NOT NULL COMMENT '冻结来源事实集合的摘要指纹',
@@ -6326,6 +6326,7 @@ CREATE TABLE `settlement_reversal_order` (
   KEY `idx_settlement_reversal_merchant_status` (`merchant_id`,`reversal_status`,`create_time`,`id`),
   KEY `idx_settlement_reversal_status_time` (`reversal_status`,`submitted_time`,`id`),
   CONSTRAINT `chk_settlement_reversal_state` CHECK (((`reversal_status` in (_utf8mb4'PENDING_APPROVAL',_utf8mb4'APPROVED',_utf8mb4'REJECTED')) and (((`reversal_status` = _utf8mb4'PENDING_APPROVAL') and (`reversal_batch_no` is null) and (`decided_by_account_id` is null) and (`decided_by_account_name` is null) and (`decided_role_snapshot` is null) and (`decision_client_ip` is null) and (`decision_user_agent` is null) and (`decision_action` is null) and (`decision_request_key` is null) and (`decision_comment` is null) and (`decision_time` is null)) or ((`reversal_status` = _utf8mb4'APPROVED') and (`reversal_batch_no` is not null) and (`decided_by_account_id` is not null) and (`decided_by_account_name` is not null) and (`decided_role_snapshot` is not null) and (`decision_client_ip` is not null) and (`decision_user_agent` is not null) and (`decision_action` = _utf8mb4'APPROVE') and (`decision_request_key` is not null) and (`decision_comment` is not null) and (`decision_time` is not null) and (`submitted_by_account_id` <> `decided_by_account_id`)) or ((`reversal_status` = _utf8mb4'REJECTED') and (`reversal_batch_no` is null) and (`decided_by_account_id` is not null) and (`decided_by_account_name` is not null) and (`decided_role_snapshot` is not null) and (`decision_client_ip` is not null) and (`decision_user_agent` is not null) and (`decision_action` = _utf8mb4'REJECT') and (`decision_request_key` is not null) and (`decision_comment` is not null) and (`decision_time` is not null) and (`submitted_by_account_id` <> `decided_by_account_id`))))),
+  CONSTRAINT `chk_reversal_ledger_presence` CHECK ((net_amount = 0 AND original_fund_ledger_id IS NULL) OR (net_amount > 0 AND original_fund_ledger_id IS NOT NULL AND original_fund_ledger_id > 0)),
   CONSTRAINT `chk_settlement_reversal_value` CHECK (((`target_currency_exponent` between 0 and 8) and (`original_batch_version` >= 0) and (`net_direction` in (_utf8mb4'CREDIT',_utf8mb4'DEBIT')) and (`net_amount` >= 0) and (`version` >= 0)))
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='结算冲正申请及双人复核主单，保留冻结的入账身份';
 

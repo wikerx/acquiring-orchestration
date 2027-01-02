@@ -3,6 +3,7 @@ package com.scott.payment.clearing.service.impl;
 import com.scott.payment.clearing.api.internal.dto.ClearingCompensationDTOs.CompensationScanRequest;
 import com.scott.payment.clearing.api.internal.dto.ClearingCompensationDTOs.CompensationScanResponse;
 import com.scott.payment.clearing.entity.ClearingCompensationCandidateDO;
+import com.scott.payment.clearing.exception.ClearingRecoveryConflictException;
 import com.scott.payment.clearing.mapper.ClearingCompensationMapper;
 import com.scott.payment.clearing.service.ClearingRecoveryService;
 import com.scott.payment.clearing.support.ClearingOperationalMetrics;
@@ -146,5 +147,39 @@ class DefaultClearingCompensationServiceTest {
         row.setFinanceStateId(financeStateId);
         row.setReason(reason);
         return row;
+    }
+
+    @Test
+    void conflictMustBeRecordedBeforeContinuingAndCannotMaskStorageFailure() {
+        ClearingCompensationMapper mapper = mock(ClearingCompensationMapper.class);
+        ClearingRecoveryService recovery = mock(ClearingRecoveryService.class);
+        DefaultClearingCompensationService service = new DefaultClearingCompensationService(
+                mapper, recovery, mock(ClearingOperationalMetrics.class));
+        LocalDateTime now = LocalDateTime.of(2026, 8, 26, 12, 0);
+        CompensationScanRequest request = request("SHADOW_WRITE", now.minusHours(3), now, 2);
+        var first = candidate(21L, "TX21", "FS21", "FAILED_DUE");
+        var second = candidate(22L, "TX22", "FS22", "FAILED_DUE");
+        var more = candidate(23L, "TX23", "FS23", "FAILED_DUE");
+        when(mapper.selectCandidates(request.getBeginTime(), now, null, null, now.minusMinutes(5), now, 3))
+                .thenReturn(List.of(first, second, more));
+        var reason = ClearingRecoveryConflictException.Reason.RETRY_OUTBOX_IDENTITY_CONFLICT;
+        when(recovery.recover(first, now)).thenThrow(new ClearingRecoveryConflictException(reason, "conflict"));
+        when(recovery.recover(second, now)).thenReturn("RETRY_SCHEDULED");
+
+        CompensationScanResponse page = service.scan(request, now);
+
+        var order = org.mockito.Mockito.inOrder(recovery);
+        order.verify(recovery).recordConflict(first, reason, now);
+        order.verify(recovery).recover(second, now);
+        assertThat(page.getRecords()).extracting("result").containsExactly("RECOVERY_CONFLICT", "RETRY_SCHEDULED");
+        assertThat(page.getWriteCount()).isOne();
+        assertThat(page.getSkippedCount()).isZero();
+        assertThat(page.getNextCursorId()).isEqualTo(22L);
+        assertThat(page.isHasMore()).isTrue();
+        org.mockito.Mockito.doThrow(new IllegalStateException("storage unavailable"))
+                .when(recovery).recordConflict(first, reason, now);
+        assertThatThrownBy(() -> service.scan(request, now)).hasMessage("storage unavailable");
+        verify(recovery).recover(second, now);
+        verify(recovery, never()).recover(more, now);
     }
 }

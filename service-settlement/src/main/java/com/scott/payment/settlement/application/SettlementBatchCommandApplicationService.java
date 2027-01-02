@@ -481,16 +481,15 @@ public class SettlementBatchCommandApplicationService {
             throw new IllegalStateException("settlement reversal fund account identity is invalid");
         }
         BigDecimal amount = originalNet.getTargetAmount();
-        if (amount.signum() == 0) {
-            return;
-        }
-        MerchantFundLedgerDO originalLedger = fundMapper.selectLedgerByIdempotencyForUpdate(
-                originalNet.getLedgerIdempotencyKey());
-        if (originalLedger == null || originalLedger.getId() == null) {
-            throw new IllegalStateException("settlement reversal original fund ledger is missing");
-        }
-        if (fundMapper.selectLedgerByIdempotencyForUpdate(ledgerKey(reversal.getSettlementBatchNo())) != null) {
+        MerchantFundLedgerDO originalLedger = ReversalLedgerSource.lockOriginal(fundMapper, original, originalNet);
+        if (fundMapper.selectLedgerByIdempotencyForUpdate(ledgerKey(reversal.getSettlementBatchNo())) != null
+                || (originalLedger == null
+                && fundMapper.selectLedgerIdByBatchForUpdate(reversal.getSettlementBatchNo()) != null)) {
             throw new IllegalStateException("settlement reversal fund ledger already exists");
+        }
+        if (originalLedger == null) {
+            // 仅跳过余额变动，调用方仍需冲回保证金动作并创建交易投影。
+            return;
         }
         BigDecimal before = account.getAvailableBalance();
         String direction = opposite(originalNet.getDirection());

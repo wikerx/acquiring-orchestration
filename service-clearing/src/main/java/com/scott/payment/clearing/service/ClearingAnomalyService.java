@@ -35,4 +35,7 @@ public interface ClearingAnomalyService {
      */
     void resolve(String transactionId, LocalDateTime transactionDateTime,
                  String referenceId, LocalDateTime now);
+
+    /** 回滚可能同时撤销新建财务状态，冲突案件须使用始终存在的原交易动作作为来源。 */
+    void recordRecoveryConflict(ClearingOperationFacts operation, String failureCode, LocalDateTime now);
 }

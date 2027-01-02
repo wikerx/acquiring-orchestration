@@ -35,7 +35,7 @@ import java.time.Clock;
 @RocketMQMessageListener(
         topic = MqTopic.PAYMENT_TRANSACTION_FIFO,
         consumerGroup = "service-clearing-transaction-terminal",
-        selectorExpression = MqTag.TRANSACTION_STATUS_CHANGED,
+        selectorExpression = MqTag.TRANSACTION_STATUS_CHANGED + " || " + MqTag.TRANSACTION_CALLBACK_PROCESSED,
         consumeMode = ConsumeMode.ORDERLY,
         messageModel = MessageModel.CLUSTERING,
         maxReconsumeTimes = 16)
